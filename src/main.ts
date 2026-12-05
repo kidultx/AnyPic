@@ -6,6 +6,7 @@ import { errorCodes, language, onSystemLanguageChange, setLanguage, t } from "./
 import { bindPreview, closePreview, initPreview, invalidatePreview, openPreview, previewSelectedId } from "./preview";
 import { ensureQueueFocus, initQueueKeys, queueFocusAfterRemoval, queueRowFocus, queueRowKeys, queueRowTabIndex } from "./queue-keys";
 import { DEFAULT_SHORTCUT, acceleratorFromEvent, formatShortcut, isReservedShortcut, setShortcutPlatform } from "./shortcuts";
+import { clipboardCopyMessage, clipboardOutcomeMessage } from "./clipboard";
 
 function signature(settings: Settings): string {
   return JSON.stringify([settings.format, settings.quality, settings.maxDimension, settings.suffix, settings.targetSize]);
@@ -1890,9 +1891,8 @@ async function exportOne(id: number) {
   }
 }
 
-/* Copies one compressed result as an image. The clipboard holds PNG, so a
-   JPEG or WebP result is re-encoded first and usually gets bigger; the toast
-   names the written format and both sizes so the change is never silent. */
+/* Copies the exact compressed file when the platform accepts file references.
+   A bitmap fallback reports its actual PNG size and the source file size. */
 async function copyItem(id: number) {
   const item = items.find((entry) => entry.id === id);
   if (!item) return;
@@ -1907,16 +1907,7 @@ async function copyItem(id: number) {
   if (batch.running) return;
   try {
     const copy = await AnyPic.copyItemToClipboard(id);
-    const size = formatBytes(copy.bytes);
-    const source = formatBytes(copy.sourceBytes);
-    // An animation cannot travel as a clipboard image; say that its frames
-    // stayed behind rather than let the PNG look like the whole result.
-    showToast(
-      copy.animated
-        ? t.copiedImageAnimated(copy.format, size, source)
-        : t.copiedImage(copy.format, size, source),
-      "success",
-    );
+    showToast(clipboardCopyMessage(copy, t, formatBytes), "success");
   } catch (error) {
     showError(error, t.copyFailed());
   }
@@ -1996,7 +1987,7 @@ async function copyLastResult() {
   }
   try {
     const outcome = await AnyPic.copyLastResult();
-    showToast(outcome.copied ? t.copiedCompressed() : t.clipboardKept(), "info");
+    showToast(clipboardOutcomeMessage(outcome, t, formatBytes), "info");
   } catch (error) {
     showError(error, t.copyFailed());
   }
@@ -2256,12 +2247,14 @@ async function finishAutoRun() {
   // survives. Pasting mid-compression already got the raw capture. A capture
   // that failed to compress has no result to put there.
   let copied = false;
+  let copiedMessage = "";
   let skipped = false;
   const copyId = run.copyIDs.length > 0 ? run.copyIDs[run.copyIDs.length - 1]! : null;
   if (copyId !== null && done.some((item) => item.id === copyId)) {
     try {
       const outcome = await AnyPic.copyCaptureResult(copyId);
       copied = outcome.copied;
+      copiedMessage = clipboardOutcomeMessage(outcome, t, formatBytes);
       skipped = outcome.skipped;
     } catch (error) {
       showError(error, t.copyFailed());
@@ -2271,7 +2264,7 @@ async function finishAutoRun() {
   // The pipeline can run with auto-process off: it still copies the result,
   // but saving stays an explicit action.
   if (!autoProcessEnabled()) {
-    if (copied) showToast(t.copiedCompressed(), "info");
+    if (copied) showToast(copiedMessage, "info");
     else if (skipped) showToast(t.clipboardKept(), "info");
     if (missed > 0) showToast(t.targetMissedCount(missed), "info");
     showBatchResult(batch);
@@ -2298,7 +2291,7 @@ async function finishAutoRun() {
       showToast(t.notProcessed(failed.length), "error");
     } else if (copied) {
       // The footer already reports the save; the copy still earns a nudge.
-      showToast(t.copiedCompressed(), "info");
+      showToast(copiedMessage, "info");
     } else if (skipped) {
       showToast(t.clipboardKept(), "info");
     }

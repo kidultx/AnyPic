@@ -27,8 +27,9 @@
   时 `normalizeSettings` 强制把管线也关掉，`CaptureScreenshot` 仍会再判一次，
   绝不在用户禁止复制时写剪贴板。
 - 剪贴板读写全部经 `clipboard.go` 的包级函数（`clipboardReadState` /
-  `clipboardReadImage` / `clipboardWriteImage` / `clipboardLeaseValid` /
-  `clipboardWriteText` / `clipboardClear`），测试替换它们即可不碰真实
+  `clipboardReadImage` / `clipboardWriteImage` / `clipboardWriteFile` /
+  `clipboardWriteTransfer` / `clipboardLeaseValid` / `clipboardWriteText` /
+  `clipboardClear`），测试替换它们即可不碰真实
   剪贴板。所有权比较从不依赖容器字节：主判据是
   `clipboardPixelDigest` 对**解码后的预乘像素**求摘要（透明像素的隐藏 RGB
   差异被忽略），它跨 Windows CF_DIB / Linux 的重新编码仍成立，也能在平台
@@ -36,7 +37,8 @@
   `Clipboard.Write` + `ClipboardOptions.OnRelease` 返回租约 token，平台在
   剪贴板被替换、清空或 AnyPic 再次写入时使租约失效；捕获来源的复制还要求
   租约仍有效。租约不是摘要缺失时的替代品：原图无法解码就没有所有权记录，
-  后续复制直接跳过。
+  后续复制直接跳过。位图与文件引用的写入共用这套租约机制；文件副本的
+  生命周期独立于租约释放，见[剪贴板契约](clipboard.md)。
 - `CopyCaptureResult` 先要求剪贴板里仍有**图片**：空剪贴板、纯文字、文件都
   不是 AnyPic 的捕获，直接跳过。没有像素摘要也直接跳过；捕获来源（lease
   != 0）还要求租约有效；当前图像的像素摘要必须与记录相等，否则跳过——像素
@@ -44,11 +46,12 @@
   写入失败时租约 token 为 0，`rememberClipboardImage` 不记录任何所有权，
   之后绝不会覆盖剪贴板。
 - 单张复制（行内「复制图片」、右键菜单、预览窗口、当前行 ⌘C / Ctrl+C）走
-  `CopyItemToClipboard`：读压缩结果，未完成时读原图。剪贴板只接受 PNG，
-  JPEG / WebP 结果会先解码再 PNG 编码（通常变大）——这是格式限制，不是
-  压缩结果变大。返回的 `ClipboardCopy` 带写入格式/字节数、源文件格式/
-  字节数与是否动图，页面 toast 据此如实说「已复制 PNG · 945 KB（原文件
-  166 KB）」；动图只进首帧，提示语会说明帧没有跟来。
+  `CopyItemToClipboard`：读压缩结果，未完成时读原图，优先写文件引用，
+  平台写入失败才回退到 PNG 位图。`ClipboardCopy.File` 区分两种结果，
+  其余字段报告实际格式、字节数、源格式、源体积与是否动图；自动截图管线
+  与托盘的 `CopyOutcome.Clipboard` 也返回同一份信息，提示统一。文件路径
+  保留全部帧，位图回退只进首帧并如实提示。平台映射、兼容边界与文件保留
+  规则归[剪贴板契约](clipboard.md)。
 - 托盘「再次复制上一张压缩结果」读 `AnyPic.lastResultID`（最近一次成功
   压缩的条目）→ `CopyLastResult` → `copyItemToClipboard`。右键菜单「复制为
   Markdown 图片」走 `CopyItemAsMarkdown`：先确保结果在磁盘上有耐久副本

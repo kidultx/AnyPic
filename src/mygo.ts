@@ -47,17 +47,13 @@ export interface Batch {
 }
 
 /**
- * ClipboardCopy reports what CopyItemToClipboard put on the clipboard and
- * what it was made from. The clipboard takes PNG only, so a JPEG or WebP
- * result is decoded and re-encoded first — and usually grows. Both sizes
- * are reported so the page's toast can say so instead of hiding the
- * difference.
+ * ClipboardCopy reports the exact file copied, or the actual PNG payload
+ * when native file references are unavailable. Both sizes remain honest.
  */
 export interface ClipboardCopy {
-  /**
-   * Format is the representation written to the clipboard, always PNG
-   * with MyGo's clipboard image support.
-   */
+  /** File distinguishes an unchanged file reference from a PNG bitmap. */
+  file: boolean;
+  /** Format is the file's format, or PNG for the bitmap fallback. */
   format: string;
   /** Bytes is the size of that representation. */
   bytes: number;
@@ -68,9 +64,8 @@ export interface ClipboardCopy {
   sourceFormat: string;
   sourceBytes: number;
   /**
-   * Animated reports that the source is an animation. The clipboard image
-   * is one PNG frame, so the toast must say the frames did not come along
-   * (invariant 3: never silently keep only the first frame).
+   * Animated reports the source. A file keeps every frame; a fallback PNG
+   * holds only the first frame, which the toast must explicitly disclose.
    */
   animated: boolean;
 }
@@ -85,6 +80,8 @@ export interface CopyOutcome {
    */
   skipped: boolean;
   name: string;
+  /** Clipboard describes the actual file or fallback bitmap that was copied. */
+  clipboard?: ClipboardCopy;
 }
 
 /** DownloadProgress reports the installer download's byte counts. */
@@ -441,8 +438,8 @@ export const AnyPic = {
   },
   /**
    * CopyItemToClipboard puts a compressed image on the clipboard, falling back
-   * to the original when compression did not finish. The clipboard takes PNG,
-   * so results encoded as JPEG or WebP are decoded and re-encoded first.
+   * to the original when compression did not finish. Native file references
+   * preserve the bytes; only a failed file write falls back to a PNG bitmap.
    */
   copyItemToClipboard(id: number): Promise<ClipboardCopy> {
     return call("AnyPic.CopyItemToClipboard", id);

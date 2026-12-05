@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"image/png"
 	"os"
 	"path/filepath"
@@ -17,9 +18,12 @@ type clipboardStub struct {
 	cleared  bool
 	// activeLease is the token the fake clipboard currently considers its own
 	// write; 0 means another app took the clipboard. nextLease numbers writes.
-	activeLease uint64
-	nextLease   uint64
-	writeErr    error
+	activeLease  uint64
+	nextLease    uint64
+	writeErr     error
+	fileErr      error
+	fileAttempts []string
+	files        []string
 }
 
 // stubClipboard replaces every desktop clipboard seam for one test, so
@@ -27,10 +31,12 @@ type clipboardStub struct {
 // ownership the way MyGo does: only the most recent write's lease is valid.
 func stubClipboard(t *testing.T) *clipboardStub {
 	t.Helper()
-	stub := &clipboardStub{}
+	// Existing bitmap tests explicitly exercise the unsupported-file fallback.
+	stub := &clipboardStub{fileErr: errors.New("fake desktop has no file references")}
 	readState := clipboardReadState
 	readImage := clipboardReadImage
 	writeImage := clipboardWriteImage
+	writeFile := clipboardWriteFile
 	leaseValid := clipboardLeaseValid
 	writeText := clipboardWriteText
 	clear := clipboardClear
@@ -47,6 +53,16 @@ func stubClipboard(t *testing.T) *clipboardStub {
 		stub.activeLease = stub.nextLease
 		return stub.nextLease, nil
 	}
+	clipboardWriteFile = func(path string) (uint64, error) {
+		stub.fileAttempts = append(stub.fileAttempts, path)
+		if stub.fileErr != nil {
+			return 0, stub.fileErr
+		}
+		stub.files = append(stub.files, path)
+		stub.nextLease++
+		stub.activeLease = stub.nextLease
+		return stub.nextLease, nil
+	}
 	clipboardLeaseValid = func(token uint64) bool {
 		return token != 0 && stub.activeLease == token
 	}
@@ -56,6 +72,7 @@ func stubClipboard(t *testing.T) *clipboardStub {
 		clipboardReadState = readState
 		clipboardReadImage = readImage
 		clipboardWriteImage = writeImage
+		clipboardWriteFile = writeFile
 		clipboardLeaseValid = leaseValid
 		clipboardWriteText = writeText
 		clipboardClear = clear

@@ -52,7 +52,11 @@ var (
 	clipboardReadImage = func() []byte { return mygo.Clipboard.ReadImage() }
 	// clipboardWriteImage returns a lease token. A successful write whose
 	// token is still active proves the clipboard still holds AnyPic's image.
-	clipboardWriteImage = writeClipboardImageWithLease
+	clipboardWriteImage    = writeClipboardImageWithLease
+	clipboardWriteFile     = writeClipboardFileWithLease
+	clipboardWriteTransfer = func(data transfer.Data, options mygo.ClipboardOptions) error {
+		return mygo.Clipboard.Write(data, options)
+	}
 	clipboardLeaseValid = clipboardLeaseStillActive
 	clipboardWriteText  = func(text string) { mygo.Clipboard.WriteText(text) }
 	clipboardClear      = func() { mygo.Clipboard.Clear() }
@@ -72,14 +76,36 @@ func writeClipboardImageWithLease(data []byte) (uint64, error) {
 	if _, err := png.DecodeConfig(bytes.NewReader(data)); err != nil {
 		return 0, err
 	}
+	return writeClipboardTransferWithLease(transfer.New(transfer.NewItem(transfer.Bytes(transfer.PNG, data))))
+}
+
+// FileData maps to NSPasteboardTypeFileURL, CF_HDROP, or text/uri-list in
+// MyGo's pinned platform backends. It shares the image writer's ownership
+// lease, rather than using WriteFiles (which cannot install OnRelease).
+func writeClipboardFileWithLease(path string) (uint64, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return 0, err
+	}
+	if !info.Mode().IsRegular() {
+		return 0, errors.New("clipboard reference is not a regular file")
+	}
+	data, err := transfer.FileData(path)
+	if err != nil {
+		return 0, err
+	}
+	return writeClipboardTransferWithLease(data)
+}
+
+func writeClipboardTransferWithLease(data transfer.Data) (uint64, error) {
 	clipboardLeaseMu.Lock()
 	clipboardLeaseNext++
 	token := clipboardLeaseNext
 	clipboardLeaseActive = token
 	clipboardLeaseMu.Unlock()
 
-	err := mygo.Clipboard.Write(
-		transfer.New(transfer.NewItem(transfer.Bytes(transfer.PNG, data))),
+	err := clipboardWriteTransfer(
+		data,
 		mygo.ClipboardOptions{OnRelease: func() {
 			clipboardLeaseMu.Lock()
 			if clipboardLeaseActive == token {
@@ -113,6 +139,8 @@ type CopyOutcome struct {
 	// else while compression ran, and that newer content is kept.
 	Skipped bool   `json:"skipped"`
 	Name    string `json:"name"`
+	// Clipboard describes the actual file or fallback bitmap that was copied.
+	Clipboard *ClipboardCopy `json:"clipboard,omitempty"`
 }
 
 // MarkdownCopy reports the link that was written to the clipboard and the
@@ -150,6 +178,10 @@ func (a *AnyPic) rememberClipboardImage(path string, data []byte, lease uint64) 
 // that image is still AnyPic's. Empty and text-only clipboards are never
 // overwritten.
 func (a *AnyPic) CopyCaptureResult(id int64) (CopyOutcome, error) {
+	// Wait for preceding AnyPic copies before checking ownership, rather than
+	// trusting a capture check made before a newer write completes.
+	a.clipboardCopyMu.Lock()
+	defer a.clipboardCopyMu.Unlock()
 	a.mu.Lock()
 	item := a.byID[id]
 	if item == nil {
@@ -192,10 +224,11 @@ func (a *AnyPic) CopyCaptureResult(id int64) (CopyOutcome, error) {
 		// never overrides this.
 		return CopyOutcome{Skipped: true, Name: name}, nil
 	}
-	if _, err := a.copyItemToClipboard(id); err != nil {
+	copy, err := a.copyItemToClipboardLocked(id)
+	if err != nil {
 		return CopyOutcome{}, err
 	}
-	return CopyOutcome{Copied: true, Name: name}, nil
+	return CopyOutcome{Copied: true, Name: name, Clipboard: &copy}, nil
 }
 
 // clipboardPixelDigest hashes the decoded, premultiplied RGBA pixels of a
@@ -247,10 +280,69 @@ func (a *AnyPic) CopyLastResult() (CopyOutcome, error) {
 	name := item.Outcome.Snapshot().OutputName
 	a.mu.Unlock()
 
-	if _, err := a.copyItemToClipboard(id); err != nil {
+	copy, err := a.copyItemToClipboard(id)
+	if err != nil {
 		return CopyOutcome{}, err
 	}
-	return CopyOutcome{Copied: true, Name: name}, nil
+	return CopyOutcome{Copied: true, Name: name, Clipboard: &copy}, nil
+}
+
+// References get independent immutable copies: removing/recompressing a queue
+// result cannot break a paste. Keep the latest 32 successful copies, including
+// after OnRelease (providers can finish while the OS still holds a file URL).
+// Cleanup removes them on quit; startup removes copies from crashed sessions.
+const maxClipboardFiles = 32
+
+func (a *AnyPic) prepareClipboardFile(data []byte, name string) (path, dir string, err error) {
+	tmp, err := a.ensureTempDir()
+	if err != nil {
+		return "", "", err
+	}
+	dir, err = os.MkdirTemp(tmp, "clipboard-")
+	if err != nil {
+		return "", "", err
+	}
+	defer func() {
+		if err != nil {
+			_ = os.RemoveAll(dir)
+		}
+	}()
+	name = filepath.Base(name)
+	if name == "." || name == string(filepath.Separator) || name == "" {
+		name = "image"
+	}
+	path = filepath.Join(dir, name)
+	staging := filepath.Join(dir, ".pending")
+	if err = os.WriteFile(staging, data, 0o600); err != nil {
+		return "", dir, err
+	}
+	err = os.Rename(staging, path)
+	return path, dir, err
+}
+
+// Quit never waits for clipboardCopyMu: Clipboard.Write may itself be waiting
+// on the UI thread. The state lock and closed flag guard retention instead.
+func (a *AnyPic) retainClipboardFile(dir string) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.clipboardClosed.Load() {
+		return false
+	}
+	a.clipboardCopies = append(a.clipboardCopies, dir)
+	for len(a.clipboardCopies) > maxClipboardFiles {
+		_ = os.RemoveAll(a.clipboardCopies[0])
+		a.clipboardCopies = a.clipboardCopies[1:]
+	}
+	return true
+}
+
+// The application already holds its single-instance lock when this runs.
+// Only our dedicated clipboard directories are removed, not other results.
+func cleanupStaleClipboardDirs(cache string) {
+	dirs, _ := filepath.Glob(filepath.Join(cache, "session-*", "clipboard-*"))
+	for _, dir := range dirs {
+		_ = os.RemoveAll(dir)
+	}
 }
 
 // CopyItemAsMarkdown makes sure the compressed result has a durable copy on

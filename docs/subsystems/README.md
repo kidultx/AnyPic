@@ -10,6 +10,7 @@
 | 界面外壳：register、约束、预算 | [Interface shell](ui.md) |
 | 压缩管线：输出格式与诚实结果标记 | [compressor.md](compressor.md) |
 | 一次压缩的不可变结果与 IPC | [outcome.md](outcome.md) |
+| 剪贴板：文件引用、位图回退、租约与临时副本 | [clipboard.md](clipboard.md) |
 | 截图链路（快捷键、美化工作台、归档） | [screenshot.md](screenshot.md) |
 | 更新器（检查、下载、代开安装） | [updater.md](updater.md) |
 | 文案与语言（目录、生成物、错误码） | [i18n.md](i18n.md) |

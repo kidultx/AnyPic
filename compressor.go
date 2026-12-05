@@ -252,6 +252,12 @@ type AnyPic struct {
 	tempDir   string
 	thumbSem  chan struct{}
 
+	// Clipboard copies outlive queue results. Writes are serialized, but quit
+	// must not wait for a worker that is waiting on the native UI thread.
+	clipboardCopyMu sync.Mutex
+	clipboardClosed atomic.Bool
+	clipboardCopies []string
+
 	// The updater's remembered check result; downloading guards one
 	// installer download at a time, and pendingInstaller is the one path
 	// InstallUpdate may open (set on Windows and macOS).
@@ -289,6 +295,9 @@ var CommandRequested = mygo.NewEvent[string]("anypic:command")
 // NewAnyPic creates the service and loads persisted settings.
 func NewAnyPic() *AnyPic {
 	cleanupStaleShotDirs()
+	if cache, err := mygo.App.Path(mygo.PathCache); err == nil {
+		cleanupStaleClipboardDirs(cache)
+	}
 	a := &AnyPic{
 		byID:     map[int64]*Item{},
 		settings: defaultSettings(),
@@ -1415,14 +1424,12 @@ func (a *AnyPic) ExportProcessed(ids []int64) (ExportResult, error) {
 
 var pngSignature = []byte("\x89PNG\r\n\x1a\n")
 
-// ClipboardCopy reports what CopyItemToClipboard put on the clipboard and
-// what it was made from. The clipboard takes PNG only, so a JPEG or WebP
-// result is decoded and re-encoded first — and usually grows. Both sizes
-// are reported so the page's toast can say so instead of hiding the
-// difference.
+// ClipboardCopy reports the exact file copied, or the actual PNG payload
+// when native file references are unavailable. Both sizes remain honest.
 type ClipboardCopy struct {
-	// Format is the representation written to the clipboard, always PNG
-	// with MyGo's clipboard image support.
+	// File distinguishes an unchanged file reference from a PNG bitmap.
+	File bool `json:"file"`
+	// Format is the file's format, or PNG for the bitmap fallback.
 	Format string `json:"format"`
 	// Bytes is the size of that representation.
 	Bytes int `json:"bytes"`
@@ -1430,20 +1437,29 @@ type ClipboardCopy struct {
 	// made from: the compressed result, or the original for a passthrough.
 	SourceFormat string `json:"sourceFormat"`
 	SourceBytes  int    `json:"sourceBytes"`
-	// Animated reports that the source is an animation. The clipboard image
-	// is one PNG frame, so the toast must say the frames did not come along
-	// (invariant 3: never silently keep only the first frame).
+	// Animated reports the source. A file keeps every frame; a fallback PNG
+	// holds only the first frame, which the toast must explicitly disclose.
 	Animated bool `json:"animated"`
 }
 
 // CopyItemToClipboard puts a compressed image on the clipboard, falling back
-// to the original when compression did not finish. The clipboard takes PNG,
-// so results encoded as JPEG or WebP are decoded and re-encoded first.
+// to the original when compression did not finish. Native file references
+// preserve the bytes; only a failed file write falls back to a PNG bitmap.
 func (a *AnyPic) CopyItemToClipboard(id int64) (ClipboardCopy, error) {
 	return a.copyItemToClipboard(id)
 }
 
 func (a *AnyPic) copyItemToClipboard(id int64) (ClipboardCopy, error) {
+	a.clipboardCopyMu.Lock()
+	defer a.clipboardCopyMu.Unlock()
+	return a.copyItemToClipboardLocked(id)
+}
+
+// Caller holds clipboardCopyMu, including the capture ownership check.
+func (a *AnyPic) copyItemToClipboardLocked(id int64) (ClipboardCopy, error) {
+	if a.clipboardClosed.Load() {
+		return ClipboardCopy{}, errors.New(tr().GoErrWriteClipboard())
+	}
 	a.mu.Lock()
 	item := a.byID[id]
 	if item == nil {
@@ -1451,10 +1467,15 @@ func (a *AnyPic) copyItemToClipboard(id int64) (ClipboardCopy, error) {
 		return ClipboardCopy{}, errors.New(tr().GoErrNoItem())
 	}
 	src := item.Path
+	name := item.Name
 	sourceFormat := item.Format
 	animated := item.Animated
 	if item.completed() && item.Outcome != nil && item.Outcome.Kind() == OutcomeEncoded {
 		src = item.resultPath()
+		name = item.Outcome.Snapshot().OutputName
+		if name == "" {
+			name = filepath.Base(src)
+		}
 		sourceFormat = item.Outcome.Snapshot().OutputFormat
 		if sourceFormat == "" {
 			sourceFormat = item.Format
@@ -1472,6 +1493,26 @@ func (a *AnyPic) copyItemToClipboard(id int64) (ClipboardCopy, error) {
 		SourceBytes:  len(data),
 		Animated:     animated,
 	}
+	if path, dir, err := a.prepareClipboardFile(data, name); err == nil {
+		if a.clipboardClosed.Load() {
+			_ = os.RemoveAll(dir)
+			return ClipboardCopy{}, errors.New(tr().GoErrWriteClipboard())
+		}
+		if token, err := clipboardWriteFile(path); err == nil && token != 0 {
+			if !a.retainClipboardFile(dir) {
+				_ = os.RemoveAll(dir)
+				return ClipboardCopy{}, errors.New(tr().GoErrWriteClipboard())
+			}
+			out.File = true
+			out.Format = out.SourceFormat
+			out.Bytes = len(data)
+			return out, nil
+		}
+		_ = os.RemoveAll(dir)
+	}
+	if a.clipboardClosed.Load() {
+		return ClipboardCopy{}, errors.New(tr().GoErrWriteClipboard())
+	}
 	if !bytes.HasPrefix(data, pngSignature) {
 		img, err := imaging.Decode(bytes.NewReader(data), imaging.AutoOrientation(true))
 		if err != nil {
@@ -1485,7 +1526,13 @@ func (a *AnyPic) copyItemToClipboard(id int64) (ClipboardCopy, error) {
 		data = buf.Bytes()
 	}
 	out.Bytes = len(data)
+	if a.clipboardClosed.Load() {
+		return ClipboardCopy{}, errors.New(tr().GoErrWriteClipboard())
+	}
 	if _, err := clipboardWriteImage(data); err != nil {
+		return ClipboardCopy{}, errors.New(tr().GoErrWriteClipboard())
+	}
+	if a.clipboardClosed.Load() {
 		return ClipboardCopy{}, errors.New(tr().GoErrWriteClipboard())
 	}
 	return out, nil
@@ -1613,6 +1660,7 @@ func (a *AnyPic) UnsavedResults() int {
 
 // Cleanup removes this session's temporary files.
 func (a *AnyPic) Cleanup() {
+	a.clipboardClosed.Store(true)
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.cancel != nil {
@@ -1625,6 +1673,7 @@ func (a *AnyPic) Cleanup() {
 		_ = os.RemoveAll(a.tempDir)
 		a.tempDir = ""
 	}
+	a.clipboardCopies = nil
 }
 
 func (a *AnyPic) snapshotLocked() Snapshot {
@@ -1732,6 +1781,9 @@ func (a *AnyPic) makeThumb(id int64) {
 func (a *AnyPic) ensureTempDir() (string, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if a.clipboardClosed.Load() {
+		return "", errors.New("application is shutting down")
+	}
 	if a.tempDir != "" {
 		return a.tempDir, nil
 	}

@@ -912,6 +912,10 @@ export interface Messages {
    */
   copiedImageAnimated(format: string, size: string, source: string): string;
   /**
+   * `已复制文件 · {format} · {size}`
+   */
+  copiedFile(format: string, size: string): string;
+  /**
    * `已复制到剪贴板`
    */
   copied(): string;
@@ -2188,6 +2192,7 @@ const catalog = createCatalog<Messages>({
     "copyImage": [],
     "copiedImage": ["format", "size", "source"],
     "copiedImageAnimated": ["format", "size", "source"],
+    "copiedFile": ["format", "size"],
     "copied": [],
     "copiedCompressed": [],
     "clipboardKept": [],
@@ -2678,6 +2683,7 @@ const catalog = createCatalog<Messages>({
       "copyImage": "复制图片",
       "copiedImage": "已复制 {format} · {size}（原文件 {source}）",
       "copiedImageAnimated": "已复制 {format}（动图仅首帧） · {size}（原文件 {source}）",
+      "copiedFile": "已复制文件 · {format} · {size}",
       "copied": "已复制到剪贴板",
       "copiedCompressed": "压缩结果已复制到剪贴板",
       "clipboardKept": "压缩期间剪贴板有新内容，已保留未覆盖",
@@ -3167,6 +3173,7 @@ const catalog = createCatalog<Messages>({
       "copyImage": "Copy image",
       "copiedImage": "Copied {format} · {size} (source file {source})",
       "copiedImageAnimated": "Copied {format} (first frame of an animation) · {size} (source file {source})",
+      "copiedFile": "Copied file · {format} · {size}",
       "copied": "Copied to the clipboard",
       "copiedCompressed": "Compressed result copied to the clipboard",
       "clipboardKept": "The clipboard changed during compression; your newer content was kept",

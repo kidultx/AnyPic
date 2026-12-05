@@ -930,13 +930,29 @@ func TestCopyImageIsReachableFromEveryEntryPoint(t *testing.T) {
 	for _, want := range []string{
 		`data-action="copy"`,
 		"AnyPic.copyItemToClipboard",
-		"t.copiedImage(",
-		"t.copiedImageAnimated(",
-		"formatBytes(copy.bytes)",
-		"formatBytes(copy.sourceBytes)",
+		"clipboardCopyMessage(copy, t, formatBytes)",
+		"AnyPic.copyCaptureResult",
+		"AnyPic.copyLastResult",
 	} {
 		if !strings.Contains(main, want) {
 			t.Errorf("src/main.ts: %s is missing; the row copy and its honest toast are unwired (A1)", want)
+		}
+	}
+	if strings.Count(main, "clipboardOutcomeMessage(outcome, t, formatBytes)") != 2 {
+		t.Error("src/main.ts: automatic and tray copies must both describe the actual clipboard payload (#49)")
+	}
+	copyRaw, err := os.ReadFile("src/clipboard.ts")
+	if err != nil {
+		t.Fatal(err)
+	}
+	copy := stripTSComments(string(copyRaw))
+	for _, want := range []string{
+		"if (copy.file)", "messages.copiedFile(", "messages.copiedImage(",
+		"messages.copiedImageAnimated(", "formatSize(copy.bytes)", "formatSize(copy.sourceBytes)",
+		"clipboardCopyMessage(outcome.clipboard, messages, formatSize)",
+	} {
+		if !strings.Contains(copy, want) {
+			t.Errorf("src/clipboard.ts: %s is missing; file copies and bitmap fallbacks need distinct honest descriptions (#49)", want)
 		}
 	}
 

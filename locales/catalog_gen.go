@@ -2334,6 +2334,16 @@ func (msgs Messages) CopiedImageAnimated(format string, size string, source stri
 	return Catalog.Format(msgs.locale, "copiedImageAnimated", map[string]any{"format": format, "size": size, "source": source})
 }
 
+// CopiedFile says "已复制文件 · {format} · {size}"
+// in the language the app shows.
+func CopiedFile(format string, size string) string { return In(i18n.Locale()).CopiedFile(format, size) }
+
+// CopiedFile says "已复制文件 · {format} · {size}"
+// in the language of msgs.
+func (msgs Messages) CopiedFile(format string, size string) string {
+	return Catalog.Format(msgs.locale, "copiedFile", map[string]any{"format": format, "size": size})
+}
+
 // Copied says "已复制到剪贴板"
 // in the language the app shows.
 func Copied() string { return In(i18n.Locale()).Copied() }
