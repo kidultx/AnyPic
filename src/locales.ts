@@ -1216,6 +1216,38 @@ export interface Messages {
    */
   beautify(): string;
   /**
+   * `打码`
+   */
+  redaction(): string;
+  /**
+   * `画框`
+   */
+  redactionDraw(): string;
+  /**
+   * `拖拽框选要隐藏的内容，可添加多个区域。应用后再导出或复制。`
+   */
+  redactionHint(): string;
+  /**
+   * `区域 {n}`
+   */
+  redactionRegion(n: number): string;
+  /**
+   * `删除区域 {n}`
+   */
+  deleteRedaction(n: number): string;
+  /**
+   * `打码区域`
+   */
+  redactionRegions(): string;
+  /**
+   * `美化撤销与重做`
+   */
+  beautifyHistory(): string;
+  /**
+   * `重做`
+   */
+  redo(): string;
+  /**
    * `切换图片`
    */
   switchImage(): string;
@@ -2268,6 +2300,14 @@ const catalog = createCatalog<Messages>({
     "previewMode": [],
     "compare": [],
     "beautify": [],
+    "redaction": [],
+    "redactionDraw": [],
+    "redactionHint": [],
+    "redactionRegion": ["n"],
+    "deleteRedaction": ["n"],
+    "redactionRegions": [],
+    "beautifyHistory": [],
+    "redo": [],
     "switchImage": [],
     "previousImage": [],
     "nextImage": [],
@@ -2759,6 +2799,14 @@ const catalog = createCatalog<Messages>({
       "previewMode": "预览模式",
       "compare": "对比",
       "beautify": "美化",
+      "redaction": "打码",
+      "redactionDraw": "画框",
+      "redactionHint": "拖拽框选要隐藏的内容，可添加多个区域。应用后再导出或复制。",
+      "redactionRegion": "区域 {n}",
+      "deleteRedaction": "删除区域 {n}",
+      "redactionRegions": "打码区域",
+      "beautifyHistory": "美化撤销与重做",
+      "redo": "重做",
       "switchImage": "切换图片",
       "previousImage": "上一张（←）",
       "nextImage": "下一张（→）",
@@ -3249,6 +3297,14 @@ const catalog = createCatalog<Messages>({
       "previewMode": "Preview mode",
       "compare": "Compare",
       "beautify": "Beautify",
+      "redaction": "Redact",
+      "redactionDraw": "Draw rectangle",
+      "redactionHint": "Drag over sensitive content to pixelate it. Add several regions, then Apply before exporting or copying.",
+      "redactionRegion": "Region {n}",
+      "deleteRedaction": "Delete region {n}",
+      "redactionRegions": "Redaction regions",
+      "beautifyHistory": "Beautify undo and redo",
+      "redo": "Redo",
       "switchImage": "Switch image",
       "previousImage": "Previous (←)",
       "nextImage": "Next (→)",

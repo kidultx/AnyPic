@@ -2582,6 +2582,7 @@ body.side-drag * {
 .beautify-loading {
   position: absolute;
   inset: 0;
+  z-index: 2;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -2594,9 +2595,23 @@ body.side-drag * {
   gap: 14px;
   min-height: 0;
   padding: 16px;
-  overflow-y: auto;
   border-left: 1px solid var(--line);
   background-color: var(--card);
+}
+
+/* #50: region lists can grow. Scroll the knobs while keeping Apply reachable
+   at 940×640; adding a redaction must not push the output action out of view. */
+.beautify-options {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.beautify-actions {
+  flex-shrink: 0;
 }
 
 /* The knobs are the same pill language as the sidebar; grouping two small
@@ -2612,6 +2627,76 @@ body.side-drag * {
   display: grid;
   grid-template-columns: 1fr 1fr;
   gap: 12px;
+}
+
+/* #50: redaction lives before the decorative knobs so privacy is handled
+   before styling. Its outlines mark editable source coordinates; the PNG
+   underneath carries the actual mosaic. Existing control and colour tokens
+   keep the tool legible on both themes and at the minimum window size. */
+.beautify-tool-head,
+.redaction-history,
+.redaction-list li {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.beautify-tool-head,
+.redaction-list li {
+  justify-content: space-between;
+}
+
+.beautify-help {
+  margin: 0;
+  color: var(--ctl-fg);
+  font-size: var(--fs-micro);
+  line-height: 1.5;
+}
+
+.redaction-tool[aria-pressed="true"] {
+  background-color: var(--primary-soft);
+  color: var(--primary);
+}
+
+.redaction-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  color: var(--text-soft);
+  font-size: var(--fs-small);
+}
+
+.redaction-layer {
+  position: absolute;
+  z-index: 1;
+  touch-action: none;
+  cursor: crosshair;
+}
+
+.redaction-box {
+  position: absolute;
+  border: 2px solid var(--primary);
+  outline: 1px solid var(--primary-ink);
+  pointer-events: none;
+}
+
+.redaction-draft {
+  border-style: dashed;
+}
+
+.redaction-number {
+  position: absolute;
+  top: 0;
+  left: 0;
+  min-width: 16px;
+  padding: 1px 3px;
+  background-color: var(--primary);
+  color: var(--primary-ink);
+  font-size: var(--fs-micro);
+  text-align: center;
 }
 
 .beautify-label {

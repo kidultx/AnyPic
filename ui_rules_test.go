@@ -156,6 +156,10 @@ func TestNoNewNativeSelects(t *testing.T) {
 // readouts and fill bars. That is the control surface itself, and the render
 // math lives in backgrounds.go, so the budget moves to 39,000 (~2% headroom)
 // instead of splitting one panel across modules.
+// User-requested #50 adds a redaction tool, its instructions and history/region
+// controls to the existing inspector. Pixel math and history live in separate
+// modules; the added markup and theme-token styles belong to this panel.
+// index.html is 39,632 bytes and style.css is 68,764 bytes; allow ~2% headroom.
 var uiBudgets = []struct {
 	file   string
 	budget int
@@ -164,8 +168,8 @@ var uiBudgets = []struct {
 	{"src/shortcuts.ts", 4_200},
 	{"src/queue-keys.ts", 12_900},
 	{"src/i18n.ts", 5_200},
-	{"src/style.css", 67_500},
-	{"index.html", 39_000},
+	{"src/style.css", 70_200},
+	{"index.html", 40_500},
 }
 
 // TestScriptAndStyleBudgets guards them. Sizes are counted with LF line

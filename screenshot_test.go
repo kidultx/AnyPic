@@ -314,16 +314,16 @@ func TestIssue1PreviewDecorated(t *testing.T) {
 	if err != nil {
 		t.Fatalf("PreviewDecorated: %v", err)
 	}
-	if !strings.HasPrefix(s, "data:image/") {
-		t.Errorf("preview %q is not an image data URL", s[:min(40, len(s))])
+	if !strings.HasPrefix(s.Image, "data:image/") {
+		t.Errorf("preview %q is not an image data URL", s.Image[:min(40, len(s.Image))])
 	}
 
 	// The pattern path goes through the scaled preview renderer; a silent
 	// failure there would only show up as a blank stage in the workbench.
 	if s, err := a.PreviewDecorated(7, FrameStyle{Background: "pattern", BGPattern: "polka"}); err != nil {
 		t.Fatalf("PreviewDecorated pattern: %v", err)
-	} else if !strings.HasPrefix(s, "data:image/") {
-		t.Errorf("pattern preview %q is not an image data URL", s[:min(40, len(s))])
+	} else if !strings.HasPrefix(s.Image, "data:image/") {
+		t.Errorf("pattern preview %q is not an image data URL", s.Image[:min(40, len(s.Image))])
 	}
 
 	if _, err := a.PreviewDecorated(99, FrameStyle{}); err == nil {

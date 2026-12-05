@@ -778,29 +778,30 @@ func (a *AnyPic) DecorateItem(id int64, style FrameStyle) (Snapshot, error) {
 }
 
 // PreviewDecorated renders the beautify workbench preview for one item at the
-// page's preview scale, as a data URL. It is read-only: nothing is written.
-func (a *AnyPic) PreviewDecorated(id int64, style FrameStyle) (string, error) {
+// page's preview scale, together with its source content bounds for redaction
+// input. It is read-only: nothing is written.
+func (a *AnyPic) PreviewDecorated(id int64, style FrameStyle) (DecoratedPreview, error) {
 	a.mu.Lock()
 	item := a.byID[id]
 	if item == nil {
 		a.mu.Unlock()
-		return "", errors.New(tr().GoErrNoItem())
+		return DecoratedPreview{}, errors.New(tr().GoErrNoItem())
 	}
 	if item.Animated {
 		a.mu.Unlock()
-		return "", errors.New(tr().GoErrAnimatedBeautify())
+		return DecoratedPreview{}, errors.New(tr().GoErrAnimatedBeautify())
 	}
 	path := item.Path
 	a.mu.Unlock()
 
 	f, err := os.Open(path)
 	if err != nil {
-		return "", errors.New(tr().GoErrReadImage())
+		return DecoratedPreview{}, errors.New(tr().GoErrReadImage())
 	}
 	img, err := decodeImage(f, true)
 	f.Close()
 	if err != nil {
-		return "", errors.New(tr().GoErrDecodeImage())
+		return DecoratedPreview{}, errors.New(tr().GoErrDecodeImage())
 	}
 
 	// Render the frame at the preview's own scale instead of drawing a
@@ -810,10 +811,20 @@ func (a *AnyPic) PreviewDecorated(id int64, style FrameStyle) (string, error) {
 	ob := img.Bounds()
 	g := computeFrame(ob.Dx(), ob.Dy(), style)
 	scale := min(1.0, float64(previewMaxSide)/float64(max(g.canvasW, g.canvasH)))
+	// Independently rounded content and padding can add one extra pixel.
+	// Fit that integer geometry before rendering so dataURL does not resize
+	// again and drift away from the content bounds used by pointer input.
+	if scaled := g.scaled(scale); max(scaled.canvasW, scaled.canvasH) > previewMaxSide {
+		scale *= float64(previewMaxSide-1) / float64(max(scaled.canvasW, scaled.canvasH))
+	}
 	out := decorateScaled(img, style, scale)
 	// Without a backdrop the canvas keeps transparent margins, so the preview
 	// must carry alpha; a backdrop makes it fully opaque.
-	return dataURL(out, style.Background == "none", 90, previewMaxSide)
+	url, err := dataURL(out, style.Background == "none", 90, previewMaxSide)
+	if err != nil {
+		return DecoratedPreview{}, err
+	}
+	return DecoratedPreview{Image: url, Content: previewContentRect(g.scaled(scale), out.Bounds())}, nil
 }
 
 // ChooseOutputFolder picks a folder where exports are written.

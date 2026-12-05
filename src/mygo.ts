@@ -84,6 +84,15 @@ export interface CopyOutcome {
   clipboard?: ClipboardCopy;
 }
 
+/**
+ * DecoratedPreview tells the page exactly where source pixels sit inside the
+ * rendered canvas, including padding, aspect-ratio expansion and rounding.
+ */
+export interface DecoratedPreview {
+  image: string;
+  content: RedactionRect;
+}
+
 /** DownloadProgress reports the installer download's byte counts. */
 export interface DownloadProgress {
   received: number;
@@ -127,6 +136,8 @@ export interface FrameStyle {
   padding: string;
   /** "origin", "1:1", "4:3", "16:9" */
   ratio: string;
+  /** normalized rectangles in the oriented source */
+  redactions?: RedactionRect[];
 }
 
 export interface ItemSnapshot {
@@ -246,6 +257,17 @@ export interface Preview {
   beforeHeight: number;
   afterWidth: number;
   afterHeight: number;
+}
+
+/**
+ * RedactionRect is normalized to 0..1. FrameStyle rectangles refer to the
+ * decoded, orientation-corrected source; preview Content refers to its canvas.
+ */
+export interface RedactionRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
 }
 
 /** Settings are the compression preferences, persisted between launches. */
@@ -567,9 +589,10 @@ export const AnyPic = {
   },
   /**
    * PreviewDecorated renders the beautify workbench preview for one item at the
-   * page's preview scale, as a data URL. It is read-only: nothing is written.
+   * page's preview scale, together with its source content bounds for redaction
+   * input. It is read-only: nothing is written.
    */
-  previewDecorated(id: number, style: FrameStyle): Promise<string> {
+  previewDecorated(id: number, style: FrameStyle): Promise<DecoratedPreview> {
     return call("AnyPic.PreviewDecorated", id, style);
   },
   /**

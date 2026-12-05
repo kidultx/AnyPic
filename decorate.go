@@ -48,18 +48,19 @@ const ringWidthBase = 2
 // FrameStyle describes one beautify render. Every string knob is normalized
 // by normalizeFrameStyle, so an IPC caller can only produce a defined render.
 type FrameStyle struct {
-	Background string `json:"background"`         // "none", "solid", "gradient", "pattern", "photo"
-	BGColor    string `json:"backgroundColor"`    // "#rrggbb" when solid
-	BGGradient string `json:"backgroundGradient"` // preset id when gradient
-	BGPattern  string `json:"backgroundPattern"`  // day-card pattern id when pattern
-	BGPhoto    string `json:"backgroundPhoto"`    // photo id when photo
-	PhotoBlur  int    `json:"backgroundBlur"`     // photo blur, day-card's 0..20
-	PhotoDim   int    `json:"backgroundDim"`      // photo black wash, 0..60 percent
-	Radius     string `json:"radius"`             // "none", "small", "medium", "large"
-	Ring       bool   `json:"ring"`               // hairline ring around the content
-	Shadow     string `json:"shadow"`             // "off", "soft", "deep"
-	Padding    string `json:"padding"`            // "compact", "normal", "roomy"
-	Ratio      string `json:"ratio"`              // "origin", "1:1", "4:3", "16:9"
+	Background string          `json:"background"`           // "none", "solid", "gradient", "pattern", "photo"
+	BGColor    string          `json:"backgroundColor"`      // "#rrggbb" when solid
+	BGGradient string          `json:"backgroundGradient"`   // preset id when gradient
+	BGPattern  string          `json:"backgroundPattern"`    // day-card pattern id when pattern
+	BGPhoto    string          `json:"backgroundPhoto"`      // photo id when photo
+	PhotoBlur  int             `json:"backgroundBlur"`       // photo blur, day-card's 0..20
+	PhotoDim   int             `json:"backgroundDim"`        // photo black wash, 0..60 percent
+	Radius     string          `json:"radius"`               // "none", "small", "medium", "large"
+	Ring       bool            `json:"ring"`                 // hairline ring around the content
+	Shadow     string          `json:"shadow"`               // "off", "soft", "deep"
+	Padding    string          `json:"padding"`              // "compact", "normal", "roomy"
+	Ratio      string          `json:"ratio"`                // "origin", "1:1", "4:3", "16:9"
+	Redactions []RedactionRect `json:"redactions,omitempty"` // normalized rectangles in the oriented source
 }
 
 // defaultFrameStyle is what a fresh beautify workbench shows: the
@@ -144,6 +145,7 @@ func normalizeFrameStyle(s FrameStyle) FrameStyle {
 	default:
 		s.Ratio = "origin"
 	}
+	s.Redactions = normalizeRedactions(s.Redactions)
 	return s
 }
 
@@ -820,12 +822,16 @@ func renderFrame(src image.Image, style FrameStyle, scale float64) *image.RGBA {
 	if scale <= 0 || scale > 1 {
 		scale = 1
 	}
+	// Redact source pixels before preview resizing, corner masks or any frame
+	// decoration. Both preview and apply therefore render the same redaction.
+	src = redactImage(src, style.Redactions)
+	b = src.Bounds()
 	g := computeFrame(ow, oh, style)
 	if scale < 1 {
 		g = g.scaled(scale)
 		// Resizing the source first keeps the content crisp: framing at full
 		// size and shrinking afterwards would throw the detail away.
-		src = imaging.Resize(src, g.w, g.h, imaging.Lanczos)
+		src = imaging.Resize(redactionResizeSource(src), g.w, g.h, imaging.Lanczos)
 		b = src.Bounds()
 	}
 	w, h := b.Dx(), b.Dy()

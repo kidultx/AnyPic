@@ -4,10 +4,11 @@
    queue (opens the right item, applies back into the auto flow) but does not
    own it. */
 
-import { AnyPic, type FrameStyle, type Preview, type Snapshot } from "./mygo";
+import { AnyPic, type DecoratedPreview, type FrameStyle, type Preview, type RedactionRect, type Snapshot } from "./mygo";
 import { presentOutcome, type Item } from "./outcome";
-import { $, $$, closeModal, formatBytes, formatDimensions, metadataSummary, openModal, pct, showError, showToast } from "./ui";
+import { $, $$, closeModal, formatBytes, formatDimensions, icon, metadataSummary, openModal, pct, showError, showToast } from "./ui";
 import { t } from "./i18n";
+import { EditHistory, mosaicPixels, pointOnSource, rectangleFromDrag, sourceViewport, type Point, type Viewport } from "./redaction";
 
 /* The app shell's live state the modal needs. Getters, not snapshots: the
    queue changes under the modal between renders. */
@@ -58,8 +59,12 @@ const MAX_ZOOM = 8;
    the rendered results cached per style so switching back is instant. */
 let beautifyId: number | null = null;
 let frameStyle: FrameStyle = defaultFrameStyle();
-const frameCache = new Map<string, string>();
+const frameHistory = new EditHistory(frameStyle);
+const frameCache = new Map<string, DecoratedPreview>();
 let beautifyRenderSeq = 0;
+let beautifyPreview: DecoratedPreview | null = null;
+let redactionTool = false;
+let redactionDrag: { pointerId: number; start: Point; end: Point } | null = null;
 
 /* The modal's export button acts on the item the modal is showing. */
 export function previewSelectedId(): number | null {
@@ -99,7 +104,12 @@ export async function openPreview(id: number, mode: "compare" | "beautify" = "co
     // A fresh item opens the workbench neutral: neither the style nor the
     // rendered previews of a previous image may leak into this one.
     frameStyle = defaultFrameStyle();
+    frameHistory.reset(frameStyle);
     frameCache.clear();
+    beautifyPreview = null;
+    redactionTool = false;
+    cancelRedactionDrag();
+    beautifyRenderSeq++;
   }
   beautifyId = id;
   // Paging with ←/→ must not steal focus from the row that opened the modal:
@@ -150,6 +160,7 @@ export async function openPreview(id: number, mode: "compare" | "beautify" = "co
   // The compare panel may have painted while the modal was still display:none
   // (demo data arrives synchronously), so fit once the frame has a size.
   applyZoom();
+  layoutRedactions();
   if (!alreadyOpen) $("#previewClose").focus({ preventScroll: true });
 }
 
@@ -423,6 +434,13 @@ function bindCompare() {
 }
 
 export function closePreview() {
+  cancelRedactionDrag();
+  beautifyRenderSeq++;
+  beautifyPreview = null;
+  frameStyle = defaultFrameStyle();
+  frameHistory.reset(frameStyle);
+  frameCache.clear();
+  redactionTool = false;
   closeModal($("#previewModal"));
   selectedId = null;
   beautifyId = null;
@@ -592,6 +610,7 @@ function defaultFrameStyle(): FrameStyle {
     shadow: "soft",
     padding: "normal",
     ratio: "origin",
+    redactions: [],
   };
 }
 
@@ -699,8 +718,163 @@ function labelSwatches() {
   });
 }
 
+function commitFrameStyle(next: FrameStyle) {
+  if (!frameHistory.commit(next)) return;
+  frameStyle = frameHistory.current;
+  void renderBeautify();
+}
+
+function travelFrameHistory(redo: boolean) {
+  cancelRedactionDrag();
+  const style = redo ? frameHistory.redo() : frameHistory.undo();
+  if (!style) return;
+  frameStyle = style;
+  void renderBeautify();
+}
+
+function currentSourceViewport(): Viewport | null {
+  const image = $<HTMLImageElement>("#beautifyImg");
+  if (!beautifyPreview || !image.complete || !image.naturalWidth) return null;
+  return sourceViewport(image.getBoundingClientRect(),
+    { width: image.naturalWidth, height: image.naturalHeight }, beautifyPreview.content);
+}
+
+/* Rectangles are editing outlines only. The image underneath comes from Go
+   with the actual pixels redacted; decorations never enter this hit area. */
+function layoutRedactions() {
+  const layer = $("#redactionLayer");
+  const viewport = currentSourceViewport();
+  const rectangles = frameStyle.redactions ?? [];
+  layer.hidden = !viewport || (!redactionTool && rectangles.length === 0);
+  if (!viewport) return;
+  const stage = $("#beautifyStage").getBoundingClientRect();
+  Object.assign(layer.style, {
+    left: `${viewport.left - stage.left}px`, top: `${viewport.top - stage.top}px`,
+    width: `${viewport.width}px`, height: `${viewport.height}px`,
+    pointerEvents: redactionTool ? "auto" : "none",
+  });
+  const boxes: HTMLElement[] = [];
+  const addBox = (rect: RedactionRect, index: number, draft = false) => {
+    const box = document.createElement("div");
+    box.className = draft ? "redaction-box redaction-draft" : "redaction-box";
+    Object.assign(box.style, {
+      left: `${rect.x * 100}%`, top: `${rect.y * 100}%`,
+      width: `${rect.width * 100}%`, height: `${rect.height * 100}%`,
+    });
+    const number = document.createElement("span");
+    number.className = "redaction-number";
+    number.textContent = String(index + 1);
+    box.appendChild(number);
+    boxes.push(box);
+  };
+  rectangles.forEach((rect, index) => addBox(rect, index));
+  if (redactionDrag) {
+    const draft = rectangleFromDrag(redactionDrag.start, redactionDrag.end);
+    if (draft) addBox(draft, rectangles.length, true);
+  }
+  layer.replaceChildren(...boxes);
+}
+
+function syncRedactionControls() {
+  const tool = $<HTMLButtonElement>("#redactionTool");
+  tool.setAttribute("aria-pressed", String(redactionTool));
+  $<HTMLButtonElement>("#beautifyUndo").disabled = !frameHistory.canUndo;
+  $<HTMLButtonElement>("#beautifyRedo").disabled = !frameHistory.canRedo;
+  const list = $("#redactionList");
+  const rectangles = frameStyle.redactions ?? [];
+  list.hidden = rectangles.length === 0;
+  list.replaceChildren(...rectangles.map((_, index) => {
+    const row = document.createElement("li");
+    const name = document.createElement("span");
+    name.textContent = t.redactionRegion(index + 1);
+    const remove = document.createElement("button");
+    remove.type = "button";
+    remove.className = "icon-btn";
+    remove.innerHTML = icon("x");
+    remove.title = t.deleteRedaction(index + 1);
+    remove.setAttribute("aria-label", remove.title);
+    remove.addEventListener("click", () => {
+      commitFrameStyle({
+        ...frameStyle, redactions: (frameStyle.redactions ?? []).filter((_, entry) => entry !== index),
+      });
+      const remaining = list.querySelectorAll<HTMLButtonElement>("button");
+      (remaining[Math.min(index, remaining.length - 1)] ?? tool).focus({ preventScroll: true });
+    });
+    row.append(name, remove);
+    return row;
+  }));
+  layoutRedactions();
+}
+
+function cancelRedactionDrag() {
+  const drag = redactionDrag;
+  redactionDrag = null;
+  const layer = $("#redactionLayer");
+  if (drag && layer.hasPointerCapture(drag.pointerId)) layer.releasePointerCapture(drag.pointerId);
+  layoutRedactions();
+}
+
+function bindRedaction() {
+  const layer = $("#redactionLayer");
+  $("#redactionTool").addEventListener("click", () => {
+    cancelRedactionDrag();
+    redactionTool = !redactionTool;
+    syncRedactionControls();
+  });
+  $("#beautifyUndo").addEventListener("click", () => travelFrameHistory(false));
+  $("#beautifyRedo").addEventListener("click", () => travelFrameHistory(true));
+  $<HTMLImageElement>("#beautifyImg").addEventListener("load", layoutRedactions);
+  window.addEventListener("resize", layoutRedactions);
+  layer.addEventListener("pointerdown", (event) => {
+    if (event.button !== 0 || !event.isPrimary || redactionDrag || !redactionTool || !$("#beautifyLoading").hidden) return;
+    const viewport = currentSourceViewport();
+    const start = viewport && pointOnSource({ x: event.clientX, y: event.clientY }, viewport);
+    if (!start) return;
+    event.preventDefault();
+    redactionDrag = { pointerId: event.pointerId, start, end: start };
+    layer.setPointerCapture(event.pointerId);
+  });
+  layer.addEventListener("pointermove", (event) => {
+    if (!redactionDrag || event.pointerId !== redactionDrag.pointerId) return;
+    const viewport = currentSourceViewport();
+    const end = viewport && pointOnSource({ x: event.clientX, y: event.clientY }, viewport, true);
+    if (!end) return;
+    redactionDrag.end = end;
+    layoutRedactions();
+  });
+  layer.addEventListener("pointerup", (event) => {
+    if (!redactionDrag || event.pointerId !== redactionDrag.pointerId) return;
+    const viewport = currentSourceViewport();
+    const end = viewport && pointOnSource({ x: event.clientX, y: event.clientY }, viewport, true);
+    const rect = end && rectangleFromDrag(redactionDrag.start, end);
+    cancelRedactionDrag();
+    if (rect) commitFrameStyle({ ...frameStyle, redactions: [...(frameStyle.redactions ?? []), rect] });
+  });
+  const cancelPointer = (event: PointerEvent) => {
+    if (event.pointerId === redactionDrag?.pointerId) cancelRedactionDrag();
+  };
+  layer.addEventListener("pointercancel", cancelPointer);
+  layer.addEventListener("lostpointercapture", cancelPointer);
+  document.addEventListener("keydown", (event) => {
+    if (previewMode !== "beautify" || !$("#previewModal").classList.contains("open")) return;
+    if (event.key === "Escape" && redactionDrag) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      cancelRedactionDrag();
+      return;
+    }
+    const target = event.target as HTMLElement | null;
+    if (target?.closest("input, textarea, select") || target?.isContentEditable) return;
+    if (!(event.metaKey || event.ctrlKey) || !["z", "y"].includes(event.key.toLowerCase())) return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    travelFrameHistory(event.key.toLowerCase() === "y" || event.shiftKey);
+  }, true);
+}
+
 function syncBeautifyControls() {
   labelSwatches();
+  syncRedactionControls();
   $$<HTMLButtonElement>("#beautifyBgKind button").forEach((button) => {
     const active = button.dataset.kind === frameStyle.background;
     button.classList.toggle("active", active);
@@ -766,34 +940,57 @@ function syncBeautifyControls() {
 /* Renders the tuned style into the workbench stage. Results are cached per
    style key, so flipping back to an earlier look is instant; a sequence
    guard keeps stale renders from overwriting newer ones. */
+function paintBeautify(preview: DecoratedPreview) {
+  beautifyPreview = preview;
+  $<HTMLImageElement>("#beautifyImg").src = preview.image;
+  layoutRedactions();
+}
+
+async function demoDecoratedPreview(url: string, rectangles: readonly RedactionRect[]): Promise<DecoratedPreview> {
+  const content = { x: 0, y: 0, width: 1, height: 1 };
+  if (rectangles.length === 0) return { image: url, content };
+  const image = new Image();
+  await new Promise<void>((resolve, reject) => {
+    image.onload = () => resolve();
+    image.onerror = () => reject(new Error("demo image could not be decoded"));
+    image.src = url;
+  });
+  const canvas = document.createElement("canvas");
+  canvas.width = image.naturalWidth;
+  canvas.height = image.naturalHeight;
+  const context = canvas.getContext("2d");
+  if (!context) throw new Error("canvas is unavailable");
+  context.drawImage(image, 0, 0);
+  const pixels = context.getImageData(0, 0, canvas.width, canvas.height);
+  pixels.data.set(mosaicPixels(pixels.data, canvas.width, canvas.height, rectangles));
+  context.putImageData(pixels, 0, 0);
+  return { image: canvas.toDataURL("image/png"), content };
+}
+
 async function renderBeautify() {
   if (beautifyId === null) return;
+  const id = beautifyId;
+  const style = frameHistory.current;
+  // Even a cache hit invalidates an older in-flight render. Undo must never
+  // let an obsolete unredacted preview overwrite the restored state.
+  const seq = ++beautifyRenderSeq;
   syncBeautifyControls();
-  const key = JSON.stringify(frameStyle);
+  const key = `${id}:${JSON.stringify(style)}`;
   const cached = frameCache.get(key);
   if (cached) {
-    $<HTMLImageElement>("#beautifyImg").src = cached;
+    paintBeautify(cached);
     $("#beautifyLoading").hidden = true;
     return;
   }
-  const seq = ++beautifyRenderSeq;
   $("#beautifyLoading").hidden = false;
-  if (ctx.demoMode()) {
-    // The browser preview has no backend renderer; the queue thumb stands in
-    // so the controls can still be tried out.
-    const item = ctx.items().find((entry) => entry.id === beautifyId);
-    const url = item?.thumb ?? "";
-    if (seq === beautifyRenderSeq) {
-      if (url) $<HTMLImageElement>("#beautifyImg").src = url;
-      $("#beautifyLoading").hidden = true;
-    }
-    return;
-  }
   try {
-    const url = await AnyPic.previewDecorated(beautifyId, frameStyle);
-    frameCache.set(key, url);
-    if (seq !== beautifyRenderSeq || beautifyId === null) return;
-    $<HTMLImageElement>("#beautifyImg").src = url;
+    const item = ctx.items().find((entry) => entry.id === id);
+    const preview = ctx.demoMode()
+      ? await demoDecoratedPreview(item?.thumb ?? "", style.redactions ?? [])
+      : await AnyPic.previewDecorated(id, style);
+    if (seq !== beautifyRenderSeq || beautifyId !== id) return;
+    frameCache.set(key, preview);
+    paintBeautify(preview);
   } catch (error) {
     if (seq === beautifyRenderSeq) showError(error, t.beautifyPreviewFailed());
   } finally {
@@ -802,6 +999,7 @@ async function renderBeautify() {
 }
 
 function switchPreviewMode(mode: "compare" | "beautify") {
+  cancelRedactionDrag();
   previewMode = mode;
   const compare = mode === "compare";
   $("#compare").hidden = !compare;
@@ -845,12 +1043,13 @@ async function applyBeautify() {
 }
 
 function resetBeautify() {
-  frameStyle = defaultFrameStyle();
-  void renderBeautify();
+  cancelRedactionDrag();
+  commitFrameStyle(defaultFrameStyle());
 }
 
 function bindBeautify() {
   populateBeautifyControls();
+  bindRedaction();
 
   $("#previewTabs").addEventListener("click", (event) => {
     const button = (event.target as HTMLElement).closest<HTMLButtonElement>("button[data-mode]");
@@ -861,80 +1060,60 @@ function bindBeautify() {
   $("#beautifyBgKind").addEventListener("click", (event) => {
     const button = (event.target as HTMLElement).closest<HTMLButtonElement>("button[data-kind]");
     if (!button) return;
-    frameStyle.background = button.dataset.kind ?? "none";
-    void renderBeautify();
+    commitFrameStyle({ ...frameStyle, background: button.dataset.kind ?? "none" });
   });
   $("#beautifySwatches").addEventListener("click", (event) => {
     const button = (event.target as HTMLElement).closest<HTMLButtonElement>(".swatch");
     if (!button) return;
-    frameStyle.background = "solid";
-    frameStyle.backgroundColor = button.dataset.color ?? "#e7e7ea";
-    void renderBeautify();
+    commitFrameStyle({ ...frameStyle, background: "solid", backgroundColor: button.dataset.color ?? "#e7e7ea" });
   });
   $("#beautifyColor").addEventListener("input", (event) => {
-    frameStyle.background = "solid";
-    frameStyle.backgroundColor = (event.target as HTMLInputElement).value;
-    void renderBeautify();
+    commitFrameStyle({ ...frameStyle, background: "solid", backgroundColor: (event.target as HTMLInputElement).value });
   });
   $("#beautifyGradients").addEventListener("click", (event) => {
     const button = (event.target as HTMLElement).closest<HTMLButtonElement>(".swatch");
     if (!button) return;
-    frameStyle.background = "gradient";
-    frameStyle.backgroundGradient = button.dataset.gradient ?? "indigo";
-    void renderBeautify();
+    commitFrameStyle({ ...frameStyle, background: "gradient", backgroundGradient: button.dataset.gradient ?? "indigo" });
   });
   $("#beautifyPatterns").addEventListener("click", (event) => {
     const button = (event.target as HTMLElement).closest<HTMLButtonElement>(".swatch");
     if (!button) return;
-    frameStyle.background = "pattern";
-    frameStyle.backgroundPattern = button.dataset.pattern ?? "teal";
-    void renderBeautify();
+    commitFrameStyle({ ...frameStyle, background: "pattern", backgroundPattern: button.dataset.pattern ?? "teal" });
   });
   $("#beautifyPhotos").addEventListener("click", (event) => {
     const button = (event.target as HTMLElement).closest<HTMLButtonElement>(".swatch");
     if (!button) return;
-    frameStyle.background = "photo";
-    frameStyle.backgroundPhoto = button.dataset.photo ?? "alpine";
-    void renderBeautify();
+    commitFrameStyle({ ...frameStyle, background: "photo", backgroundPhoto: button.dataset.photo ?? "alpine" });
   });
   $("#beautifyPhotoBlur").addEventListener("input", (event) => {
-    frameStyle.background = "photo";
-    frameStyle.backgroundBlur = Number((event.target as HTMLInputElement).value);
-    void renderBeautify();
+    commitFrameStyle({ ...frameStyle, background: "photo", backgroundBlur: Number((event.target as HTMLInputElement).value) });
   });
   $("#beautifyPhotoDim").addEventListener("input", (event) => {
-    frameStyle.background = "photo";
-    frameStyle.backgroundDim = Number((event.target as HTMLInputElement).value);
-    void renderBeautify();
+    commitFrameStyle({ ...frameStyle, background: "photo", backgroundDim: Number((event.target as HTMLInputElement).value) });
   });
 
   $("#beautifyRadius").addEventListener("click", (event) => {
     const button = (event.target as HTMLElement).closest<HTMLButtonElement>("button[data-radius]");
     if (!button) return;
-    frameStyle.radius = button.dataset.radius ?? "medium";
-    void renderBeautify();
+    commitFrameStyle({ ...frameStyle, radius: button.dataset.radius ?? "medium" });
   });
   $("#beautifyRing").addEventListener("change", (event) => {
-    frameStyle.ring = (event.target as HTMLInputElement).checked;
-    void renderBeautify();
+    commitFrameStyle({ ...frameStyle, ring: (event.target as HTMLInputElement).checked });
   });
   $("#beautifyShadow").addEventListener("click", (event) => {
     const button = (event.target as HTMLElement).closest<HTMLButtonElement>("button[data-shadow]");
     if (!button) return;
-    frameStyle.shadow = button.dataset.shadow ?? "soft";
-    void renderBeautify();
+    commitFrameStyle({ ...frameStyle, shadow: button.dataset.shadow ?? "soft" });
   });
   $("#beautifyPadding").addEventListener("click", (event) => {
     const button = (event.target as HTMLElement).closest<HTMLButtonElement>("button[data-padding]");
     if (!button) return;
-    frameStyle.padding = button.dataset.padding ?? "normal";
-    void renderBeautify();
+    commitFrameStyle({ ...frameStyle, padding: button.dataset.padding ?? "normal" });
   });
   $("#beautifyRatio").addEventListener("click", (event) => {
     const button = (event.target as HTMLElement).closest<HTMLButtonElement>("button[data-ratio]");
     if (!button) return;
-    frameStyle.ratio = button.dataset.ratio ?? "origin";
-    void renderBeautify();
+    commitFrameStyle({ ...frameStyle, ratio: button.dataset.ratio ?? "origin" });
   });
 
   $("#beautifyReset").addEventListener("click", resetBeautify);

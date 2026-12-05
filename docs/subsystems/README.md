@@ -12,6 +12,7 @@
 | 一次压缩的不可变结果与 IPC | [outcome.md](outcome.md) |
 | 剪贴板：文件引用、位图回退、租约与临时副本 | [clipboard.md](clipboard.md) |
 | 截图链路（快捷键、美化工作台、归档） | [screenshot.md](screenshot.md) |
+| 美化工作台的矩形打码、坐标与历史 | [redaction.md](redaction.md) |
 | 更新器（检查、下载、代开安装） | [updater.md](updater.md) |
 | 文案与语言（目录、生成物、错误码） | [i18n.md](i18n.md) |
 

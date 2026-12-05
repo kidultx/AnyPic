@@ -3106,6 +3106,86 @@ func (msgs Messages) Beautify() string {
 	return Catalog.Format(msgs.locale, "beautify", nil)
 }
 
+// Redaction says "打码"
+// in the language the app shows.
+func Redaction() string { return In(i18n.Locale()).Redaction() }
+
+// Redaction says "打码"
+// in the language of msgs.
+func (msgs Messages) Redaction() string {
+	return Catalog.Format(msgs.locale, "redaction", nil)
+}
+
+// RedactionDraw says "画框"
+// in the language the app shows.
+func RedactionDraw() string { return In(i18n.Locale()).RedactionDraw() }
+
+// RedactionDraw says "画框"
+// in the language of msgs.
+func (msgs Messages) RedactionDraw() string {
+	return Catalog.Format(msgs.locale, "redactionDraw", nil)
+}
+
+// RedactionHint says "拖拽框选要隐藏的内容，可添加多个区域。应用后再导出或复制。"
+// in the language the app shows.
+func RedactionHint() string { return In(i18n.Locale()).RedactionHint() }
+
+// RedactionHint says "拖拽框选要隐藏的内容，可添加多个区域。应用后再导出或复制。"
+// in the language of msgs.
+func (msgs Messages) RedactionHint() string {
+	return Catalog.Format(msgs.locale, "redactionHint", nil)
+}
+
+// RedactionRegion says "区域 {n}"
+// in the language the app shows.
+func RedactionRegion(n int) string { return In(i18n.Locale()).RedactionRegion(n) }
+
+// RedactionRegion says "区域 {n}"
+// in the language of msgs.
+func (msgs Messages) RedactionRegion(n int) string {
+	return Catalog.Format(msgs.locale, "redactionRegion", map[string]any{"n": n})
+}
+
+// DeleteRedaction says "删除区域 {n}"
+// in the language the app shows.
+func DeleteRedaction(n int) string { return In(i18n.Locale()).DeleteRedaction(n) }
+
+// DeleteRedaction says "删除区域 {n}"
+// in the language of msgs.
+func (msgs Messages) DeleteRedaction(n int) string {
+	return Catalog.Format(msgs.locale, "deleteRedaction", map[string]any{"n": n})
+}
+
+// RedactionRegions says "打码区域"
+// in the language the app shows.
+func RedactionRegions() string { return In(i18n.Locale()).RedactionRegions() }
+
+// RedactionRegions says "打码区域"
+// in the language of msgs.
+func (msgs Messages) RedactionRegions() string {
+	return Catalog.Format(msgs.locale, "redactionRegions", nil)
+}
+
+// BeautifyHistory says "美化撤销与重做"
+// in the language the app shows.
+func BeautifyHistory() string { return In(i18n.Locale()).BeautifyHistory() }
+
+// BeautifyHistory says "美化撤销与重做"
+// in the language of msgs.
+func (msgs Messages) BeautifyHistory() string {
+	return Catalog.Format(msgs.locale, "beautifyHistory", nil)
+}
+
+// Redo says "重做"
+// in the language the app shows.
+func Redo() string { return In(i18n.Locale()).Redo() }
+
+// Redo says "重做"
+// in the language of msgs.
+func (msgs Messages) Redo() string {
+	return Catalog.Format(msgs.locale, "redo", nil)
+}
+
 // SwitchImage says "切换图片"
 // in the language the app shows.
 func SwitchImage() string { return In(i18n.Locale()).SwitchImage() }

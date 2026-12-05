@@ -70,6 +70,10 @@
   默认样式、渲染缓存清空——上一张的样式与渲染结果绝不泄漏到下一张;
   不写 localStorage,不进 Settings/settings.json。后端只渲染,
   `normalizeFrameStyle` 把任何输入兜底成已定义渲染。
+  `FrameStyle.Redactions` 另存当前图片的归一化矩形打码区；拖拽新增、逐个
+  删除与样式调整共用撤销/重做历史。先改原图像素，再绘制装饰；工作台预览
+  返回原图内容在画布里的实际位置，页面据此画框。坐标、像素与历史契约见
+  [redaction.md](redaction.md)，同样不进设置或其他持久状态。
 - 视觉参数(边距/圆角缩放、渐变预设表、图案表与平铺缩放、照片的 cover
   裁切/模糊/压暗、描边色、投影档位)定义在 `decorate.go` /
   `patterns.go` / `backgrounds.go`;页面侧的色板、渐变 chip、图案 chip 与
@@ -95,6 +99,8 @@
    上屏(结果按样式缓存)→「应用」→ `AnyPic.decorateItem(id, style)`
    → 写 `原名-美化.png` 在原文件旁 → item 重置为 ready → autoProcess
    开启时并入自动流程。
+   选中的打码区域已经写入该 PNG 的像素，后续压缩、导出和文件引用/位图复制
+   都读取这份图；前端轮廓只服务于编辑，不能代替像素处理。
 4. 对比 tab(status=done)保持原有压缩前后对比。
 
 ### Windows 自绘框选(默认路径)

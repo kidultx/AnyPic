@@ -367,11 +367,25 @@
           </div>
         </div>
         <div class="beautify" id="beautify" hidden>
-          <div class="beautify-stage">
-            <div class="beautify-loading" id="beautifyLoading" hidden><span class="loader"></span></div>
+          <div class="beautify-stage" id="beautifyStage">
             <img class="beautify-img" id="beautifyImg" data-i18n-alt="beautifyPreviewAlt" draggable="false" />
+            <div class="redaction-layer" id="redactionLayer" aria-hidden="true" hidden></div>
+            <div class="beautify-loading" id="beautifyLoading" hidden><span class="loader"></span></div>
           </div>
           <aside class="beautify-controls">
+            <div class="beautify-options">
+            <div class="beautify-field">
+              <div class="beautify-tool-head">
+                <span class="beautify-label" data-i18n="redaction"></span>
+                <button class="secondary-btn small redaction-tool" id="redactionTool" type="button" aria-pressed="false" data-i18n="redactionDraw"></button>
+              </div>
+              <p class="beautify-help" data-i18n="redactionHint"></p>
+              <div class="redaction-history" role="group" data-i18n-aria="beautifyHistory">
+                <button class="secondary-btn small" id="beautifyUndo" type="button" data-i18n="undo" disabled></button>
+                <button class="secondary-btn small" id="beautifyRedo" type="button" data-i18n="redo" disabled></button>
+              </div>
+              <ul class="redaction-list" id="redactionList" data-i18n-aria="redactionRegions" hidden></ul>
+            </div>
             <div class="beautify-field">
               <span class="beautify-label" data-i18n="background"></span>
               <div class="segmented beautify-seg" id="beautifyBgKind" role="group" data-i18n-aria="backgroundType">
@@ -452,6 +466,7 @@
                   <button data-ratio="16:9" aria-pressed="false">16:9</button>
                 </div>
               </div>
+            </div>
             </div>
             <div class="beautify-actions">
               <button class="secondary-btn" id="beautifyReset" type="button" data-i18n="reset"></button>
