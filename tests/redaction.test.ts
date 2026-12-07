@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { EditHistory, mosaicPixels, pointOnSource, rectangleFromDrag, sourceViewport } from "../src/redaction";
+import { redactionBlockSize } from "../src/redaction-block-size";
 
 describe("issue50 source-coordinate redaction", () => {
   test("the backend content rectangle excludes decorations and contain letterboxing", () => {
@@ -86,6 +87,47 @@ describe("issue50 beautify history", () => {
 });
 
 describe("issue50 browser demo mosaic pixels", () => {
+  test.each([
+    [120, 96, 12], [940, 640, 14], [562, 2000, 12], [563, 2000, 13],
+    [1920, 1080, 24], [2400, 1600, 36], [1600, 2400, 36],
+    [3840, 2160, 48], [4000, 3000, 67], [1, 4000, 12],
+  ])("Go-generated block size for %dx%d is %d", (width, height, expected) => {
+    expect(redactionBlockSize(width, height)).toBe(expected);
+  });
+
+  test("a 2400x1600 demo removes sub-glyph contrast within every 36px cell", () => {
+    const width = 2400, height = 1600;
+    const source = new Uint8ClampedArray(width * height * 4).fill(255);
+    const x0 = 108, y0 = 180, x1 = 180, y1 = 252;
+    // 12px strokes distinguish the old grid from 36px glyph-size blocks.
+    for (let y = y0; y < y1; y++) {
+      for (let x = x0; x < x1; x++) {
+        const shade = Math.floor((x - x0) / 12) % 2 ? 255 : 0;
+        source.set([shade, shade, shade, 255], (y * width + x) * 4);
+      }
+    }
+    const original = source.slice();
+    const result = mosaicPixels(source, width, height, [{
+      x: x0 / width, y: y0 / height, width: (x1 - x0) / width, height: (y1 - y0) / height,
+    }]);
+    for (let by = y0; by < y1; by += 36) {
+      for (let bx = x0; bx < x1; bx += 36) {
+        const shades = new Set<number>();
+        for (let y = by; y < by + 36; y++) {
+          for (let x = bx; x < bx + 36; x++) shades.add(result[(y * width + x) * 4]!);
+        }
+        // One shade means zero intra-cell variance and zero entropy. The
+        // old 12px implementation leaves both black and white strokes.
+        expect(shades.size).toBe(1);
+      }
+    }
+    expect(source).toEqual(original);
+    for (const [x, y] of [[x0 - 1, y0], [x1, y1 - 1], [0, 0]]) {
+      const i = (y! * width + x!) * 4;
+      expect(result.slice(i, i + 4)).toEqual(original.slice(i, i + 4));
+    }
+  });
+
   test.each([
     { edge: "exact", rect: { x: 0.25, y: 0.25, width: 0.5, height: 0.5 } },
     { edge: "pointer roundoff", rect: { x: 0.25 - 1e-15, y: 0.25 - 1e-15, width: 0.5 + 2e-15, height: 0.5 + 2e-15 } },

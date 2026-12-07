@@ -1,4 +1,5 @@
 import type { RedactionRect } from "./mygo";
+import { redactionBlockSize } from "./redaction-block-size";
 
 export interface Viewport {
   left: number;
@@ -96,7 +97,7 @@ export class EditHistory<T> {
 }
 
 /* The browser demo has no Go renderer. Pixelate only its existing thumb,
-   with the same 12-source-pixel blocks and alpha-aware averaging; real
+   with Go's generated source-size formula and alpha-aware averaging; real
    previews and exported files are always rendered in Go. */
 function pixelBoundary(value: number): number {
   const nearest = Math.round(value);
@@ -110,15 +111,16 @@ export function mosaicPixels(
   rectangles: readonly Readonly<RedactionRect>[],
 ): Uint8ClampedArray {
   const result = source.slice();
+  const blockSize = redactionBlockSize(width, height);
   for (const rect of rectangles) {
     if (![rect.x, rect.y, rect.width, rect.height].every(Number.isFinite) || rect.width <= 0 || rect.height <= 0) continue;
     const x0 = Math.max(0, Math.min(width, Math.floor(pixelBoundary(rect.x * width))));
     const y0 = Math.max(0, Math.min(height, Math.floor(pixelBoundary(rect.y * height))));
     const x1 = Math.max(0, Math.min(width, Math.ceil(pixelBoundary((rect.x + rect.width) * width))));
     const y1 = Math.max(0, Math.min(height, Math.ceil(pixelBoundary((rect.y + rect.height) * height))));
-    for (let by = y0; by < y1; by += 12) {
-      for (let bx = x0; bx < x1; bx += 12) {
-        const right = Math.min(x1, bx + 12), bottom = Math.min(y1, by + 12);
+    for (let by = y0; by < y1; by += blockSize) {
+      for (let bx = x0; bx < x1; bx += blockSize) {
+        const right = Math.min(x1, bx + blockSize), bottom = Math.min(y1, by + blockSize);
         let r = 0, g = 0, b = 0, a = 0;
         for (let y = by; y < bottom; y++) {
           for (let x = bx; x < right; x++) {

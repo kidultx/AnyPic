@@ -24,7 +24,12 @@ type DecoratedPreview struct {
 	Content RedactionRect `json:"content"`
 }
 
-const redactionBlockSize = 12
+// The oriented source determines the privacy scale, before any preview resize.
+// bun run generate translates this function into the browser demo's helper;
+// keep the formula here rather than maintaining a second TypeScript version.
+func redactionBlockSize(w, h int) int {
+	return max(12, int(math.Round(float64(min(w, h))/45)))
+}
 
 // redactedImage overlays only selected pixels. Delegating all other colors to
 // the source avoids quantizing straight-alpha or sixteen-bit source pixels to
@@ -122,9 +127,9 @@ func snapRedactionPixel(value float64) float64 {
 	return value
 }
 
-// redactImage averages fixed-size blocks inside each rectangle. Every block
-// samples the immutable source, including for overlapping rectangles, and
-// only selected pixels are written. All premultiplied RGBA channels, including
+// redactImage averages source-size-adaptive blocks inside each rectangle.
+// Every block samples the immutable source, including overlapping rectangles,
+// and only selected pixels are written. All premultiplied RGBA channels, including
 // alpha, are averaged: detail carried only by transparency is redacted too,
 // fully transparent blocks stay transparent, and no opaque matte is introduced.
 func redactImage(src image.Image, rects []RedactionRect) image.Image {
@@ -133,6 +138,7 @@ func redactImage(src image.Image, rects []RedactionRect) image.Image {
 		return src
 	}
 	b := src.Bounds()
+	blockSize := redactionBlockSize(b.Dx(), b.Dy())
 	areas := make([]image.Rectangle, 0, len(rects))
 	var coverage image.Rectangle
 	for _, r := range rects {
@@ -150,9 +156,9 @@ func redactImage(src image.Image, rects []RedactionRect) image.Image {
 		selected: make([]uint64, (b.Dx()*b.Dy()+63)/64),
 	}
 	for _, area := range areas {
-		for by := area.Min.Y; by < area.Max.Y; by += redactionBlockSize {
-			for bx := area.Min.X; bx < area.Max.X; bx += redactionBlockSize {
-				block := image.Rect(bx, by, min(bx+redactionBlockSize, area.Max.X), min(by+redactionBlockSize, area.Max.Y))
+		for by := area.Min.Y; by < area.Max.Y; by += blockSize {
+			for bx := area.Min.X; bx < area.Max.X; bx += blockSize {
+				block := image.Rect(bx, by, min(bx+blockSize, area.Max.X), min(by+blockSize, area.Max.Y))
 				var sumR, sumG, sumB, sumA uint64
 				for y := block.Min.Y; y < block.Max.Y; y++ {
 					for x := block.Min.X; x < block.Max.X; x++ {

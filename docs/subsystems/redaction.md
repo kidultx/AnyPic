@@ -16,7 +16,14 @@
 - `normalizeRedactions` 拒绝空、非法浮点与完全越界矩形，其余裁切到图内。
   去除整数像素边界上的浮点误差后，左上取 floor、右下取 ceil，完整覆盖
   拖拽选区且不多改边界外的一列或一行。
-- `redactionBlockSize` 固定为 12 源像素。`redactImage` 对每个矩形内的块平均
+- `redactionBlockSize(w,h)` 按修正方向后的完整源图尺寸计算
+  `max(12, round(min(w,h)/45))`，在预览缩放前打码：2400×1600 为 36px，
+  3840×2160 为 48px，4000×3000 为 67px。公式只写在 `redaction.go`，
+  `bun run generate` 先由 [tools/generate-redaction](../../tools/generate-redaction/main.go)
+  翻译 Go AST，生成 [src/redaction-block-size.ts](../../src/redaction-block-size.ts)，
+  再执行 MyGo 生成。demo 调用生成函数，不能另写公式；不支持的表达式
+  变更会令生成失败，测试同时核对当前源码与生成字节。
+  `redactImage` 对每个矩形内的块平均
   全部预乘 RGBA 通道，包括 alpha，避免只由透明度携带的文字或图案仍然
   可辨。完全透明块保持透明，不以黑色或白色铺底；选区外像素与输入图不变。
   原尺寸渲染的框外直接读取原图，避免半透明像素再次量化。预览缩放使用
@@ -50,8 +57,9 @@
    新矩形或另一张图片。
 4. 点击「应用」 → `DecorateItem(id, style)` 写独立美化 PNG → 条目回到 ready。
    随后的压缩、导出、P0-1 文件引用复制及 PNG 位图回退都读取已打码的文件。
-5. `dev:web` 使用现有 demo 缩略图，通过 Canvas 做相同的 12 像素块马赛克，
-   用于检查交互；应用文件仍由桌面端 Go 渲染。
+5. `dev:web` 使用现有 demo 缩略图，通过 Canvas 调用同一个生成公式。
+   按实际位图尺寸（当前合成缩略图为 720×540）计算，不把 demo 条目的
+   6016px 元数据当成真实画布。桌面端始终先处理完整源图，再缩放预览。
 
 ## 状态转换
 
@@ -78,7 +86,7 @@
 ```sh
 go test -race -run 'TestIssue50|TestIssue1|TestDecorateScaled' .
 go vet ./...
-go test -race -timeout 30m ./...
+go test -race -count=1 -timeout 25m ./...
 bun run typecheck
 bun test
 bun run generate
@@ -96,3 +104,13 @@ bun run dev:web
 `tests/preview_issue50.test.ts` 调用真实页面绑定并分发事件，守三个控件各
 连续 50 次 input + 一次 change 只增加一条历史，75 条旧打码历史全部保留，
 以及一个在途 IPC + 最新待处理帧、缓存撤销、关闭、换图和过期错误。
+
+`redaction_adaptive_issue50_test.go` 使用本机合成的
+[2400×1600、36px Arial/Hiragino 文字图](../../testdata/issue-50/README.md)。
+原图有 46 个字号尺度单元的方差超过 1000；原尺寸马赛克及应用后的 PNG
+中，每个 36×36 单元的灰度方差与 Shannon 熵都不超过 0.01，字形内部结构
+被移除。旧 12px 代码明确失败（首个单元方差 2000.17、熵 1.880 bits），
+不能用仅“像素变了”的断言替代。原来的 120×96 / `basicfont.Face7x13`
+测试保留。demo 的 2400×1600 用例同样要求每个 36px 单元只剩一档颜色。
+这些统计验证本复现图的字号尺度结构，不构成所有字体或字典攻击均无法
+恢复的保证。
