@@ -2,8 +2,6 @@ package main
 
 import (
 	"bytes"
-	"encoding/binary"
-	"hash/crc32"
 	"image"
 	"image/color"
 	"image/png"
@@ -124,9 +122,13 @@ func TestIssue49PlatformPolicyPreservesPNGOnlyLinuxPaste(t *testing.T) {
 	}
 }
 
-func TestIssue49FourKPNGExceedsNativeBitmapBudgetButKeepsFile(t *testing.T) {
+func TestIssue49NoisyFourKPNGExceedsBufferBudgetButKeepsFile(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "4k.png")
-	writePNG(t, path, image.NewNRGBA(image.Rect(0, 0, 3840, 2160)))
+	// A real 4K PNG with incompressible pixels exceeds 50MiB in its three
+	// held encoded buffers. Compact PNGs no longer pay unallocated DIB costs.
+	if err := os.WriteFile(path, noisyIssue49FourKPNG(t), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	for _, platform := range []string{"darwin", "windows", "linux"} {
 		t.Run(platform, func(t *testing.T) {
 			service, item, _ := clipboardFixture(t)
@@ -152,43 +154,33 @@ func TestIssue49FourKPNGExceedsNativeBitmapBudgetButKeepsFile(t *testing.T) {
 	}
 }
 
-func TestIssue49BitmapBudgetIncludes16BitAndWidePNGWorkBuffers(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "16bit.png")
-	writePNG(t, path, image.NewNRGBA64(image.Rect(0, 0, 1900, 1800)))
-	data, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
+func TestIssue49TranscodeBudgetIncludes16BitAndWideWorkBuffers(t *testing.T) {
+	setIssue49BitmapPlatform(t, "darwin")
+	config := image.Config{Width: 2400, Height: 2000, ColorModel: color.NRGBAModel}
+	if clipboardBitmapEncodedLimit(config, nil, false, clipboardBitmapMaxBytes) <= 0 {
+		t.Fatal("ordinary 8-bit decode should fit")
 	}
-	if bitmap, reason := prepareClipboardBitmap(data, issue49BitmapBudget()); bitmap != nil || reason != "memory" {
-		t.Fatalf("16-bit PNG allocated over-budget native pixels: bitmap=%d, reason=%q", len(bitmap), reason)
+	config.ColorModel = color.NRGBA64Model
+	if clipboardBitmapEncodedLimit(config, nil, false, clipboardBitmapMaxBytes) != 0 {
+		t.Fatal("16-bit decode bypassed its larger pixel budget")
 	}
-	// The literal wide dimensions reproduce the row-buffer risk without
-	// allocating a 3-million-pixel image. A CRC-valid IHDR passes DecodeConfig;
-	// lack of IDAT must never matter because the memory check comes first.
-	wide := append([]byte(nil), pngSignature...)
-	var header [13]byte
-	binary.BigEndian.PutUint32(header[0:4], 3_000_000)
-	binary.BigEndian.PutUint32(header[4:8], 1)
-	header[8], header[9] = 8, 6 // 8-bit RGBA
-	wide = append(wide, 0, 0, 0, 13)
-	chunk := append([]byte("IHDR"), header[:]...)
-	wide = append(wide, chunk...)
-	var checksum [4]byte
-	binary.BigEndian.PutUint32(checksum[:], crc32.ChecksumIEEE(chunk))
-	wide = append(wide, checksum[:]...)
-	if _, _, err := image.DecodeConfig(bytes.NewReader(wide)); err != nil {
-		t.Fatalf("wide fixture must reach the budget check: %v", err)
+	// The literal width reproduces the six PNG filter-row buffers without
+	// allocating the pixels; a size check must still precede full decoding.
+	config = image.Config{Width: 3_000_000, Height: 1, ColorModel: color.NRGBAModel}
+	if clipboardBitmapEncodedLimit(config, nil, false, clipboardBitmapMaxBytes) != 0 {
+		t.Fatal("extreme-width transcode bypassed filter-row budget")
 	}
-	if bitmap, reason := prepareClipboardBitmap(wide, issue49BitmapBudget()); bitmap != nil || reason != "memory" {
-		t.Fatalf("extreme-width PNG bypassed row budget: bitmap=%d, reason=%q", len(bitmap), reason)
+	config.Width, config.Height = int(^uint(0)>>1), 2
+	if clipboardBitmapEncodedLimit(config, nil, false, clipboardBitmapMaxBytes) != 0 {
+		t.Fatal("corrupt dimensions overflowed the transcode budget")
 	}
-	config := image.Config{Width: 1500, Height: 1500, ColorModel: color.NRGBAModel}
+	config = image.Config{Width: 1500, Height: 1500, ColorModel: color.NRGBAModel}
 	plain := make([]byte, 29)
 	interlaced := append([]byte(nil), plain...)
 	interlaced[28] = 1
-	if clipboardBitmapEncodedLimit(config, interlaced, true, clipboardBitmapMaxBytes) >=
+	if clipboardBitmapEncodedLimit(config, interlaced, true, clipboardBitmapMaxBytes) !=
 		clipboardBitmapEncodedLimit(config, plain, true, clipboardBitmapMaxBytes) {
-		t.Fatal("Adam7 pass buffer did not reduce the available PNG byte budget")
+		t.Fatal("PNG reuse charged Adam7 buffers that are never allocated")
 	}
 }
 
@@ -249,14 +241,22 @@ func TestIssue49JPEGTIFFAlsoOffersAPNGRepresentation(t *testing.T) {
 
 func BenchmarkIssue49ClipboardBitmap(b *testing.B) {
 	for _, size := range []struct {
-		name          string
+		name, format  string
 		width, height int
+		memoryOnly    bool
 	}{
-		{"1080pJPEG", 1920, 1080}, {"4KPNG", 3840, 2160},
+		{"1080pJPEG", "JPEG", 1920, 1080, false},
+		{"1440pJPEG", "JPEG", 2560, 1440, false},
+		{"1440pJPEGMemoryOnly", "JPEG", 2560, 1440, true},
+		{"RetinaPNG", "PNG", 3024, 1964, false},
+		{"4KPNG", "PNG", 3840, 2160, false},
+		{"4KNoisyPNG", "noise", 3840, 2160, false},
 	} {
 		b.Run(size.name, func(b *testing.B) {
 			var data []byte
-			if size.name == "4KPNG" {
+			if size.format == "noise" {
+				data = noisyIssue49FourKPNG(b)
+			} else if size.format == "PNG" {
 				var buffer bytes.Buffer
 				encoder := png.Encoder{CompressionLevel: png.BestSpeed}
 				if err := encoder.Encode(&buffer, gradientImage(size.width, size.height, false)); err != nil {
@@ -270,11 +270,30 @@ func BenchmarkIssue49ClipboardBitmap(b *testing.B) {
 					b.Fatal(err)
 				}
 			}
+			budget := issue49BitmapBudget()
+			if size.memoryOnly {
+				budget = frozenIssue49BitmapBudget()
+			}
+			var timeOmissions, memoryOmissions, unavailable, bitmapBytes int64
 			b.ReportAllocs()
 			b.ResetTimer()
 			for b.Loop() {
-				_, _ = prepareClipboardBitmap(data, issue49BitmapBudget())
+				bitmap, reason := prepareClipboardBitmap(data, budget)
+				bitmapBytes += int64(len(bitmap))
+				switch reason {
+				case "time":
+					timeOmissions++
+				case "memory":
+					memoryOmissions++
+				case "unavailable":
+					unavailable++
+				}
 			}
+			b.ReportMetric(float64(len(data)), "source_B")
+			b.ReportMetric(float64(bitmapBytes)/float64(b.N), "PNG_B/op")
+			b.ReportMetric(float64(timeOmissions)/float64(b.N), "time_omit/op")
+			b.ReportMetric(float64(memoryOmissions)/float64(b.N), "memory_omit/op")
+			b.ReportMetric(float64(unavailable)/float64(b.N), "unavailable/op")
 		})
 	}
 }

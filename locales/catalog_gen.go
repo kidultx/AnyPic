@@ -2368,16 +2368,28 @@ func (msgs Messages) CopiedFileAndImageAnimated(format string, size string, bitm
 	return Catalog.Format(msgs.locale, "copiedFileAndImageAnimated", map[string]any{"format": format, "size": size, "bitmap": bitmap})
 }
 
-// CopiedFileBitmapLimited says "已复制文件 · {format} · {size}（PNG 超出 200ms / 50MiB …"
+// CopiedFileBitmapTimeLimited says "已复制文件 · {format} · {size}（PNG 准备超过 200ms，未附位图，部分应用可能无法粘贴图片）"
 // in the language the app shows.
-func CopiedFileBitmapLimited(format string, size string) string {
-	return In(i18n.Locale()).CopiedFileBitmapLimited(format, size)
+func CopiedFileBitmapTimeLimited(format string, size string) string {
+	return In(i18n.Locale()).CopiedFileBitmapTimeLimited(format, size)
 }
 
-// CopiedFileBitmapLimited says "已复制文件 · {format} · {size}（PNG 超出 200ms / 50MiB …"
+// CopiedFileBitmapTimeLimited says "已复制文件 · {format} · {size}（PNG 准备超过 200ms，未附位图，部分应用可能无法粘贴图片）"
 // in the language of msgs.
-func (msgs Messages) CopiedFileBitmapLimited(format string, size string) string {
-	return Catalog.Format(msgs.locale, "copiedFileBitmapLimited", map[string]any{"format": format, "size": size})
+func (msgs Messages) CopiedFileBitmapTimeLimited(format string, size string) string {
+	return Catalog.Format(msgs.locale, "copiedFileBitmapTimeLimited", map[string]any{"format": format, "size": size})
+}
+
+// CopiedFileBitmapMemoryLimited says "已复制文件 · {format} · {size}（PNG 额外内存估算超出 50MiB…"
+// in the language the app shows.
+func CopiedFileBitmapMemoryLimited(format string, size string) string {
+	return In(i18n.Locale()).CopiedFileBitmapMemoryLimited(format, size)
+}
+
+// CopiedFileBitmapMemoryLimited says "已复制文件 · {format} · {size}（PNG 额外内存估算超出 50MiB…"
+// in the language of msgs.
+func (msgs Messages) CopiedFileBitmapMemoryLimited(format string, size string) string {
+	return Catalog.Format(msgs.locale, "copiedFileBitmapMemoryLimited", map[string]any{"format": format, "size": size})
 }
 
 // CopiedFileBitmapUnavailable says "已复制文件 · {format} · {size}（无法生成 PNG 位图，部分应用可能无法粘贴图片）"

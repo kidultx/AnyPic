@@ -66,12 +66,23 @@ describe("issue49 clipboard copy presentation", () => {
     }
   });
 
-  test.each(["zh-Hans", "en"])("a budget downgrade explicitly discloses the absent bitmap in %s", (locale) => {
+  test.each([
+    ["zh-Hans", "time", "已复制文件 · WEBP · 166 KB（PNG 准备超过 200ms，未附位图，部分应用可能无法粘贴图片）", "50MiB"],
+    ["zh-Hans", "memory", "已复制文件 · WEBP · 166 KB（PNG 额外内存估算超出 50MiB，未附位图，部分应用可能无法粘贴图片）", "200ms"],
+    ["en", "time", "Copied file · WEBP · 166 KB (PNG preparation exceeded 200ms; bitmap omitted, some apps may not paste an image)", "50MiB"],
+    ["en", "memory", "Copied file · WEBP · 166 KB (estimated extra PNG memory exceeds 50MiB; bitmap omitted, some apps may not paste an image)", "200ms"],
+  ] as const)("%s %s downgrade names its actual reason for direct, automatic and tray copies", (locale, bitmapOmitted, expected, otherLimit) => {
     const messages = messagesIn(locale);
-    for (const bitmapOmitted of ["memory", "time"]) {
-      const copy = { ...payload(true), bitmapOmitted };
-      expect(clipboardCopyMessage(copy, messages, formatSize)).toBe(messages.copiedFileBitmapLimited("WEBP", "166 KB"));
-    }
+    const copy = { ...payload(true), bitmapOmitted };
+    const direct = clipboardCopyMessage(copy, messages, formatSize);
+    expect(direct).toBe(expected);
+    expect(direct).not.toContain(otherLimit);
+    const outcome = { copied: true, skipped: false, name: "capture.webp", clipboard: copy } as CopyOutcome;
+    expect(clipboardOutcomeMessage(outcome, messages, formatSize)).toBe(expected);
+  });
+
+  test.each(["zh-Hans", "en"])("an unavailable bitmap keeps the distinct error hint in %s", (locale) => {
+    const messages = messagesIn(locale);
     expect(clipboardCopyMessage({ ...payload(true), bitmapOmitted: "unavailable" }, messages, formatSize))
       .toBe(messages.copiedFileBitmapUnavailable("WEBP", "166 KB"));
   });

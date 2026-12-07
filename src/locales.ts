@@ -924,9 +924,13 @@ export interface Messages {
    */
   copiedFileAndImageAnimated(format: string, size: string, bitmap: string): string;
   /**
-   * `已复制文件 · {format} · {size}（PNG 超出 200ms / 50MiB 预算，未附位图，部分应用可能无法粘贴图片）`
+   * `已复制文件 · {format} · {size}（PNG 准备超过 200ms，未附位图，部分应用可能无法粘贴图片）`
    */
-  copiedFileBitmapLimited(format: string, size: string): string;
+  copiedFileBitmapTimeLimited(format: string, size: string): string;
+  /**
+   * `已复制文件 · {format} · {size}（PNG 额外内存估算超出 50MiB，未附位图，部分应用可能无法粘贴图片）`
+   */
+  copiedFileBitmapMemoryLimited(format: string, size: string): string;
   /**
    * `已复制文件 · {format} · {size}（无法生成 PNG 位图，部分应用可能无法粘贴图片）`
    */
@@ -2243,7 +2247,8 @@ const catalog = createCatalog<Messages>({
     "copiedFile": ["format", "size"],
     "copiedFileAndImage": ["format", "size", "bitmap"],
     "copiedFileAndImageAnimated": ["format", "size", "bitmap"],
-    "copiedFileBitmapLimited": ["format", "size"],
+    "copiedFileBitmapTimeLimited": ["format", "size"],
+    "copiedFileBitmapMemoryLimited": ["format", "size"],
     "copiedFileBitmapUnavailable": ["format", "size"],
     "copied": [],
     "copiedCompressed": [],
@@ -2746,7 +2751,8 @@ const catalog = createCatalog<Messages>({
       "copiedFile": "已复制文件 · {format} · {size}",
       "copiedFileAndImage": "已复制文件 · {format} · {size} + PNG 位图 · {bitmap}",
       "copiedFileAndImageAnimated": "已复制文件 · {format} · {size} + PNG 位图（动图仅首帧） · {bitmap}",
-      "copiedFileBitmapLimited": "已复制文件 · {format} · {size}（PNG 超出 200ms / 50MiB 预算，未附位图，部分应用可能无法粘贴图片）",
+      "copiedFileBitmapTimeLimited": "已复制文件 · {format} · {size}（PNG 准备超过 200ms，未附位图，部分应用可能无法粘贴图片）",
+      "copiedFileBitmapMemoryLimited": "已复制文件 · {format} · {size}（PNG 额外内存估算超出 50MiB，未附位图，部分应用可能无法粘贴图片）",
       "copiedFileBitmapUnavailable": "已复制文件 · {format} · {size}（无法生成 PNG 位图，部分应用可能无法粘贴图片）",
       "copied": "已复制到剪贴板",
       "copiedCompressed": "压缩结果已复制到剪贴板",
@@ -3248,7 +3254,8 @@ const catalog = createCatalog<Messages>({
       "copiedFile": "Copied file · {format} · {size}",
       "copiedFileAndImage": "Copied file · {format} · {size} + PNG bitmap · {bitmap}",
       "copiedFileAndImageAnimated": "Copied file · {format} · {size} + PNG bitmap (first animation frame only) · {bitmap}",
-      "copiedFileBitmapLimited": "Copied file · {format} · {size} (PNG exceeds the 200ms / 50MiB budget; bitmap omitted, some apps may not paste an image)",
+      "copiedFileBitmapTimeLimited": "Copied file · {format} · {size} (PNG preparation exceeded 200ms; bitmap omitted, some apps may not paste an image)",
+      "copiedFileBitmapMemoryLimited": "Copied file · {format} · {size} (estimated extra PNG memory exceeds 50MiB; bitmap omitted, some apps may not paste an image)",
       "copiedFileBitmapUnavailable": "Copied file · {format} · {size} (PNG bitmap unavailable; some apps may not paste an image)",
       "copied": "Copied to the clipboard",
       "copiedCompressed": "Compressed result copied to the clipboard",

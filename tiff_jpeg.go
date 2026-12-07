@@ -2,9 +2,8 @@ package main
 
 // x/image/tiff decodes the common TIFF layouts but not JPEG-compressed
 // strips (compression 7), which cameras and image editors commonly write.
-// Those files pass DecodeConfig, so they enter the queue, but every full
-// decode fails; the thumbnail step swallows the error and the page falls
-// back to the placeholder icon. The strips themselves hold ordinary JPEG
+// Common layouts pass DecodeConfig, while some layouts accepted by our strip
+// reader fail even that metadata probe. The strips hold ordinary JPEG
 // streams, so decoding each strip and stacking the rows recovers them
 // without adding a TIFF library.
 
@@ -13,6 +12,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"image"
+	"image/color"
 	"image/draw"
 	"image/jpeg"
 	"io"
@@ -34,7 +34,32 @@ const (
 // Keep the parser's memory bounded when a corrupt header claims huge arrays.
 const tiffMaxEntryValues = 1 << 20
 
-func decodeJPEGTIFF(r io.ReaderAt) (image.Image, error) {
+type jpegTIFFLayout struct {
+	width, height int
+	offsets       []uint32
+	counts        []uint32
+	tables        []byte
+}
+
+// decodeJPEGTIFFConfig reads the same supported layout as the full fallback,
+// without reading JPEG strips/tables or allocating a pixel canvas. Clipboard
+// callers can reject dimensions against their memory budget before decoding.
+func decodeJPEGTIFFConfig(r io.ReaderAt) (image.Config, error) {
+	layout, err := readJPEGTIFFLayout(r, false)
+	if err != nil || layout.width <= 0 || layout.height <= 0 {
+		return image.Config{}, errUnsupportedTIFF
+	}
+	for _, count := range layout.counts {
+		if count == 0 || count > 64<<20 {
+			return image.Config{}, errUnsupportedTIFF
+		}
+	}
+	// The full fallback always assembles eight-bit strips into an RGBA canvas,
+	// including grayscale JPEG strips. Its four-byte config matches that cost.
+	return image.Config{ColorModel: color.RGBAModel, Width: layout.width, Height: layout.height}, nil
+}
+
+func readJPEGTIFFLayout(r io.ReaderAt, readTables bool) (*jpegTIFFLayout, error) {
 	var head [8]byte
 	if _, err := r.ReadAt(head[:], 0); err != nil {
 		return nil, errUnsupportedTIFF
@@ -71,6 +96,16 @@ func decodeJPEGTIFF(r io.ReaderAt) (image.Image, error) {
 	for i := 0; i < entryCount; i++ {
 		raw := rawEntries[i*12 : (i+1)*12]
 		tag := order.Uint16(raw[0:])
+		if !readTables {
+			// Only layout metadata matters to the bounded config probe. In
+			// particular, do not follow an out-of-line JPEG table or an
+			// unrelated tag to read compressed data before the budget check.
+			switch tag {
+			case 256, 257, 258, 259, 262, 273, 277, 279, 284:
+			default:
+				continue
+			}
+		}
 		typ := order.Uint16(raw[2:])
 		count := order.Uint32(raw[4:])
 		data, ok := tiffEntryData(r, order, typ, count, raw[8:12])
@@ -129,8 +164,17 @@ func decodeJPEGTIFF(r io.ReaderAt) (image.Image, error) {
 	if !ok || len(counts) != len(offsets) {
 		return nil, errUnsupportedTIFF
 	}
+	return &jpegTIFFLayout{width: int(width), height: int(height), offsets: offsets, counts: counts, tables: jpegTables}, nil
+}
 
-	canvas := image.NewRGBA(image.Rect(0, 0, int(width), int(height)))
+func decodeJPEGTIFF(r io.ReaderAt) (image.Image, error) {
+	layout, err := readJPEGTIFFLayout(r, true)
+	if err != nil {
+		return nil, err
+	}
+	width, height := layout.width, layout.height
+	offsets, counts, jpegTables := layout.offsets, layout.counts, layout.tables
+	canvas := image.NewRGBA(image.Rect(0, 0, width, height))
 	y := 0
 	for i, offset := range offsets {
 		if counts[i] == 0 || counts[i] > 64<<20 {

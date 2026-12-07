@@ -27,13 +27,23 @@ type clipboardBitmapBudget struct {
 	now      func() time.Time
 }
 
-// Estimate additional image/row/native buffers and six encoded-byte copies,
-// not merely the compressed size. A small 4K PNG can need >50 MiB for Windows
-// DIB consumers. Check dimensions before decoding, including 16-bit and Adam7
-// buffers; do not defer expensive encoding to a main-thread provider.
+// Bound PNG preparation and retained encoded buffers, not the receiving
+// application's memory. PNG reuse holds only byte buffers; Windows' delayed
+// CF_DIB conversion happens later and is outside that reuse budget. Transcodes
+// estimate decoding/encoding and native publication separately: publication
+// does not retain the source decode. Never encode in a UI provider.
 func prepareClipboardBitmap(data []byte, budget clipboardBitmapBudget) (bitmap []byte, omitted string) {
 	start := budget.now()
 	config, _, err := image.DecodeConfig(bytes.NewReader(data))
+	if err != nil {
+		// The standard TIFF decoder rejects some layouts that our existing
+		// JPEG-strip fallback accepts. Read only its metadata here, so its
+		// canvas is still subject to the budget before any full decode.
+		config, err = decodeJPEGTIFFConfig(bytes.NewReader(data))
+	}
+	if budget.now().Sub(start) > budget.maxTime {
+		return nil, "time"
+	}
 	if err != nil || config.Width <= 0 || config.Height <= 0 {
 		return nil, "unavailable"
 	}
@@ -41,9 +51,6 @@ func prepareClipboardBitmap(data []byte, budget clipboardBitmapBudget) (bitmap [
 	maxEncoded := clipboardBitmapEncodedLimit(config, data, isPNG, budget.maxBytes)
 	if maxEncoded <= 0 {
 		return nil, "memory"
-	}
-	if budget.now().Sub(start) > budget.maxTime {
-		return nil, "time"
 	}
 	if isPNG {
 		if int64(len(data)) > maxEncoded {
@@ -65,6 +72,19 @@ func prepareClipboardBitmap(data []byte, budget clipboardBitmapBudget) (bitmap [
 		return nil, "unavailable"
 	}
 	img = normalizeDecodedImage(img)
+	if budget.now().Sub(start) > budget.maxTime {
+		return nil, "time"
+	}
+	// Use the actual oriented/normalized output model: an unrotated JPEG
+	// stays YCbCr and PNG preserves its 16-bit RGB conversion, while WebP's
+	// normalized NRGBA is eight-bit. Do not quantize pixels to fit a budget.
+	bounds := img.Bounds()
+	maxEncoded = min(maxEncoded, clipboardBitmapNativeEncodedLimit(image.Config{
+		ColorModel: img.ColorModel(), Width: bounds.Dx(), Height: bounds.Dy(),
+	}, int64(len(data)), budget.maxBytes))
+	if maxEncoded <= 0 {
+		return nil, "memory"
+	}
 	writer := clipboardBitmapWriter{budget: budget, start: start, maxEncoded: maxEncoded}
 	// Fast lossless encoding keeps the browser representation responsive; it
 	// never changes the independently retained compressed file's exact bytes.
@@ -83,37 +103,72 @@ func prepareClipboardBitmap(data []byte, budget clipboardBitmapBudget) (bitmap [
 }
 
 func clipboardBitmapEncodedLimit(config image.Config, data []byte, isPNG bool, limit int64) int64 {
+	if limit <= 0 || config.Width <= 0 || config.Height <= 0 {
+		return 0
+	}
+	if isPNG {
+		// Original bytes are also the PNG output: source + immutable transfer
+		// snapshot + native payload. No decoder, clone or filter rows exist.
+		return limit / 3
+	}
 	decodedBytes := int64(4)
 	switch config.ColorModel.Convert(color.NRGBA64{}).(type) {
 	case color.RGBA64, color.NRGBA64, color.Gray16, color.Alpha16:
 		decodedBytes = 8
 	}
-	// PNG can be reused. Other formats need room for an oriented 4-byte clone
-	// as well as decoding and the DIB/native buffers. An interlaced PNG also
-	// keeps a decoded pass image while assembling the full image.
-	pixelBytes := decodedBytes + 8
-	if !isPNG {
-		pixelBytes += 4
-	} else if len(data) > 28 && data[28] == 1 {
-		pixelBytes += decodedBytes
-	}
-	// Two full-width filter rows, plus fixed encoder/decoder bookkeeping.
-	// Reject before each multiplication so untrusted headers cannot overflow.
-	remaining := limit - 64*1024
+	// Count the source once, two output-buffer capacities during encoding,
+	// and three encoded buffers during publication (output, snapshot, native).
+	// Taking the smaller phase limit avoids summing a finished source decode
+	// with Windows' later PNG decode / DIB / native DIB copy.
+	remaining := limit - int64(len(data))
 	width, height := int64(config.Width), int64(config.Height)
-	rowWidth := width
-	if !isPNG {
-		rowWidth = max(width, height)
-	} // EXIF may rotate before PNG encoding.
-	if remaining <= 2 || rowWidth > (remaining-2)/(2*decodedBytes) {
+	rowWidth := max(width, height) // EXIF may rotate before PNG encoding.
+	// BestSpeed's flate state plus all six filter/previous rows. Divide before
+	// multiplying so extreme or corrupt dimensions cannot overflow.
+	const encoderWorkBytes = 1 << 20
+	const rowBytesPerPixel = 8 // Also covers JPEG's lossless RGB16 conversion.
+	if remaining <= encoderWorkBytes+6 || rowWidth > (remaining-encoderWorkBytes-6)/(6*rowBytesPerPixel) {
 		return 0
 	}
-	remaining -= 2*decodedBytes*rowWidth + 2
-	if width > remaining/pixelBytes/height {
+	encoding := remaining - encoderWorkBytes - 6*rowBytesPerPixel*rowWidth - 6
+	encoding = clipboardBitmapAfterPixels(encoding, config, decodedBytes+4) // Decode + possible EXIF clone.
+	// Native pixel work is checked after decoding, using the actual PNG
+	// output model. This predecode check still bounds every source canvas.
+	return min(encoding/2, remaining/3)
+}
+
+func clipboardBitmapNativeEncodedLimit(config image.Config, sourceBytes, limit int64) int64 {
+	if sourceBytes < 0 || limit <= sourceBytes || config.Width <= 0 || config.Height <= 0 {
 		return 0
 	}
-	remaining -= width * height * pixelBytes
-	return remaining / 6
+	remaining := limit - sourceBytes
+	if clipboardPlatform == "windows" {
+		pngPixelBytes := int64(8)
+		if _, paletted := config.ColorModel.(color.Palette); paletted {
+			pngPixelBytes = 4
+		} else {
+			switch config.ColorModel {
+			case color.GrayModel, color.RGBAModel, color.NRGBAModel, color.AlphaModel:
+				pngPixelBytes = 4
+			}
+		}
+		// MyGo's provider returns only Go DIB bytes; its decoded PNG is not
+		// retained when those bytes are copied to native memory. The two
+		// stages therefore cost max(PNG decode + DIB, DIB + native copy),
+		// i.e. 8 B/px for eight-bit PNG and 12 B/px for RGB16 PNG. macOS/Linux
+		// publish PNG bytes directly and must not pay for Windows' DIB work.
+		const dibHeaderBytes = 40
+		remaining = clipboardBitmapAfterPixels(remaining-2*dibHeaderBytes, config, max(pngPixelBytes+4, 8))
+	}
+	return remaining / 3
+}
+
+func clipboardBitmapAfterPixels(available int64, config image.Config, bytesPerPixel int64) int64 {
+	width, height := int64(config.Width), int64(config.Height)
+	if available <= 0 || width <= 0 || height <= 0 || width > available/bytesPerPixel/height {
+		return 0
+	}
+	return available - width*height*bytesPerPixel
 }
 
 // PNG writes in chunks. Stop allocating/encoding after either budget is

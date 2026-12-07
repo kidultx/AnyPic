@@ -16,9 +16,8 @@ export function clipboardCopyMessage(
         ? messages.copiedFileAndImageAnimated(copy.format, size, bitmap)
         : messages.copiedFileAndImage(copy.format, size, bitmap);
     }
-    if (copy.bitmapOmitted === "memory" || copy.bitmapOmitted === "time") {
-      return messages.copiedFileBitmapLimited(copy.format, size);
-    }
+    if (copy.bitmapOmitted === "time") return messages.copiedFileBitmapTimeLimited(copy.format, size);
+    if (copy.bitmapOmitted === "memory") return messages.copiedFileBitmapMemoryLimited(copy.format, size);
     if (copy.bitmapOmitted) return messages.copiedFileBitmapUnavailable(copy.format, size);
     return messages.copiedFile(copy.format, size);
   }
