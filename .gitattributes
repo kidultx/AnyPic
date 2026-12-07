@@ -1,0 +1,5 @@
+# Generated output uses canonical LF on every platform, including Windows.
+src/mygo.ts text eol=lf
+src/locales.ts text eol=lf
+locales/catalog_gen.go text eol=lf
+src/redaction-block-size.ts text eol=lf
