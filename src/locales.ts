@@ -916,6 +916,22 @@ export interface Messages {
    */
   copiedFile(format: string, size: string): string;
   /**
+   * `已复制文件 · {format} · {size} + PNG 位图 · {bitmap}`
+   */
+  copiedFileAndImage(format: string, size: string, bitmap: string): string;
+  /**
+   * `已复制文件 · {format} · {size} + PNG 位图（动图仅首帧） · {bitmap}`
+   */
+  copiedFileAndImageAnimated(format: string, size: string, bitmap: string): string;
+  /**
+   * `已复制文件 · {format} · {size}（PNG 超出 200ms / 50MiB 预算，未附位图，部分应用可能无法粘贴图片）`
+   */
+  copiedFileBitmapLimited(format: string, size: string): string;
+  /**
+   * `已复制文件 · {format} · {size}（无法生成 PNG 位图，部分应用可能无法粘贴图片）`
+   */
+  copiedFileBitmapUnavailable(format: string, size: string): string;
+  /**
    * `已复制到剪贴板`
    */
   copied(): string;
@@ -2225,6 +2241,10 @@ const catalog = createCatalog<Messages>({
     "copiedImage": ["format", "size", "source"],
     "copiedImageAnimated": ["format", "size", "source"],
     "copiedFile": ["format", "size"],
+    "copiedFileAndImage": ["format", "size", "bitmap"],
+    "copiedFileAndImageAnimated": ["format", "size", "bitmap"],
+    "copiedFileBitmapLimited": ["format", "size"],
+    "copiedFileBitmapUnavailable": ["format", "size"],
     "copied": [],
     "copiedCompressed": [],
     "clipboardKept": [],
@@ -2724,6 +2744,10 @@ const catalog = createCatalog<Messages>({
       "copiedImage": "已复制 {format} · {size}（原文件 {source}）",
       "copiedImageAnimated": "已复制 {format}（动图仅首帧） · {size}（原文件 {source}）",
       "copiedFile": "已复制文件 · {format} · {size}",
+      "copiedFileAndImage": "已复制文件 · {format} · {size} + PNG 位图 · {bitmap}",
+      "copiedFileAndImageAnimated": "已复制文件 · {format} · {size} + PNG 位图（动图仅首帧） · {bitmap}",
+      "copiedFileBitmapLimited": "已复制文件 · {format} · {size}（PNG 超出 200ms / 50MiB 预算，未附位图，部分应用可能无法粘贴图片）",
+      "copiedFileBitmapUnavailable": "已复制文件 · {format} · {size}（无法生成 PNG 位图，部分应用可能无法粘贴图片）",
       "copied": "已复制到剪贴板",
       "copiedCompressed": "压缩结果已复制到剪贴板",
       "clipboardKept": "压缩期间剪贴板有新内容，已保留未覆盖",
@@ -3222,6 +3246,10 @@ const catalog = createCatalog<Messages>({
       "copiedImage": "Copied {format} · {size} (source file {source})",
       "copiedImageAnimated": "Copied {format} (first frame of an animation) · {size} (source file {source})",
       "copiedFile": "Copied file · {format} · {size}",
+      "copiedFileAndImage": "Copied file · {format} · {size} + PNG bitmap · {bitmap}",
+      "copiedFileAndImageAnimated": "Copied file · {format} · {size} + PNG bitmap (first animation frame only) · {bitmap}",
+      "copiedFileBitmapLimited": "Copied file · {format} · {size} (PNG exceeds the 200ms / 50MiB budget; bitmap omitted, some apps may not paste an image)",
+      "copiedFileBitmapUnavailable": "Copied file · {format} · {size} (PNG bitmap unavailable; some apps may not paste an image)",
       "copied": "Copied to the clipboard",
       "copiedCompressed": "Compressed result copied to the clipboard",
       "clipboardKept": "The clipboard changed during compression; your newer content was kept",

@@ -2344,6 +2344,54 @@ func (msgs Messages) CopiedFile(format string, size string) string {
 	return Catalog.Format(msgs.locale, "copiedFile", map[string]any{"format": format, "size": size})
 }
 
+// CopiedFileAndImage says "已复制文件 · {format} · {size} + PNG 位图 · {bitmap}"
+// in the language the app shows.
+func CopiedFileAndImage(format string, size string, bitmap string) string {
+	return In(i18n.Locale()).CopiedFileAndImage(format, size, bitmap)
+}
+
+// CopiedFileAndImage says "已复制文件 · {format} · {size} + PNG 位图 · {bitmap}"
+// in the language of msgs.
+func (msgs Messages) CopiedFileAndImage(format string, size string, bitmap string) string {
+	return Catalog.Format(msgs.locale, "copiedFileAndImage", map[string]any{"format": format, "size": size, "bitmap": bitmap})
+}
+
+// CopiedFileAndImageAnimated says "已复制文件 · {format} · {size} + PNG 位图（动图仅首帧） · {bitmap}"
+// in the language the app shows.
+func CopiedFileAndImageAnimated(format string, size string, bitmap string) string {
+	return In(i18n.Locale()).CopiedFileAndImageAnimated(format, size, bitmap)
+}
+
+// CopiedFileAndImageAnimated says "已复制文件 · {format} · {size} + PNG 位图（动图仅首帧） · {bitmap}"
+// in the language of msgs.
+func (msgs Messages) CopiedFileAndImageAnimated(format string, size string, bitmap string) string {
+	return Catalog.Format(msgs.locale, "copiedFileAndImageAnimated", map[string]any{"format": format, "size": size, "bitmap": bitmap})
+}
+
+// CopiedFileBitmapLimited says "已复制文件 · {format} · {size}（PNG 超出 200ms / 50MiB …"
+// in the language the app shows.
+func CopiedFileBitmapLimited(format string, size string) string {
+	return In(i18n.Locale()).CopiedFileBitmapLimited(format, size)
+}
+
+// CopiedFileBitmapLimited says "已复制文件 · {format} · {size}（PNG 超出 200ms / 50MiB …"
+// in the language of msgs.
+func (msgs Messages) CopiedFileBitmapLimited(format string, size string) string {
+	return Catalog.Format(msgs.locale, "copiedFileBitmapLimited", map[string]any{"format": format, "size": size})
+}
+
+// CopiedFileBitmapUnavailable says "已复制文件 · {format} · {size}（无法生成 PNG 位图，部分应用可能无法粘贴图片）"
+// in the language the app shows.
+func CopiedFileBitmapUnavailable(format string, size string) string {
+	return In(i18n.Locale()).CopiedFileBitmapUnavailable(format, size)
+}
+
+// CopiedFileBitmapUnavailable says "已复制文件 · {format} · {size}（无法生成 PNG 位图，部分应用可能无法粘贴图片）"
+// in the language of msgs.
+func (msgs Messages) CopiedFileBitmapUnavailable(format string, size string) string {
+	return Catalog.Format(msgs.locale, "copiedFileBitmapUnavailable", map[string]any{"format": format, "size": size})
+}
+
 // Copied says "已复制到剪贴板"
 // in the language the app shows.
 func Copied() string { return In(i18n.Locale()).Copied() }

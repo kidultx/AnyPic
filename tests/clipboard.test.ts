@@ -53,4 +53,26 @@ describe("issue49 clipboard copy presentation", () => {
     const outcome = { copied: false, skipped: true, name: "capture.webp" } as CopyOutcome;
     expect(clipboardOutcomeMessage(outcome, messages, formatSize)).toBe(messages.clipboardKept());
   });
+
+  test.each(["zh-Hans", "en"])("dual representations disclose file and PNG sizes in %s", (locale) => {
+    const messages = messagesIn(locale);
+    for (const animated of [false, true]) {
+      const copy = { ...payload(true, animated), bitmapBytes: 945 * 1024 };
+      const expected = animated
+        ? messages.copiedFileAndImageAnimated("WEBP", "166 KB", "945 KB")
+        : messages.copiedFileAndImage("WEBP", "166 KB", "945 KB");
+      expect(clipboardCopyMessage(copy, messages, formatSize)).toBe(expected);
+      expect(clipboardOutcomeMessage({ copied: true, skipped: false, name: "capture.webp", clipboard: copy }, messages, formatSize)).toBe(expected);
+    }
+  });
+
+  test.each(["zh-Hans", "en"])("a budget downgrade explicitly discloses the absent bitmap in %s", (locale) => {
+    const messages = messagesIn(locale);
+    for (const bitmapOmitted of ["memory", "time"]) {
+      const copy = { ...payload(true), bitmapOmitted };
+      expect(clipboardCopyMessage(copy, messages, formatSize)).toBe(messages.copiedFileBitmapLimited("WEBP", "166 KB"));
+    }
+    expect(clipboardCopyMessage({ ...payload(true), bitmapOmitted: "unavailable" }, messages, formatSize))
+      .toBe(messages.copiedFileBitmapUnavailable("WEBP", "166 KB"));
+  });
 });

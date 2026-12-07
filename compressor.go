@@ -1435,10 +1435,10 @@ func (a *AnyPic) ExportProcessed(ids []int64) (ExportResult, error) {
 
 var pngSignature = []byte("\x89PNG\r\n\x1a\n")
 
-// ClipboardCopy reports the exact file copied, or the actual PNG payload
-// when native file references are unavailable. Both sizes remain honest.
+// ClipboardCopy reports the exact file and its optional PNG alternative,
+// or a PNG-only fallback. Every size describes its actual representation.
 type ClipboardCopy struct {
-	// File distinguishes an unchanged file reference from a PNG bitmap.
+	// File means an unchanged file reference is present (possibly with PNG).
 	File bool `json:"file"`
 	// Format is the file's format, or PNG for the bitmap fallback.
 	Format string `json:"format"`
@@ -1448,14 +1448,19 @@ type ClipboardCopy struct {
 	// made from: the compressed result, or the original for a passthrough.
 	SourceFormat string `json:"sourceFormat"`
 	SourceBytes  int    `json:"sourceBytes"`
-	// Animated reports the source. A file keeps every frame; a fallback PNG
+	// BitmapBytes is the PNG alternative's size when File is true.
+	BitmapBytes int `json:"bitmapBytes,omitempty"`
+	// BitmapOmitted is memory/time/unavailable when a file has no PNG; the
+	// notification must disclose this rather than imply browser compatibility.
+	BitmapOmitted string `json:"bitmapOmitted,omitempty"`
+	// Animated reports the source. Files keep all frames; every PNG alternative
 	// holds only the first frame, which the toast must explicitly disclose.
 	Animated bool `json:"animated"`
 }
 
 // CopyItemToClipboard puts a compressed image on the clipboard, falling back
 // to the original when compression did not finish. Native file references
-// preserve the bytes; only a failed file write falls back to a PNG bitmap.
+// preserve the bytes, with a budgeted PNG alternative for browsers/editors.
 func (a *AnyPic) CopyItemToClipboard(id int64) (ClipboardCopy, error) {
 	return a.copyItemToClipboard(id)
 }
@@ -1504,43 +1509,45 @@ func (a *AnyPic) copyItemToClipboardLocked(id int64) (ClipboardCopy, error) {
 		SourceBytes:  len(data),
 		Animated:     animated,
 	}
-	if path, dir, err := a.prepareClipboardFile(data, name); err == nil {
-		if a.clipboardClosed.Load() {
-			_ = os.RemoveAll(dir)
-			return ClipboardCopy{}, errors.New(tr().GoErrWriteClipboard())
-		}
-		if token, err := clipboardWriteFile(path); err == nil && token != 0 {
-			if !a.retainClipboardFile(dir) {
+	bitmap, omitted := prepareClipboardBitmap(data, clipboardBitmapBudget{
+		maxBytes: clipboardBitmapMaxBytes, maxTime: clipboardBitmapMaxTime, now: time.Now,
+	})
+	// Linux Chrome 158 exposes only the file in ClipboardEvent when an item
+	// also offers PNG: a PNG-only editor rejects it, while bitmap-only works.
+	// Preserve that paste contract on Linux. The explicit budget/error escape
+	// still copies a file if PNG is unavailable; see subsystems/clipboard.md.
+	if clipboardPlatform != "linux" || len(bitmap) == 0 {
+		if path, dir, err := a.prepareClipboardFile(data, name); err == nil {
+			if a.clipboardClosed.Load() {
 				_ = os.RemoveAll(dir)
 				return ClipboardCopy{}, errors.New(tr().GoErrWriteClipboard())
 			}
-			out.File = true
-			out.Format = out.SourceFormat
-			out.Bytes = len(data)
-			return out, nil
+			if token, err := clipboardWriteFile(path, bitmap); err == nil && token != 0 {
+				if !a.retainClipboardFile(dir) {
+					_ = os.RemoveAll(dir)
+					return ClipboardCopy{}, errors.New(tr().GoErrWriteClipboard())
+				}
+				out.File = true
+				out.Format = out.SourceFormat
+				out.Bytes = len(data)
+				out.BitmapBytes = len(bitmap)
+				out.BitmapOmitted = omitted
+				return out, nil
+			}
+			_ = os.RemoveAll(dir)
 		}
-		_ = os.RemoveAll(dir)
 	}
 	if a.clipboardClosed.Load() {
 		return ClipboardCopy{}, errors.New(tr().GoErrWriteClipboard())
 	}
-	if !bytes.HasPrefix(data, pngSignature) {
-		img, err := imaging.Decode(bytes.NewReader(data), imaging.AutoOrientation(true))
-		if err != nil {
-			return ClipboardCopy{}, errors.New(tr().GoErrCopyImage())
-		}
-		img = normalizeDecodedImage(img)
-		var buf bytes.Buffer
-		if err := png.Encode(&buf, img); err != nil {
-			return ClipboardCopy{}, errors.New(tr().GoErrCopyImage())
-		}
-		data = buf.Bytes()
+	if len(bitmap) == 0 {
+		return ClipboardCopy{}, errors.New(tr().GoErrCopyImage())
 	}
-	out.Bytes = len(data)
+	out.Bytes = len(bitmap)
 	if a.clipboardClosed.Load() {
 		return ClipboardCopy{}, errors.New(tr().GoErrWriteClipboard())
 	}
-	if _, err := clipboardWriteImage(data); err != nil {
+	if _, err := clipboardWriteImage(bitmap); err != nil {
 		return ClipboardCopy{}, errors.New(tr().GoErrWriteClipboard())
 	}
 	if a.clipboardClosed.Load() {

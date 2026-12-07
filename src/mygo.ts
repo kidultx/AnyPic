@@ -47,11 +47,11 @@ export interface Batch {
 }
 
 /**
- * ClipboardCopy reports the exact file copied, or the actual PNG payload
- * when native file references are unavailable. Both sizes remain honest.
+ * ClipboardCopy reports the exact file and its optional PNG alternative,
+ * or a PNG-only fallback. Every size describes its actual representation.
  */
 export interface ClipboardCopy {
-  /** File distinguishes an unchanged file reference from a PNG bitmap. */
+  /** File means an unchanged file reference is present (possibly with PNG). */
   file: boolean;
   /** Format is the file's format, or PNG for the bitmap fallback. */
   format: string;
@@ -63,8 +63,15 @@ export interface ClipboardCopy {
    */
   sourceFormat: string;
   sourceBytes: number;
+  /** BitmapBytes is the PNG alternative's size when File is true. */
+  bitmapBytes?: number;
   /**
-   * Animated reports the source. A file keeps every frame; a fallback PNG
+   * BitmapOmitted is memory/time/unavailable when a file has no PNG; the
+   * notification must disclose this rather than imply browser compatibility.
+   */
+  bitmapOmitted?: string;
+  /**
+   * Animated reports the source. Files keep all frames; every PNG alternative
    * holds only the first frame, which the toast must explicitly disclose.
    */
   animated: boolean;
@@ -461,7 +468,7 @@ export const AnyPic = {
   /**
    * CopyItemToClipboard puts a compressed image on the clipboard, falling back
    * to the original when compression did not finish. Native file references
-   * preserve the bytes; only a failed file write falls back to a PNG bitmap.
+   * preserve the bytes, with a budgeted PNG alternative for browsers/editors.
    */
   copyItemToClipboard(id: number): Promise<ClipboardCopy> {
     return call("AnyPic.CopyItemToClipboard", id);

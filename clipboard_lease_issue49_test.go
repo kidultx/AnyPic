@@ -24,6 +24,8 @@ type issue49ClipboardOffer struct {
 func stubIssue49NativeClipboard(t *testing.T, write func(transfer.Data, mygo.ClipboardOptions) error) {
 	t.Helper()
 	original := clipboardWriteTransfer
+	platform := clipboardPlatform
+	clipboardPlatform = "darwin" // Model the dual-format desktop unless a case selects Linux.
 	clipboardLeaseMu.Lock()
 	next, active := clipboardLeaseNext, clipboardLeaseActive
 	clipboardLeaseNext, clipboardLeaseActive = 0, 0
@@ -31,6 +33,7 @@ func stubIssue49NativeClipboard(t *testing.T, write func(transfer.Data, mygo.Cli
 	clipboardWriteTransfer = write
 	t.Cleanup(func() {
 		clipboardWriteTransfer = original
+		clipboardPlatform = platform
 		clipboardLeaseMu.Lock()
 		clipboardLeaseNext, clipboardLeaseActive = next, active
 		clipboardLeaseMu.Unlock()
@@ -50,7 +53,7 @@ func TestIssue49FileLeaseOffersExistingFileURLWithoutPNG(t *testing.T) {
 		return nil
 	})
 
-	token, err := writeClipboardFileWithLease(path)
+	token, err := writeClipboardFileWithLease(path, nil)
 	if err != nil || token == 0 || !clipboardLeaseStillActive(token) {
 		t.Fatalf("file write token=%d active=%t: %v", token, clipboardLeaseStillActive(token), err)
 	}
@@ -104,7 +107,7 @@ func TestIssue49FileAndImageWritesShareLeaseOwnership(t *testing.T) {
 	if err != nil || !clipboardLeaseStillActive(imageToken) {
 		t.Fatalf("image write token=%d: %v", imageToken, err)
 	}
-	fileToken, err := writeClipboardFileWithLease(path)
+	fileToken, err := writeClipboardFileWithLease(path, nil)
 	if err != nil || fileToken == imageToken || !clipboardLeaseStillActive(fileToken) || clipboardLeaseStillActive(imageToken) {
 		t.Fatalf("file write did not take shared ownership: image=%d file=%d err=%v", imageToken, fileToken, err)
 	}
@@ -156,7 +159,7 @@ func TestIssue49FailedNativeWritesCannotLeaveALiveLease(t *testing.T) {
 		t.Fatalf("initial image write=%d: %v", previous, err)
 	}
 	for _, write := range []func() (uint64, error){
-		func() (uint64, error) { return writeClipboardFileWithLease(path) },
+		func() (uint64, error) { return writeClipboardFileWithLease(path, nil) },
 		func() (uint64, error) { return writeClipboardImageWithLease(pngData) },
 	} {
 		token, err := write()
@@ -196,7 +199,7 @@ func TestIssue49InvalidFileOrBitmapNeverCallsNativeClipboard(t *testing.T) {
 		return nil
 	})
 	for _, path := range invalidPaths {
-		token, err := writeClipboardFileWithLease(path)
+		token, err := writeClipboardFileWithLease(path, nil)
 		if err == nil || token != 0 {
 			t.Fatalf("invalid file %q token=%d err=%v", path, token, err)
 		}
@@ -244,7 +247,7 @@ func TestIssue49GuardedCopyWaitsForPrecedingManualClipboardWrite(t *testing.T) {
 				}
 				return state
 			}
-			clipboardWriteFile = func(path string) (uint64, error) {
+			clipboardWriteFile = func(path string, bitmap []byte) (uint64, error) {
 				if _, err := os.Stat(path); err != nil {
 					return 0, err
 				}

@@ -30,6 +30,7 @@ import (
 	"image/png"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 
@@ -46,6 +47,8 @@ type clipboardState struct {
 }
 
 var (
+	// Tests choose a fake desktop explicitly; production follows the host.
+	clipboardPlatform  = runtime.GOOS
 	clipboardReadState = func() clipboardState {
 		return clipboardState{image: mygo.Clipboard.ReadImage(), text: mygo.Clipboard.ReadText()}
 	}
@@ -79,10 +82,12 @@ func writeClipboardImageWithLease(data []byte) (uint64, error) {
 	return writeClipboardTransferWithLease(transfer.New(transfer.NewItem(transfer.Bytes(transfer.PNG, data))))
 }
 
-// FileData maps to NSPasteboardTypeFileURL, CF_HDROP, or text/uri-list in
-// MyGo's pinned platform backends. It shares the image writer's ownership
-// lease, rather than using WriteFiles (which cannot install OnRelease).
-func writeClipboardFileWithLease(path string) (uint64, error) {
+// Offer one item with file and PNG alternatives: receivers choose their own
+// preferred format. A nil bitmap is only the explicit encoding-budget/error
+// downgrade reported by ClipboardCopy, never the default for small images.
+// FileData maps to public.file-url / CF_HDROP / text/uri-list; PNG also maps
+// to public.png / PNG+CF_DIB / image/png in MyGo 0.6.4. All share one lease.
+func writeClipboardFileWithLease(path string, bitmap []byte) (uint64, error) {
 	info, err := os.Stat(path)
 	if err != nil {
 		return 0, err
@@ -93,6 +98,21 @@ func writeClipboardFileWithLease(path string) (uint64, error) {
 	data, err := transfer.FileData(path)
 	if err != nil {
 		return 0, err
+	}
+	if len(bitmap) != 0 {
+		if _, err := png.DecodeConfig(bytes.NewReader(bitmap)); err != nil {
+			return 0, err
+		}
+		var representations []transfer.Representation
+		for _, format := range data.Items()[0].Formats() {
+			value, err := data.Read(format)
+			if err != nil {
+				return 0, err
+			}
+			representations = append(representations, transfer.Bytes(format, value))
+		}
+		representations = append(representations, transfer.Bytes(transfer.PNG, bitmap))
+		data = transfer.New(transfer.NewItem(representations...))
 	}
 	return writeClipboardTransferWithLease(data)
 }

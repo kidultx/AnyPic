@@ -9,7 +9,19 @@ export function clipboardCopyMessage(
   formatSize: (bytes: number) => string,
 ): string {
   const size = formatSize(copy.bytes);
-  if (copy.file) return messages.copiedFile(copy.format, size);
+  if (copy.file) {
+    if (copy.bitmapBytes) {
+      const bitmap = formatSize(copy.bitmapBytes);
+      return copy.animated
+        ? messages.copiedFileAndImageAnimated(copy.format, size, bitmap)
+        : messages.copiedFileAndImage(copy.format, size, bitmap);
+    }
+    if (copy.bitmapOmitted === "memory" || copy.bitmapOmitted === "time") {
+      return messages.copiedFileBitmapLimited(copy.format, size);
+    }
+    if (copy.bitmapOmitted) return messages.copiedFileBitmapUnavailable(copy.format, size);
+    return messages.copiedFile(copy.format, size);
+  }
   const source = formatSize(copy.sourceBytes);
   return copy.animated
     ? messages.copiedImageAnimated(copy.format, size, source)

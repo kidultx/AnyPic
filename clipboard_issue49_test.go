@@ -307,7 +307,7 @@ func TestIssue49QuitDoesNotWaitForANativeClipboardWrite(t *testing.T) {
 				return 1, nil
 			}
 			if kind == "file" {
-				clipboardWriteFile = func(string) (uint64, error) { return write() }
+				clipboardWriteFile = func(string, []byte) (uint64, error) { return write() }
 			} else {
 				clipboardWriteImage = func([]byte) (uint64, error) { return write() }
 			}

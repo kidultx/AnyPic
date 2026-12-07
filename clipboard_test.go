@@ -40,6 +40,8 @@ func stubClipboard(t *testing.T) *clipboardStub {
 	leaseValid := clipboardLeaseValid
 	writeText := clipboardWriteText
 	clear := clipboardClear
+	platform := clipboardPlatform
+	clipboardPlatform = "darwin" // A fake file-capable desktop, independent of the test host.
 	clipboardReadState = func() clipboardState {
 		return clipboardState{image: stub.read, text: stub.readText}
 	}
@@ -53,7 +55,7 @@ func stubClipboard(t *testing.T) *clipboardStub {
 		stub.activeLease = stub.nextLease
 		return stub.nextLease, nil
 	}
-	clipboardWriteFile = func(path string) (uint64, error) {
+	clipboardWriteFile = func(path string, bitmap []byte) (uint64, error) {
 		stub.fileAttempts = append(stub.fileAttempts, path)
 		if stub.fileErr != nil {
 			return 0, stub.fileErr
@@ -76,6 +78,7 @@ func stubClipboard(t *testing.T) *clipboardStub {
 		clipboardLeaseValid = leaseValid
 		clipboardWriteText = writeText
 		clipboardClear = clear
+		clipboardPlatform = platform
 	})
 	return stub
 }
