@@ -62,6 +62,8 @@ let frameStyle: FrameStyle = defaultFrameStyle();
 const frameHistory = new EditHistory(frameStyle);
 const frameCache = new Map<string, DecoratedPreview>();
 let beautifyRenderSeq = 0;
+let beautifyRendering = false;
+let pendingBeautify: { id: number; style: FrameStyle; key: string; seq: number } | null = null;
 let beautifyPreview: DecoratedPreview | null = null;
 let redactionTool = false;
 let redactionDrag: { pointerId: number; start: Point; end: Point } | null = null;
@@ -110,6 +112,7 @@ export async function openPreview(id: number, mode: "compare" | "beautify" = "co
     redactionTool = false;
     cancelRedactionDrag();
     beautifyRenderSeq++;
+    pendingBeautify = null;
   }
   beautifyId = id;
   // Paging with ←/→ must not steal focus from the row that opened the modal:
@@ -436,6 +439,7 @@ function bindCompare() {
 export function closePreview() {
   cancelRedactionDrag();
   beautifyRenderSeq++;
+  pendingBeautify = null;
   beautifyPreview = null;
   frameStyle = defaultFrameStyle();
   frameHistory.reset(frameStyle);
@@ -719,9 +723,21 @@ function labelSwatches() {
 }
 
 function commitFrameStyle(next: FrameStyle) {
-  if (!frameHistory.commit(next)) return;
+  frameHistory.commit(next);
   frameStyle = frameHistory.current;
   void renderBeautify();
+}
+
+/* Continuous controls preview draft values without changing the last undo
+   snapshot. Native change covers pointer release, keyboard changes and the
+   color picker's final selection, committing the whole gesture once. */
+function bindContinuousFrameControl(selector: string, next: (value: string) => FrameStyle) {
+  const control = $<HTMLInputElement>(selector);
+  control.addEventListener("input", () => {
+    frameStyle = next(control.value);
+    void renderBeautify();
+  });
+  control.addEventListener("change", () => commitFrameStyle(next(control.value)));
 }
 
 function travelFrameHistory(redo: boolean) {
@@ -967,10 +983,10 @@ async function demoDecoratedPreview(url: string, rectangles: readonly RedactionR
   return { image: canvas.toDataURL("image/png"), content };
 }
 
-async function renderBeautify() {
+function renderBeautify() {
   if (beautifyId === null) return;
   const id = beautifyId;
-  const style = frameHistory.current;
+  const style = structuredClone(frameStyle);
   // Even a cache hit invalidates an older in-flight render. Undo must never
   // let an obsolete unredacted preview overwrite the restored state.
   const seq = ++beautifyRenderSeq;
@@ -978,23 +994,41 @@ async function renderBeautify() {
   const key = `${id}:${JSON.stringify(style)}`;
   const cached = frameCache.get(key);
   if (cached) {
+    pendingBeautify = null;
     paintBeautify(cached);
     $("#beautifyLoading").hidden = true;
     return;
   }
   $("#beautifyLoading").hidden = false;
+  // A Go render cannot be canceled once sent. Keep one in flight and only
+  // the latest waiting style, including while changing pictures. Cache hits,
+  // undo and close invalidate queued work without opening a second lane.
+  pendingBeautify = { id, style, key, seq };
+  if (!beautifyRendering) void drainBeautifyPreviews();
+}
+
+async function drainBeautifyPreviews() {
+  beautifyRendering = true;
   try {
-    const item = ctx.items().find((entry) => entry.id === id);
-    const preview = ctx.demoMode()
-      ? await demoDecoratedPreview(item?.thumb ?? "", style.redactions ?? [])
-      : await AnyPic.previewDecorated(id, style);
-    if (seq !== beautifyRenderSeq || beautifyId !== id) return;
-    frameCache.set(key, preview);
-    paintBeautify(preview);
-  } catch (error) {
-    if (seq === beautifyRenderSeq) showError(error, t.beautifyPreviewFailed());
+    while (pendingBeautify) {
+      const { id, style, key, seq } = pendingBeautify;
+      pendingBeautify = null;
+      try {
+        const item = ctx.items().find((entry) => entry.id === id);
+        const preview = ctx.demoMode()
+          ? await demoDecoratedPreview(item?.thumb ?? "", style.redactions ?? [])
+          : await AnyPic.previewDecorated(id, style);
+        if (seq !== beautifyRenderSeq || beautifyId !== id) continue;
+        frameCache.set(key, preview);
+        paintBeautify(preview);
+      } catch (error) {
+        if (seq === beautifyRenderSeq && beautifyId === id) showError(error, t.beautifyPreviewFailed());
+      } finally {
+        if (seq === beautifyRenderSeq && beautifyId === id) $("#beautifyLoading").hidden = true;
+      }
+    }
   } finally {
-    if (seq === beautifyRenderSeq) $("#beautifyLoading").hidden = true;
+    beautifyRendering = false;
   }
 }
 
@@ -1015,8 +1049,11 @@ function switchPreviewMode(mode: "compare" | "beautify") {
   $<HTMLButtonElement>("#previewCopyBtn").hidden = !compare;
   // Each tab loads its own content on entry: 对比 needs the before/after
   // data (cached after the first load), 美化 renders the tuned style.
-  if (compare) void loadCompare();
-  else void renderBeautify();
+  if (compare) {
+    beautifyRenderSeq++;
+    pendingBeautify = null;
+    void loadCompare();
+  } else void renderBeautify();
   syncPreviewNav();
 }
 
@@ -1067,9 +1104,7 @@ function bindBeautify() {
     if (!button) return;
     commitFrameStyle({ ...frameStyle, background: "solid", backgroundColor: button.dataset.color ?? "#e7e7ea" });
   });
-  $("#beautifyColor").addEventListener("input", (event) => {
-    commitFrameStyle({ ...frameStyle, background: "solid", backgroundColor: (event.target as HTMLInputElement).value });
-  });
+  bindContinuousFrameControl("#beautifyColor", (value) => ({ ...frameStyle, background: "solid", backgroundColor: value }));
   $("#beautifyGradients").addEventListener("click", (event) => {
     const button = (event.target as HTMLElement).closest<HTMLButtonElement>(".swatch");
     if (!button) return;
@@ -1085,12 +1120,8 @@ function bindBeautify() {
     if (!button) return;
     commitFrameStyle({ ...frameStyle, background: "photo", backgroundPhoto: button.dataset.photo ?? "alpine" });
   });
-  $("#beautifyPhotoBlur").addEventListener("input", (event) => {
-    commitFrameStyle({ ...frameStyle, background: "photo", backgroundBlur: Number((event.target as HTMLInputElement).value) });
-  });
-  $("#beautifyPhotoDim").addEventListener("input", (event) => {
-    commitFrameStyle({ ...frameStyle, background: "photo", backgroundDim: Number((event.target as HTMLInputElement).value) });
-  });
+  bindContinuousFrameControl("#beautifyPhotoBlur", (value) => ({ ...frameStyle, background: "photo", backgroundBlur: Number(value) }));
+  bindContinuousFrameControl("#beautifyPhotoDim", (value) => ({ ...frameStyle, background: "photo", backgroundDim: Number(value) }));
 
   $("#beautifyRadius").addEventListener("click", (event) => {
     const button = (event.target as HTMLElement).closest<HTMLButtonElement>("button[data-radius]");
