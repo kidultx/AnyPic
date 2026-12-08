@@ -76,13 +76,17 @@ func TestIssue49WindowsTranscodeBudgetDoesNotChargeOtherPlatforms(t *testing.T) 
 		t.Fatalf("only Windows should pay for later DIB buffers, without summing both phases: %v", limits)
 	}
 	setIssue49BitmapPlatform(t, "windows")
-	config.ColorModel = color.YCbCrModel // PNG preserves this as RGB16.
+	config.ColorModel = color.NRGBA64Model // PNG stores this as 16-bit RGB.
 	if rgb16 := clipboardBitmapNativeEncodedLimit(config, int64(len("JPEG source")), clipboardBitmapMaxBytes); rgb16 <= 0 || rgb16 >= limits["windows"] {
-		t.Fatalf("RGB16 must account for its larger Windows PNG decode: RGB16=%d, RGB8=%d", rgb16, limits["windows"])
+		t.Fatalf("16-bit PNG must account for its larger Windows decode: RGB16=%d, RGB8=%d", rgb16, limits["windows"])
 	}
 }
 
-func TestIssue49JPEGClipboardKeepsAllDecodedColorBits(t *testing.T) {
+// JPEG samples are eight-bit. The old cbTC16 path stored the 16-bit result of
+// the YCbCr->RGB transform, which is more precision than the source carries;
+// the eight-bit RGBA path stores exactly the source's eight-bit RGB values.
+// Compare at that precision: a channel may differ by rounding only.
+func TestIssue49JPEGClipboardKeepsEveryDecodedEightBitColor(t *testing.T) {
 	setIssue49BitmapPlatform(t, "darwin")
 	data, err := encodeStill(gradientImage(120, 90, false), "JPEG", 80)
 	if err != nil {
@@ -94,9 +98,109 @@ func TestIssue49JPEGClipboardKeepsAllDecodedColorBits(t *testing.T) {
 	}
 	bitmap, reason := prepareClipboardBitmap(data, frozenIssue49BitmapBudget())
 	got, err := png.Decode(bytes.NewReader(bitmap))
-	if err != nil || reason != "" || imagePixelDigest(got) != imagePixelDigest(normalizeDecodedImage(want)) {
-		t.Fatalf("budget correction must preserve every decoded JPEG color bit: PNG error=%v, reason=%q", err, reason)
+	if err != nil || reason != "" {
+		t.Fatalf("JPEG lost its PNG bitmap: error=%v, reason=%q", err, reason)
 	}
+	if diff := issue49MaxPixelDiff8(got, normalizeDecodedImage(want)); diff > 1 {
+		t.Fatalf("eight-bit conversion changed a channel by %d/255", diff)
+	}
+}
+
+// B1: image/png has no YCbCr fast path, so it used to store this eight-bit
+// JPEG decode as 16-bit RGB. The clipboard representation must stay eight-bit
+// and keep the same pixels; the YCbCr->RGBA step is a colour-space conversion,
+// not a resample or quantization.
+func TestIssue49JPEGClipboardWritesEightBitPNGWithSamePixels(t *testing.T) {
+	setIssue49BitmapPlatform(t, "darwin")
+	data, err := encodeStill(gradientImage(320, 240, false), "JPEG", 90)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoded, err := imaging.Decode(bytes.NewReader(data), imaging.AutoOrientation(true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := decoded.(*image.YCbCr); !ok {
+		t.Fatalf("fixture no longer decodes to YCbCr: %T", decoded)
+	}
+	bitmap, reason := prepareClipboardBitmap(data, frozenIssue49BitmapBudget())
+	if reason != "" || len(bitmap) < 26 {
+		t.Fatalf("bitmap preparation failed: bytes=%d, reason=%q", len(bitmap), reason)
+	}
+	// IHDR starts at byte 16: width, height, then bit depth and colour type.
+	if bitmap[24] != 8 || bitmap[25] != 2 {
+		t.Fatalf("PNG IHDR bit depth=%d colour type=%d, want 8-bit truecolor", bitmap[24], bitmap[25])
+	}
+	if _, err := png.Decode(bytes.NewReader(bitmap)); err != nil {
+		t.Fatalf("eight-bit PNG does not decode: %v", err)
+	}
+}
+
+// issue49MaxPixelDiff8 returns the largest per-channel difference between two
+// same-sized images, in 8-bit steps. A size mismatch is reported as huge.
+func issue49MaxPixelDiff8(a, b image.Image) int {
+	ba, bb := a.Bounds(), b.Bounds()
+	if ba.Dx() != bb.Dx() || ba.Dy() != bb.Dy() {
+		return 1 << 30
+	}
+	maxDiff := 0
+	for y := 0; y < ba.Dy(); y++ {
+		for x := 0; x < ba.Dx(); x++ {
+			ar, ag, ab, _ := a.At(ba.Min.X+x, ba.Min.Y+y).RGBA()
+			br, bg, bbl, _ := b.At(bb.Min.X+x, bb.Min.Y+y).RGBA()
+			for _, d := range [3]int{int(ar>>8) - int(br>>8), int(ag>>8) - int(bg>>8), int(ab>>8) - int(bbl>>8)} {
+				if d < 0 {
+					d = -d
+				}
+				if d > maxDiff {
+					maxDiff = d
+				}
+			}
+		}
+	}
+	return maxDiff
+}
+
+// B1: encoding the same decoded YCbCr image directly is what the old path did
+// (cbTC16 plus At().RGBA() per pixel). The production path must clearly beat
+// it in both bytes and wall time. A generous cap measures both paths here;
+// the medium-entropy test exercises the production 200ms deadline.
+func TestIssue49JPEGBitmapAvoidsSixteenBitPNGEncoding(t *testing.T) {
+	setIssue49BitmapPlatform(t, "darwin")
+	data, err := encodeStill(gradientImage(2560, 1440, false), "JPEG", 80)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoded, err := imaging.Decode(bytes.NewReader(data), imaging.AutoOrientation(true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := decoded.(*image.YCbCr); !ok {
+		t.Fatalf("fixture no longer decodes to YCbCr: %T", decoded)
+	}
+	encoder := png.Encoder{CompressionLevel: png.BestSpeed}
+	var sixteenBit bytes.Buffer
+	start := time.Now()
+	if err := encoder.Encode(&sixteenBit, decoded); err != nil {
+		t.Fatal(err)
+	}
+	sixteenTime := time.Since(start)
+
+	budget := issue49BitmapBudget()
+	budget.maxTime = 10 * time.Second
+	start = time.Now()
+	bitmap, reason := prepareClipboardBitmap(data, budget)
+	eightTime := time.Since(start)
+	if reason != "" || len(bitmap) == 0 {
+		t.Fatalf("converted JPEG lost its bitmap: bytes=%d, reason=%q", len(bitmap), reason)
+	}
+	if int64(len(bitmap))*4 >= int64(sixteenBit.Len())*3 {
+		t.Fatalf("eight-bit PNG %d B is not clearly smaller than the 16-bit %d B", len(bitmap), sixteenBit.Len())
+	}
+	if eightTime >= sixteenTime {
+		t.Fatalf("converted path %v did not beat the 16-bit encode %v", eightTime, sixteenTime)
+	}
+	t.Logf("2K JPEG: 16-bit encode %v / %d B; prepare %v / %d B", sixteenTime, sixteenBit.Len(), eightTime, len(bitmap))
 }
 
 func TestIssue49ReusedPNGOnlyBudgetsHeldEncodedBuffers(t *testing.T) {

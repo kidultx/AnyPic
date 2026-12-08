@@ -5,6 +5,7 @@ import (
 	"errors"
 	"image"
 	"image/color"
+	"image/draw"
 	"image/png"
 	"time"
 
@@ -72,12 +73,12 @@ func prepareClipboardBitmap(data []byte, budget clipboardBitmapBudget) (bitmap [
 		return nil, "unavailable"
 	}
 	img = normalizeDecodedImage(img)
+	img = clipboardBitmapEightBitImage(img)
 	if budget.now().Sub(start) > budget.maxTime {
 		return nil, "time"
 	}
-	// Use the actual oriented/normalized output model: an unrotated JPEG
-	// stays YCbCr and PNG preserves its 16-bit RGB conversion, while WebP's
-	// normalized NRGBA is eight-bit. Do not quantize pixels to fit a budget.
+	// Use the actual oriented/normalized output model so Windows' later PNG
+	// decode and DIB work is priced at eight bits per pixel instead of RGB16.
 	bounds := img.Bounds()
 	maxEncoded = min(maxEncoded, clipboardBitmapNativeEncodedLimit(image.Config{
 		ColorModel: img.ColorModel(), Width: bounds.Dx(), Height: bounds.Dy(),
@@ -100,6 +101,26 @@ func prepareClipboardBitmap(data []byte, budget clipboardBitmapBudget) (bitmap [
 		return nil, "unavailable"
 	}
 	return writer.Bytes(), ""
+}
+
+// clipboardBitmapEightBitImage converts an unrotated JPEG's *image.YCbCr to
+// eight-bit RGBA before PNG encoding. image/png has no YCbCr fast path, so it
+// falls back to cbTC16 and reads every pixel through At().RGBA(): twice the
+// encoded bytes and much more work for no extra precision. JPEG samples are
+// already eight-bit, and this is the same color.YCbCrToRGB conversion
+// image.YCbCr.At applies, so the RGBA pixels are the JPEG's eight-bit RGB
+// values; the 16-bit path carried extra transform precision, not source
+// precision. Nothing is resampled, quantized or budget-fitted; 16-bit sources
+// and every other color model keep their representation.
+func clipboardBitmapEightBitImage(img image.Image) image.Image {
+	ycc, ok := img.(*image.YCbCr)
+	if !ok {
+		return img
+	}
+	b := ycc.Bounds()
+	out := image.NewRGBA(image.Rect(0, 0, b.Dx(), b.Dy()))
+	draw.Draw(out, out.Bounds(), ycc, b.Min, draw.Src)
+	return out
 }
 
 func clipboardBitmapEncodedLimit(config image.Config, data []byte, isPNG bool, limit int64) int64 {
@@ -126,7 +147,7 @@ func clipboardBitmapEncodedLimit(config image.Config, data []byte, isPNG bool, l
 	// BestSpeed's flate state plus all six filter/previous rows. Divide before
 	// multiplying so extreme or corrupt dimensions cannot overflow.
 	const encoderWorkBytes = 1 << 20
-	const rowBytesPerPixel = 8 // Also covers JPEG's lossless RGB16 conversion.
+	const rowBytesPerPixel = 8 // Covers 16-bit output rows as well.
 	if remaining <= encoderWorkBytes+6 || rowWidth > (remaining-encoderWorkBytes-6)/(6*rowBytesPerPixel) {
 		return 0
 	}
@@ -155,8 +176,10 @@ func clipboardBitmapNativeEncodedLimit(config image.Config, sourceBytes, limit i
 		// MyGo's provider returns only Go DIB bytes; its decoded PNG is not
 		// retained when those bytes are copied to native memory. The two
 		// stages therefore cost max(PNG decode + DIB, DIB + native copy),
-		// i.e. 8 B/px for eight-bit PNG and 12 B/px for RGB16 PNG. macOS/Linux
-		// publish PNG bytes directly and must not pay for Windows' DIB work.
+		// i.e. 8 B/px for eight-bit PNG and 12 B/px for 16-bit PNG. JPEG is
+		// converted to eight-bit RGBA before encoding, so it pays 8 B/px.
+		// macOS/Linux publish PNG bytes directly and must not pay for
+		// Windows' DIB work.
 		const dibHeaderBytes = 40
 		remaining = clipboardBitmapAfterPixels(remaining-2*dibHeaderBytes, config, max(pngPixelBytes+4, 8))
 	}
