@@ -35,11 +35,12 @@
 
 1. 单张复制、托盘再次复制或经过所有权守卫的截图替换进入
    `copyItemToClipboard`，读取当前结果；未完成或保留原图的条目读取原图。
-2. 在后台复制任务中准备 PNG：源 PNG 复用字节，其他静态格式修正 EXIF 方向
-   后快速无损编码；JPEG 压缩 TIFF 沿用既有解码回退。不在原生 provider
-   主线程上编码。Linux 的实测表明双表示破坏只接受 PNG 的网页，因此 PNG
-   可用时只发布位图，不创建无用副本；PNG 超预算或不可生成时仍提供文件
-   并如实提示。
+2. 在后台复制任务中准备 PNG：源 PNG 复用字节（Windows 另按延迟 DIB 像素
+   预算检查画布），其他静态格式修正 EXIF 方向后快速无损编码；未旋转 JPEG
+   的 8-bit YCbCr 先转成 8-bit RGBA，让 `image/png` 走快速路径；JPEG 压缩
+   TIFF 沿用既有解码回退。不在原生 provider 主线程上编码。Linux 的实测
+   表明双表示破坏只接受 PNG 的网页，因此 PNG 可用时只发布位图，不创建
+   无用副本；PNG 超预算或不可生成时仍提供文件并如实提示。
 3. 文件路径调用 `prepareClipboardFile`，在应用自己的 `session-*` 临时目录
    内创建独立 `clipboard-*` 子目录。先写 `.pending`（权限 `0600`），再重命名；
    文件完整存在后才交给系统剪贴板。macOS / Windows 有 PNG 时发布同一条目
@@ -71,24 +72,34 @@
   检查，不能将已经结束的源解码和后续 Windows DIB 工作相加：
   - 源文件已经是 PNG：直接复用同一字节缓冲，估算原字节、不可变 transfer
     快照及原生 payload 共三份；不分配解码像素、旋转副本、Adam7 或滤波行。
-    图像尺寸本身不触发降级，真实持有的编码字节超预算才触发 `memory`。
+    **macOS/Linux** 只交付字节、进程不解码，尺寸本身不触发降级。**Windows**
+    的延迟 CF_DIB provider 会在接收方粘贴时于 AnyPic 进程内解码该 PNG 并
+    分配 DIB，因此复用路径同样按下面的 DIB 像素模型检查画布：一张字节很小
+    但描述超大画布（如 12000×12000）的 PNG 会在写入剪贴板前降级为
+    `memory`，而不是等到粘贴时卡死消息循环。
   - 需要转 PNG：先按源尺寸检查解码像素（4/8 B/px）、可能的 4 B/px EXIF
     副本、1MiB 编码器工作区、六行最大 8 B/px 的滤波缓冲和两份编码输出容量。
     同时保留源文件字节一次。发布阶段则估算源字节与三份 PNG 缓冲，取两个
     阶段各自允许的 PNG 上限，而非乘六或叠加阶段峰值。
-  - **只有 Windows 转码路径**额外估算 DIB 阶段。MyGo provider 先完成
+  - 未旋转 JPEG 解码得到 `*image.YCbCr`，编码前转成 8-bit `*image.RGBA`：
+    这是与 `image.YCbCr.At` 相同的 `color.YCbCrToRGB` 色彩空间转换，不重
+    采样色度、不做有损量化，像素与 16-bit PNG 路径只在 8-bit 舍入范围内
+    一致。转换后 `image/png` 走 8-bit 快速路径，编码体积与耗时明显下降，
+    Windows 预算从 12 B/px 回到 8 B/px；JPEG 本身只有 8-bit，不存在被丢弃
+    的精度。16-bit 源仍按 16-bit 输出计 12 B/px。
+  - **只有 Windows 转码/复用路径**额外估算 DIB 阶段。MyGo provider 先完成
     `PNG 解码 + Go DIB`，返回的只有 DIB；之后才是 `Go DIB + native copy`。
-    像素工作量为 `max(PNG 解码 B/px + 4, 8)`，8-bit PNG 为 8 B/px，RGB16
-    为 12 B/px，另计两份 40 B DIB 头。使用实际修正方向/归一化后的颜色模型；
-    JPEG 的 RGB16 转换精度保持不变。macOS/Linux 不为 Windows DIB 计费。
+    像素工作量为 `max(PNG 解码 B/px + 4, 8)`，8-bit PNG 为 8 B/px，16-bit
+    为 12 B/px，另计两份 40 B DIB 头。使用实际修正方向/归一化后的颜色模型。
+    macOS/Linux 不为 Windows DIB 计费。
   时间在配置/解码/归一化阶段之间与 PNG 写块时检查，超过 200ms 后终止后续
   编码并返回 `time`，不留下后台编码 goroutine。提示分别说明 `200ms` 时间
   或 `50MiB` 内存原因，并说明未附位图、部分应用可能无法粘贴图片。
 - 上述内存数字是准备工作与保留缓冲的**估算，不是进程 RSS/系统剪贴板峰值
   的硬上限**。MyGo 瞬态副本、等待 GC 的图像、系统/目标应用的后续处理、磁盘
-  暂存均不由它保证；尤其复用 PNG 路径不计 Windows **延迟 CF_DIB** 的后续
-  解码和转换，这些工作也不受准备阶段 200ms 保证。完整复制动作不保证在
-  200ms 内结束，单次解码/编码写块在返回控制后才能被检查。
+  暂存均不由它保证；Windows 复用 PNG 的延迟 CF_DIB 解码与转换已计入像素
+  预算，但它发生在接收方粘贴时，不受准备阶段 200ms 保证。完整复制动作
+  不保证在 200ms 内结束，单次解码/编码写块在返回控制后才能被检查。
 - 采用数量上限，没有定时到期或后台定时清理：最新副本在后续复制、租约释放、
   重压缩和移除后继续有效，直到超过保留上限或退出；旧剪贴板历史中的第 33 个
   及更早引用可能失效。该取舍防止复用路径导致历史引用读到另一张图。
@@ -97,6 +108,25 @@
 - 所有临时副本都在应用临时目录内，先落暂存文件再改名，不覆盖原图，不写
   设置以外的私有持久状态。测试使用 `t.TempDir()` 和 mock，不触碰真实剪贴板、
   用户图片、设置或网络。
+
+## 已知仍会降级的场景（2026-12-08）
+
+- **Retina / 4K JPEG / WebP**：预解码像素按 8 B/px 计，3024×1964（47.5MiB）
+  只剩约 1.5–2MiB 输出余量，3456×2234 与 3840×2160 的像素成本本身已超过
+  50MiB。把 Retina/4K 截图压成 JPEG/WebP 后复制仍会按 `memory` 只提供文件
+  引用；只有 PNG 复用支持这些尺寸（Windows 还受下一段的 DIB 预算限制）。
+  压缩文件本身的分辨率与字节不受影响。
+- **Windows 复用的 PNG**：延迟 CF_DIB 按 8 B/px（8-bit）或 12 B/px（16-bit）
+  计入。12000×12000 这类小字节超大画布、4K（3840×2160，约 63MiB）紧凑 PNG、
+  以及编码字节超过 DIB 余量的 16-bit PNG 会降级为 `memory`；3,000,000×1
+  这类像素不多的极宽复用 PNG 不分配滤波行，仍可提供。macOS/Linux 不受此
+  限制，但真实持有的编码字节仍需 ≤ 16.67MiB。
+- **Linux 超预算**：仍只写 PNG；`memory`/`time` 时回退到 `text/uri-list`
+  文件引用。按既有 Chrome 实测，只接受 `image/png` 的网页可能插入 0 张图；
+  提示会说明未附位图。
+- **动图**：所有剪贴板位图路径只提供首帧 PNG；文件引用保留全部帧。
+- **时间**：200ms 是准备阶段的熔断值，不保证完整复制或原生写入；单次
+  解码/编码写块返回控制后才检查，Windows 延迟 CF_DIB 发生在接收方粘贴时。
 
 ## 平台实测与降级依据（2026-12-07）
 
@@ -119,24 +149,29 @@
 未测试，不能从本地页面结果声称它们全部通过。
 
 上述 AppKit / Linux 接收结果来自前一轮，追加预算修正没有复跑原生应用。
-`BenchmarkIssue49ClipboardBitmap` 分别测 1080p/1440p JPEG、Retina/4K PNG
-复用和实际编码字节超预算的 4K PNG，并报告 `time_omit/op`、`memory_omit/op`、
-实际 PNG 字节及 Go 累计分配。`1440pJPEGMemoryOnly` 冻结时钟以测完整编码，
-不代表生产 200ms 已通过；真实截止版本必须单独查看。源 fixture 分配不在
-`B/op` 内，累计分配不等于峰值内存，普通 4K PNG 不再因固定像素数被拒绝。
+`BenchmarkIssue49ClipboardBitmap` 测 1080p/1440p 平滑 JPEG、Retina/4K PNG
+复用和实际编码字节超预算的 4K PNG；`BenchmarkIssue49MediumEntropyClipboardBitmap`
+另测中等熵 2K JPEG。两者都报告 `time_omit/op`、`memory_omit/op`、实际 PNG
+字节及 Go 累计分配。`*MemoryOnly` 冻结时钟以测完整编码，不代表生产 200ms
+已通过；真实截止版本必须单独查看。源 fixture 分配不在 `B/op` 内，累计分配
+不等于峰值内存。PNG 复用数字来自 macOS；Windows 复用路径按 DIB 像素预算
+检查，4K 紧凑 PNG 在 Windows 上会降级。
 
 本轮 Intel i5-8500B / macOS 15.4.1，非 race，`-benchtime=3x -count=3`
 （各场景 9 次）的本机合成样本均值：
 
 | 准备场景 | 时间 | Go 累计分配 / 次 | 实际结果 |
 | --- | ---: | ---: | --- |
-| 2560×1440 JPEG，真实 200ms 截止 | 194.64ms | 18,934,345 B | 9/9 提供 247,503 B PNG，无内存/时间降级 |
+| 2560×1440 平滑 JPEG，真实 200ms 截止 | 87.2ms | 21,832,941 B | 9/9 提供 175,282 B 8-bit PNG |
+| 2560×1440 中等熵 JPEG（文字+色块+噪声），真实 200ms 截止 | 174.0ms | 26,418,144 B | 9/9 提供 1,526,060 B PNG |
 | 3024×1964 PNG 复用 | 5.56µs | 5,280 B | 9/9 提供原 148,617 B PNG |
-| 3840×2160 紧凑 PNG 复用 | 5.45µs | 5,280 B | 9/9 提供原 195,871 B PNG |
-| 3840×2160 高熵 PNG | 6.34µs | 5,280 B | 9/9 `memory`；24,896,433 B × 3 ≈ 71.23MiB |
+| 3840×2160 紧凑 PNG 复用（macOS） | 4.0µs | 5,280 B | 9/9 提供原 195,871 B PNG；Windows 同图按 DIB 预算降级 |
+| 3840×2160 高熵 PNG | 5.4µs | 5,280 B | 9/9 `memory`；24,896,433 B × 3 ≈ 71.23MiB |
 
-这只测已经读入字节后的 Go 准备阶段，未测原生写入和接收应用；JPEG 样本接近
-200ms，不能从 9 次成功保证其他内容或机器均成功，实际超时仍按 `time` 降级。
+8-bit 转换前同一平滑样本为 194.64ms / 247,503 B；转换后 87.2ms / 175,282 B。
+中等熵样本在旧 16-bit 路径上仅编码就需约 312ms（超过 200ms），转换后完整
+准备 174.0ms，仍接近 200ms 上限；其他内容或机器仍可能按 `time` 降级。
+这只测已经读入字节后的 Go 准备阶段，未测原生写入和接收应用。
 
 ## 验证命令
 
@@ -152,10 +187,16 @@ bun run generate
 
 `clipboard_multiformat_issue49_test.go` 在原生边界捕获真实 offer，守一个条目
 中的文件与 PNG、PNG-only Linux、截图替换仍可粘贴、字节/像素一致、实际
-超预算 4K 文件降级及失败清理、16-bit/极宽转码与 PNG 复用不分配 Adam7 缓冲。
-`clipboard_bitmap_budget_issue49_test.go` 以受控时钟证明 2560×1440 JPEG、
-3024×1964 PNG 能通过三个平台模型并产生位图，保留全部 JPEG 颜色位，守三份
-PNG 缓冲内存边界、只有 Windows 计 DIB、200ms/200ms+1ns 和编码写块上限。
+超预算 4K 文件降级及失败清理、16-bit/极宽转码与 PNG 复用不分配 Adam7 缓冲；
+Windows 复用 PNG 另守 12000×12000 超大画布、4K 紧凑 PNG 与 16-bit 1900×1800
+的 DIB 降级，以及 3,000,000×1 不误杀。
+`clipboard_bitmap_budget_issue49_test.go` 以受控时钟证明 2560×1440 平滑 JPEG、
+3024×1964 PNG 能通过三个平台模型并产生位图；另守 YCbCr→8-bit RGBA 的逐像素
+等价、8-bit PNG 输出、旧 16-bit 编码在体积和真实耗时上被超越、三份 PNG 缓冲
+内存边界、只有 Windows 计 DIB、200ms/200ms+1ns 和编码写块上限。
+`clipboard_bitmap_medium_issue49_test.go` 用文字+色块+噪声的中等熵 fixture
+证明 2K JPEG/WebP 通过三个平台模型、真实时钟下转换路径快于 16-bit 编码、
+Retina JPEG 3024×1964 与 Retina WebP 3456×2234 仍按 `memory` 降级。
 `clipboard_tiff_issue49_test.go` 守标准配置读取失败后的 JPEG-TIFF 回退、
 配置探测不读取 JPEG payload、超尺寸在分配画布前被拒绝及损坏输入不伪成功。
 其余 `TestIssue49*` 保留文件副本、失败回退、租约与保留/清理守卫；
