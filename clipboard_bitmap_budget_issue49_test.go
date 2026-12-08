@@ -210,8 +210,12 @@ func TestIssue49ReusedPNGOnlyBudgetsHeldEncodedBuffers(t *testing.T) {
 			setIssue49BitmapPlatform(t, platform)
 			budget := frozenIssue49BitmapBudget()
 			// The source is also the output. Budget its original, immutable
-			// transfer snapshot and native payload, with no decoded/DIB pixels.
+			// transfer snapshot and native payload. macOS/Linux decode nothing;
+			// Windows also pays for the delayed CF_DIB decode of these pixels.
 			budget.maxBytes = 3 * int64(len(data))
+			if platform == "windows" {
+				budget.maxBytes += int64(len(data)) + 2*40 + 48*32*8
+			}
 			bitmap, reason := prepareClipboardBitmap(data, budget)
 			if reason != "" || !bytes.Equal(bitmap, data) || &bitmap[0] != &data[0] {
 				t.Fatalf("reused PNG charged unallocated pixel buffers: bytes=%d, reason=%q", len(bitmap), reason)

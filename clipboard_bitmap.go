@@ -29,10 +29,12 @@ type clipboardBitmapBudget struct {
 }
 
 // Bound PNG preparation and retained encoded buffers, not the receiving
-// application's memory. PNG reuse holds only byte buffers; Windows' delayed
-// CF_DIB conversion happens later and is outside that reuse budget. Transcodes
-// estimate decoding/encoding and native publication separately: publication
-// does not retain the source decode. Never encode in a UI provider.
+// application's memory. macOS/Linux PNG reuse holds only byte buffers; on
+// Windows the delayed CF_DIB provider decodes the PNG and allocates the DIB in
+// AnyPic's own process, so reuse is still priced against the native pixel
+// budget. Transcodes estimate decoding/encoding and native publication
+// separately: publication does not retain the source decode. Never encode in a
+// UI provider.
 func prepareClipboardBitmap(data []byte, budget clipboardBitmapBudget) (bitmap []byte, omitted string) {
 	start := budget.now()
 	config, _, err := image.DecodeConfig(bytes.NewReader(data))
@@ -54,6 +56,16 @@ func prepareClipboardBitmap(data []byte, budget clipboardBitmapBudget) (bitmap [
 		return nil, "memory"
 	}
 	if isPNG {
+		if clipboardPlatform == "windows" {
+			// Windows publishes the PNG through a delayed CF_DIB provider, so
+			// a receiver's paste decodes this PNG inside AnyPic's process. A
+			// tiny PNG can describe a gigapixel canvas; price the later native
+			// work here instead of trusting the encoded size alone.
+			maxEncoded = min(maxEncoded, clipboardBitmapNativeEncodedLimit(config, int64(len(data)), budget.maxBytes))
+			if maxEncoded <= 0 {
+				return nil, "memory"
+			}
+		}
 		if int64(len(data)) > maxEncoded {
 			return nil, "memory"
 		}
