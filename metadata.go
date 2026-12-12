@@ -2,10 +2,11 @@ package main
 
 // Metadata handling for re-encoded stills. AnyPic keeps the source's colour
 // profile untouched (an iCCP chunk for PNG, the ICC_PROFILE APP2 segments for
-// JPEG) so a Display P3 screenshot does not silently turn into an untagged
-// image. EXIF is kept for JPEG but rebuilt selectively: the GPS directory is
+// JPEG, or the HEIF primary image's raw profile wrapped for PNG/JPEG) so a
+// Display P3 image does not silently turn into an untagged image. EXIF is
+// kept in JPEG but rebuilt selectively: the GPS directory is
 // emptied (privacy first) and Orientation is rewritten to 1 because
-// imaging.AutoOrientation already rotated the pixels. Nothing here converts
+// the decoder already rotated the pixels. Nothing here converts
 // colour spaces; the profile travels as opaque bytes.
 //
 // JPEG ICC profiles may span several APP2 segments (ICC_PROFILE\0, sequence,
@@ -72,6 +73,7 @@ type sourceMetadata struct {
 	pngICCChunk []byte
 	jpegICC     []jpegICCSegment
 	webpICC     []byte
+	heicICC     []byte // raw ICC of the HEIF primary image, not a thumbnail
 	// iccSpace is the data colour space declared by the ICC profile header
 	// ("RGB", "GRAY", "CMYK", ...), or "" when the profile is absent or its
 	// header cannot be read. Output pixels must describe the same space
@@ -106,6 +108,8 @@ func readSourceMetadata(f *os.File, srcFormat string) sourceMetadata {
 		return readJPEGMetadata(f)
 	case "WEBP":
 		return readWebPMetadata(f)
+	case "HEIC":
+		return readHEICMetadata(f).sourceMetadata
 	}
 	return sourceMetadata{}
 }
@@ -409,10 +413,10 @@ func outputColorSpace(outFormat string, img image.Image) string {
 	return ""
 }
 
-// prepare decides what the output format can keep from the source. Only
-// same-format re-encodes copy the source's representation; converting
-// between PNG and JPEG would need a colour-space-aware profile rewrite, and
-// silently inventing one is worse than reporting the drop.
+// prepare decides what the output format can keep from the source. Same-format
+// re-encodes copy the source's representation; HEIF's raw profile is wrapped
+// in PNG/JPEG without changing its bytes. PNG/JPEG cross-conversion still
+// reports the drop rather than inventing a profile representation.
 //
 // outputSpace is the colour space the encoded pixels will carry. An ICC
 // profile whose own space differs is dropped and reported: attaching a CMYK
@@ -426,12 +430,16 @@ func (m sourceMetadata) prepare(outFormat, srcFormat, outputSpace string) (still
 	iccCompatible := m.iccSpace != "" && strings.EqualFold(m.iccSpace, outputSpace)
 
 	switch {
-	case outFormat == "PNG" && same:
+	case outFormat == "PNG" && (same || displayFormat(srcFormat) == "HEIC"):
 		if iccCompatible {
-			out.pngICCChunk = m.pngICCChunk
+			if displayFormat(srcFormat) == "HEIC" && len(m.heicICC) > 0 {
+				out.pngICCChunk = heicPNGICC(m.heicICC)
+			} else {
+				out.pngICCChunk = m.pngICCChunk
+			}
 			report.ICCKept = len(out.pngICCChunk) > 0
 		}
-	case outFormat == "JPEG" && same:
+	case outFormat == "JPEG" && (same || displayFormat(srcFormat) == "HEIC"):
 		if len(m.exif) > 0 {
 			// An EXIF block we cannot parse is dropped whole: keeping it
 			// verbatim could carry a GPS directory we failed to empty.
@@ -446,10 +454,20 @@ func (m sourceMetadata) prepare(outFormat, srcFormat, outputSpace string) (still
 			out.jpegSegments = segments
 			report.ICCKept = len(segments) > 0
 		}
+		if displayFormat(srcFormat) == "HEIC" && iccCompatible {
+			out.jpegSegments = heicJPEGICC(m.heicICC)
+			report.ICCKept = len(out.jpegSegments) > 0
+		}
 	case outFormat == "WEBP":
 		// The encoder writes a fresh RIFF container and AnyPic does not
 		// rewrite metadata chunks into it, so a source ICC cannot travel
 		// (P0-F). It is reported below instead of disappearing silently.
+	}
+	if displayFormat(srcFormat) == "HEIC" && !report.EXIFKept && len(m.exif) > 0 {
+		// PNG/WebP drop EXIF entirely. If GPS was present, its removal is
+		// still a fact even though there is no EXIF block to retain.
+		_, gps, _, ok := sanitizeEXIF(m.exif)
+		report.GPSRemoved = ok && gps
 	}
 
 	if m.hadICC && !report.ICCKept {
