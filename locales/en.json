@@ -481,6 +481,7 @@
   "goErrAddFirst": "Add images first",
   "goErrReadOriginal": "Could not read the original image",
   "goErrDecodeCorrupt": "Could not decode the image; it may be damaged",
+  "goErrDecodeHEIC": "HEIC/HEIF decoding failed; the file may be damaged, encrypted or use an unsupported variant",
   "goErrEncodeJPEG": "JPEG encoding failed",
   "goErrEncodePNG": "PNG encoding failed",
   "goErrLosslessCheckFailed": "Lossless check failed; no result was written",

@@ -70,7 +70,9 @@ export function presentOutcome(outcome: Outcome | null, messages: Messages): Out
   if (!outcome) return display;
   switch (outcome.kind) {
     case "failed":
-      display.error = outcome.reason === "unknown_error" && outcome.errorDetail
+      display.error = outcome.reason === "decode_corrupt" && outcome.errorDetail?.startsWith("HEIC:")
+        ? messages.goErrDecodeHEIC()
+        : outcome.reason === "unknown_error" && outcome.errorDetail
         ? outcome.errorDetail
         : messages[failureMessages[outcome.reason]]();
       return display;

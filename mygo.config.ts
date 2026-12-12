@@ -26,6 +26,8 @@ export default defineConfig(({ command }) => ({
     { ext: ["gif"], name: "GIF image", mimeType: "image/gif", role: "Viewer" },
     { ext: ["bmp"], name: "BMP image", mimeType: "image/bmp", role: "Viewer" },
     { ext: ["tif", "tiff"], name: "TIFF image", mimeType: "image/tiff", role: "Viewer" },
+    { ext: ["heic"], name: "HEIC image", mimeType: "image/heic", role: "Viewer" },
+    { ext: ["heif"], name: "HEIF image", mimeType: "image/heif", role: "Viewer" },
   ],
   // A stable signing identity keeps macOS TCC grants (screen recording)
   // across rebuilds and upgrades; ad-hoc signatures pin the cdhash instead,

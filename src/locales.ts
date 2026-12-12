@@ -1824,6 +1824,10 @@ export interface Messages {
    */
   goErrDecodeCorrupt(): string;
   /**
+   * `HEIC/HEIF 解码失败，文件可能损坏、加密或包含不支持的变体`
+   */
+  goErrDecodeHEIC(): string;
+  /**
    * `JPEG 编码失败`
    */
   goErrEncodeJPEG(): string;
@@ -2472,6 +2476,7 @@ const catalog = createCatalog<Messages>({
     "goErrAddFirst": [],
     "goErrReadOriginal": [],
     "goErrDecodeCorrupt": [],
+    "goErrDecodeHEIC": [],
     "goErrEncodeJPEG": [],
     "goErrEncodePNG": [],
     "goErrLosslessCheckFailed": [],
@@ -2976,6 +2981,7 @@ const catalog = createCatalog<Messages>({
       "goErrAddFirst": "请先添加图片",
       "goErrReadOriginal": "无法读取原图",
       "goErrDecodeCorrupt": "图片解码失败，可能已损坏",
+      "goErrDecodeHEIC": "HEIC/HEIF 解码失败，文件可能损坏、加密或包含不支持的变体",
       "goErrEncodeJPEG": "JPEG 编码失败",
       "goErrEncodePNG": "PNG 编码失败",
       "goErrLosslessCheckFailed": "无损校验未通过，未写入结果",
@@ -3479,6 +3485,7 @@ const catalog = createCatalog<Messages>({
       "goErrAddFirst": "Add images first",
       "goErrReadOriginal": "Could not read the original image",
       "goErrDecodeCorrupt": "Could not decode the image; it may be damaged",
+      "goErrDecodeHEIC": "HEIC/HEIF decoding failed; the file may be damaged, encrypted or use an unsupported variant",
       "goErrEncodeJPEG": "JPEG encoding failed",
       "goErrEncodePNG": "PNG encoding failed",
       "goErrLosslessCheckFailed": "Lossless check failed; no result was written",

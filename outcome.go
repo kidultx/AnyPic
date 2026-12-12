@@ -5,6 +5,7 @@ import (
 	"errors"
 	"image"
 	"os"
+	"strings"
 )
 
 type OutcomeKind string
@@ -219,6 +220,9 @@ func (failure compressionError) Error() string {
 	case ReasonReadOriginal:
 		return tr().GoErrReadOriginal()
 	case ReasonDecodeCorrupt:
+		if strings.HasPrefix(failure.detail, "HEIC:") {
+			return tr().GoErrDecodeHEIC()
+		}
 		return tr().GoErrDecodeCorrupt()
 	case ReasonEncodeJPEG:
 		return tr().GoErrEncodeJPEG()

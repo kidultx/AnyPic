@@ -4642,6 +4642,16 @@ func (msgs Messages) GoErrDecodeCorrupt() string {
 	return Catalog.Format(msgs.locale, "goErrDecodeCorrupt", nil)
 }
 
+// GoErrDecodeHEIC says "HEIC/HEIF 解码失败，文件可能损坏、加密或包含不支持的变体"
+// in the language the app shows.
+func GoErrDecodeHEIC() string { return In(i18n.Locale()).GoErrDecodeHEIC() }
+
+// GoErrDecodeHEIC says "HEIC/HEIF 解码失败，文件可能损坏、加密或包含不支持的变体"
+// in the language of msgs.
+func (msgs Messages) GoErrDecodeHEIC() string {
+	return Catalog.Format(msgs.locale, "goErrDecodeHEIC", nil)
+}
+
 // GoErrEncodeJPEG says "JPEG 编码失败"
 // in the language the app shows.
 func GoErrEncodeJPEG() string { return In(i18n.Locale()).GoErrEncodeJPEG() }

@@ -45,6 +45,7 @@ const (
 var supportedExtensions = map[string]bool{
 	".jpg": true, ".jpeg": true, ".png": true, ".webp": true,
 	".gif": true, ".bmp": true, ".tif": true, ".tiff": true,
+	".heic": true, ".heif": true,
 }
 
 // unsupportedImageExtensions are formats a user can reasonably expect an
@@ -52,7 +53,7 @@ var supportedExtensions = map[string]bool{
 // these as skipped; everything else in a folder (.DS_Store, .mov, .txt) is
 // ignored instead of turning the toast into noise (round-2 P0-E).
 var unsupportedImageExtensions = map[string]bool{
-	".heic": true, ".heif": true, ".avif": true, ".psd": true,
+	".avif": true, ".psd": true,
 	".raw": true, ".dng": true, ".cr2": true, ".nef": true, ".arw": true,
 	".ico": true, ".svg": true, ".jxl": true,
 }
@@ -451,7 +452,7 @@ func (a *AnyPic) PickFiles(ctx context.Context) (AddResult, error) {
 		Message:     tr().GoDialogPickMessage(),
 		Multiple:    true,
 		Filters: []mygo.FileFilter{
-			{Name: tr().GoDialogImagesFilter(), Extensions: []string{"jpg", "jpeg", "png", "webp", "gif", "bmp", "tif", "tiff"}},
+			{Name: tr().GoDialogImagesFilter(), Extensions: []string{"jpg", "jpeg", "png", "webp", "gif", "bmp", "tif", "tiff", "heic", "heif"}},
 		},
 	})
 	if err != nil {
@@ -504,11 +505,20 @@ func (a *AnyPic) addPaths(paths []string) (AddResult, error) {
 			skipped = append(skipped, SkippedFile{Name: filepath.Base(path), Reason: tr().GoSkippedUnreadable()})
 			continue
 		}
-		cfg, format, err := image.DecodeConfig(f)
+		cfg, format, err := decodeImageConfig(f)
 		f.Close()
+		status := statusReady
+		var outcome *Outcome
 		if err != nil {
-			skipped = append(skipped, SkippedFile{Name: filepath.Base(path), Reason: tr().GoSkippedUnsupported()})
-			continue
+			if !isHEICPath(path) && format != "heic" {
+				skipped = append(skipped, SkippedFile{Name: filepath.Base(path), Reason: tr().GoSkippedUnsupported()})
+				continue
+			}
+			// A damaged or unsupported HEIC remains visible and retryable,
+			// including when its header cannot supply dimensions (#51).
+			format = "heic"
+			status = statusError
+			outcome = newFailedOutcome(imageDecodeFailure(err, true))
 		}
 		item := &Item{
 			Name:         filepath.Base(path),
@@ -518,7 +528,8 @@ func (a *AnyPic) addPaths(paths []string) (AddResult, error) {
 			Width:        cfg.Width,
 			Height:       cfg.Height,
 			OriginalSize: info.Size(),
-			Status:       statusReady,
+			Status:       status,
+			Outcome:      outcome,
 			Animated:     frames > 1,
 		}
 		newItems = append(newItems, item)
@@ -1068,7 +1079,7 @@ func (a *AnyPic) compressOne(ctx context.Context, id int64, path, srcFormat, nam
 	img, err := decodeImage(f, true)
 	if err != nil {
 		f.Close()
-		return newFailedOutcome(compressionError{reason: ReasonDecodeCorrupt})
+		return newFailedOutcome(imageDecodeFailure(err, displayFormat(srcFormat) == "HEIC"))
 	}
 	// The source's colour profile and EXIF are read from the file header;
 	// the pixels above were already auto-oriented, which the EXIF handling
@@ -1732,6 +1743,9 @@ func (a *AnyPic) persistSettings() error {
 // decodeImage decodes an image, falling back to the JPEG-strip TIFF reader
 // for files the standard decoder rejects (see tiff_jpeg.go).
 func decodeImage(f *os.File, autoOrientation bool) (image.Image, error) {
+	if isHEICFile(f) {
+		return decodeHEIC(f)
+	}
 	var img image.Image
 	var err error
 	if autoOrientation {
@@ -1888,9 +1902,8 @@ func collectImages(paths []string) ([]string, []SkippedFile, int) {
 				return nil
 			}
 			ext := strings.ToLower(filepath.Ext(p))
-			// A folder of HEIC photos must say it was skipped, not look empty
-			// (P0-E). Other file types stay silent so a normal folder does not
-			// turn the notice into noise.
+			// Unsupported images are reported (P0-E); ordinary file types
+			// stay silent so a normal folder does not turn the notice into noise.
 			if supportedExtensions[ext] || unsupportedImageExtensions[ext] {
 				addFile(p)
 			}
@@ -2014,6 +2027,8 @@ func displayFormat(format string) string {
 		return "BMP"
 	case "tiff", "tif":
 		return "TIFF"
+	case "heic", "heif":
+		return "HEIC"
 	}
 	return strings.ToUpper(format)
 }
