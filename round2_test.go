@@ -416,7 +416,7 @@ func TestP0DOver500ImagesReportOverflow(t *testing.T) {
 func TestP0EFolderReportsUnsupportedImageFormats(t *testing.T) {
 	dir := t.TempDir()
 	writeTinyPNGs(t, dir, 3)
-	for _, name := range []string{"a.heic", "b.heic", "c.heic", "d.psd"} {
+	for _, name := range []string{"a.avif", "b.avif", "c.avif", "d.psd"} {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte("not decodable"), 0o644); err != nil {
 			t.Fatal(err)
 		}

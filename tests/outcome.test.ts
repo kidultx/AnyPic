@@ -108,4 +108,16 @@ describe("outcome presentation", () => {
     const outcome = readOutcome(result({ kind: "failed", reason: "unknown_error", errorDetail: "encoder diagnostic" }));
     expect(presentOutcome(outcome, messages).error).toBe("encoder diagnostic");
   });
+
+  test.each(["en", "zh-Hans"] as const)("issue 51: HEIC decode failure stays specific and localizes in %s", (language) => {
+    const localized = messagesIn(language);
+    const outcome = readOutcome(result({
+      kind: "failed", reason: "decode_corrupt", errorDetail: "HEIC: heic: decode failed",
+      compressedSize: 0, outputFormat: "", outputName: "",
+    }));
+    expect(presentOutcome(outcome, localized).error).toBe(localized.goErrDecodeHEIC());
+    expect(presentOutcome(outcome, localized).error).toContain("HEIC/HEIF");
+    expect(outcome?.reason).toBe("decode_corrupt");
+    expect(outcome?.errorDetail).toBe("HEIC: heic: decode failed");
+  });
 });
