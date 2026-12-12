@@ -9,6 +9,7 @@
 | 应用外壳：单实例、窗口、托盘与退出 | [app-shell.md](app-shell.md) |
 | 界面外壳：register、约束、预算 | [Interface shell](ui.md) |
 | 压缩管线：输出格式与诚实结果标记 | [compressor.md](compressor.md) |
+| 场景预设：持久化、参数记忆与队列隔离 | [presets.md](presets.md) |
 | HEIC/HEIF：解码、方向、元数据与性能限制 | [heic.md](heic.md) |
 | 一次压缩的不可变结果与 IPC | [outcome.md](outcome.md) |
 | 剪贴板：文件与位图表示、平台降级、租约与临时副本 | [clipboard.md](clipboard.md) |
