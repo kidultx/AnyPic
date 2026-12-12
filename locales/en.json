@@ -69,6 +69,8 @@
   "preferencesButton": "Preferences…",
   "preferencesTitle": "Preferences",
   "compressionSettings": "Compression",
+  "goErrUnknownPreset": "This preset no longer exists. Choose another preset or save a new one.",
+  "goErrPresetNameRequired": "Enter a name for the preset.",
   "resetRecommendedTitle": "Restore the recommended settings",
   "quality": "Quality",
   "custom": "Custom",

@@ -468,6 +468,26 @@ func (msgs Messages) CompressionSettings() string {
 	return Catalog.Format(msgs.locale, "compressionSettings", nil)
 }
 
+// GoErrUnknownPreset says "此预设已不存在，请选择其他预设或另存一个新预设。"
+// in the language the app shows.
+func GoErrUnknownPreset() string { return In(i18n.Locale()).GoErrUnknownPreset() }
+
+// GoErrUnknownPreset says "此预设已不存在，请选择其他预设或另存一个新预设。"
+// in the language of msgs.
+func (msgs Messages) GoErrUnknownPreset() string {
+	return Catalog.Format(msgs.locale, "goErrUnknownPreset", nil)
+}
+
+// GoErrPresetNameRequired says "请填写预设名称。"
+// in the language the app shows.
+func GoErrPresetNameRequired() string { return In(i18n.Locale()).GoErrPresetNameRequired() }
+
+// GoErrPresetNameRequired says "请填写预设名称。"
+// in the language of msgs.
+func (msgs Messages) GoErrPresetNameRequired() string {
+	return Catalog.Format(msgs.locale, "goErrPresetNameRequired", nil)
+}
+
 // ResetRecommendedTitle says "恢复推荐设置"
 // in the language the app shows.
 func ResetRecommendedTitle() string { return In(i18n.Locale()).ResetRecommendedTitle() }

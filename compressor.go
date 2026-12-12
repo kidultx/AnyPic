@@ -88,6 +88,9 @@ type Item struct {
 	clipboardLease     uint64
 	clipboardPixels    [32]byte
 	clipboardHasPixels bool
+	// parameters is captured at enqueue and replaced only by an explicit
+	// manual parameter change; selecting/editing a preset never replaces it.
+	parameters *compressionParameters
 }
 
 type ItemSnapshot struct {
@@ -163,7 +166,10 @@ type Settings struct {
 	HideDockWhenTray string `json:"hideDockWhenTray"`
 	// OpenAtLogin starts AnyPic when the user logs in: "on" or "off". The
 	// system login item is toggled through mygo, not stored only here.
-	OpenAtLogin string `json:"openAtLogin"`
+	OpenAtLogin string   `json:"openAtLogin"`
+	Presets     []Preset `json:"presets"`
+	// ActivePreset is empty after a manual compression parameter change.
+	ActivePreset string `json:"activePreset"`
 }
 
 // Batch is the state of a running compression pass.
@@ -252,6 +258,9 @@ type AnyPic struct {
 	statePath string
 	tempDir   string
 	thumbSem  chan struct{}
+	// Serialize writers so rapid preset/parameter changes cannot leave an
+	// older snapshot on disk after a newer write has completed.
+	settingsWriteMu sync.Mutex
 
 	// Clipboard copies outlive queue results. Writes are serialized, but quit
 	// must not wait for a worker that is waiting on the native UI thread.
@@ -326,6 +335,7 @@ func defaultSettings() Settings {
 		ScreenshotTool:      "anypic",
 		HideDockWhenTray:    "on",
 		OpenAtLogin:         "off",
+		Presets:             defaultPresets(),
 	}
 }
 
@@ -468,6 +478,9 @@ func (a *AnyPic) PickFiles(ctx context.Context) (AddResult, error) {
 }
 
 func (a *AnyPic) addPaths(paths []string) (AddResult, error) {
+	a.mu.Lock()
+	parameters := parametersOf(a.settings)
+	a.mu.Unlock()
 	candidates, skipped, overflow := collectImages(paths)
 
 	a.mu.Lock()
@@ -531,6 +544,7 @@ func (a *AnyPic) addPaths(paths []string) (AddResult, error) {
 			Status:       status,
 			Outcome:      outcome,
 			Animated:     frames > 1,
+			parameters:   &parameters,
 		}
 		newItems = append(newItems, item)
 		existing[path] = true
@@ -612,7 +626,15 @@ func (a *AnyPic) SaveSettings(s Settings) (Settings, error) {
 	openAtLogin := s.OpenAtLogin == "on"
 	changed := s.OpenAtLogin != a.settings.OpenAtLogin
 	languageChanged := s.Language != a.settings.Language
-	a.settings = s
+	// Preserve the existing manual "recompress" workflow. Preset selection
+	// carries its ID and must not change already queued images' parameters.
+	if s.ActivePreset == "" && parametersOf(s) != parametersOf(a.settings) {
+		parameters := parametersOf(s)
+		for _, item := range a.items {
+			item.parameters = &parameters
+		}
+	}
+	a.settings = cloneSettings(s)
 	a.mu.Unlock()
 	// Menus, dialogs and later errors take the new language at once (#32).
 	if languageChanged {
@@ -673,7 +695,7 @@ func (a *AnyPic) SetScreenshotShortcut(acc string) (Settings, error) {
 	}
 	a.mu.Lock()
 	a.settings.ScreenshotShortcut = acc
-	s := a.settings
+	s := cloneSettings(a.settings)
 	a.mu.Unlock()
 	if err := a.persistSettings(); err != nil {
 		return s, err
@@ -848,14 +870,14 @@ func (a *AnyPic) ChooseOutputFolder(ctx context.Context) (Settings, error) {
 	})
 	if err != nil || len(folder) == 0 {
 		a.mu.Lock()
-		s := a.settings
+		s := cloneSettings(a.settings)
 		a.mu.Unlock()
 		return s, err
 	}
 	a.mu.Lock()
 	a.settings.OutputMode = "folder"
 	a.settings.OutputFolder = folder[0]
-	s := a.settings
+	s := cloneSettings(a.settings)
 	a.mu.Unlock()
 	if err := a.persistSettings(); err != nil {
 		return s, err
@@ -928,6 +950,8 @@ func (a *AnyPic) startCompressionIDs(s Settings, onlyReady bool, onlyIDs []int64
 		}
 	}
 	ids := make([]int64, 0, len(a.items))
+	runSettings := make(map[int64]Settings, len(a.items))
+	manualChange := s.ActivePreset == "" && parametersOf(s) != parametersOf(a.settings)
 	for _, item := range a.items {
 		if wanted != nil && !wanted[item.ID] {
 			continue
@@ -936,6 +960,13 @@ func (a *AnyPic) startCompressionIDs(s Settings, onlyReady bool, onlyIDs []int64
 			continue
 		}
 		ids = append(ids, item.ID)
+		if item.parameters == nil || manualChange {
+			parameters := parametersOf(s)
+			item.parameters = &parameters
+		}
+		// Each worker owns a value captured before the batch starts. A later
+		// preset switch, edit, or addition cannot change this pass's recipe.
+		runSettings[item.ID] = item.parameters.apply(s)
 		a.resetOutcome(item)
 		item.Status = statusReady
 	}
@@ -947,7 +978,7 @@ func (a *AnyPic) startCompressionIDs(s Settings, onlyReady bool, onlyIDs []int64
 		}
 		return errors.New(tr().GoErrAddFirst())
 	}
-	a.settings = s
+	a.settings = cloneSettings(s)
 	a.running = true
 	a.batch = Batch{Running: true, Total: len(ids)}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -960,7 +991,7 @@ func (a *AnyPic) startCompressionIDs(s Settings, onlyReady bool, onlyIDs []int64
 	}
 	a.emitBatch()
 
-	go a.runBatch(ctx, ids, s)
+	go a.runBatch(ctx, ids, runSettings)
 	return nil
 }
 
@@ -978,7 +1009,7 @@ func (a *AnyPic) Cancel() {
 	a.emitBatch()
 }
 
-func (a *AnyPic) runBatch(ctx context.Context, ids []int64, s Settings) {
+func (a *AnyPic) runBatch(ctx context.Context, ids []int64, runSettings map[int64]Settings) {
 	workers := min(3, max(1, runtime.NumCPU()))
 	jobs := make(chan int64)
 	var wg sync.WaitGroup
@@ -991,7 +1022,7 @@ func (a *AnyPic) runBatch(ctx context.Context, ids []int64, s Settings) {
 				if ctx.Err() != nil {
 					continue
 				}
-				a.compressItem(ctx, id, s)
+				a.compressItem(ctx, id, runSettings[id])
 			}
 		}()
 	}
@@ -1710,7 +1741,7 @@ func (a *AnyPic) snapshotLocked() Snapshot {
 	for _, item := range a.items {
 		items = append(items, item.snapshot())
 	}
-	return Snapshot{Items: items, Settings: a.settings, Batch: a.batch}
+	return Snapshot{Items: items, Settings: cloneSettings(a.settings), Batch: a.batch}
 }
 
 func (a *AnyPic) emitBatch() {
@@ -1721,6 +1752,8 @@ func (a *AnyPic) emitBatch() {
 }
 
 func (a *AnyPic) persistSettings() error {
+	a.settingsWriteMu.Lock()
+	defer a.settingsWriteMu.Unlock()
 	a.mu.Lock()
 	data, err := json.MarshalIndent(a.settings, "", "  ")
 	a.mu.Unlock()
@@ -1917,38 +1950,9 @@ func collectImages(paths []string) ([]string, []SkippedFile, int) {
 }
 
 func normalizeSettings(s Settings) Settings {
-	switch s.Format {
-	case "auto", "jpeg", "png", "webp":
-	default:
-		s.Format = "auto"
-	}
-	if s.Quality < 1 {
-		s.Quality = 82
-	}
-	if s.Quality > 100 {
-		s.Quality = 100
-	}
-	if s.MaxDimension < 0 {
-		s.MaxDimension = 0
-	}
-	if s.MaxDimension > 0 && s.MaxDimension < 320 {
-		s.MaxDimension = 320
-	}
+	s = parametersOf(s).normalized().apply(s)
 	if s.OutputMode != "folder" {
 		s.OutputMode = "alongside"
-	}
-	s.Suffix = strings.TrimSpace(s.Suffix)
-	s.Suffix = strings.Map(func(r rune) rune {
-		if r == '/' || r == '\\' || r == ':' || r == 0 {
-			return -1
-		}
-		return r
-	}, s.Suffix)
-	if s.Suffix == "" {
-		s.Suffix = "-anypic"
-	}
-	if len([]rune(s.Suffix)) > 32 {
-		s.Suffix = string([]rune(s.Suffix)[:32])
 	}
 	switch s.Theme {
 	case "system", "light", "dark":
@@ -1964,18 +1968,6 @@ func normalizeSettings(s Settings) Settings {
 	// and turning the one-step flow on is the friendlier reading of that.
 	if s.AutoProcess != "off" {
 		s.AutoProcess = "on"
-	}
-	// Target size is opt-in: 0 (the zero value, and older settings files)
-	// keeps the quality setting in charge. A sub-kilobyte cap would only
-	// thrash the quality search, so it is lifted to 1 KB.
-	if s.TargetSize < 0 {
-		s.TargetSize = 0
-	}
-	if s.TargetSize > 0 && s.TargetSize < 1024 {
-		s.TargetSize = 1024
-	}
-	if s.TargetSize > maxFileSize {
-		s.TargetSize = maxFileSize
 	}
 	s.ScreenshotShortcut = strings.TrimSpace(s.ScreenshotShortcut)
 	if s.ScreenshotShortcut == "" {
@@ -2010,7 +2002,7 @@ func normalizeSettings(s Settings) Settings {
 	if s.OpenAtLogin != "on" {
 		s.OpenAtLogin = "off"
 	}
-	return s
+	return normalizePresetSettings(s)
 }
 
 func displayFormat(format string) string {

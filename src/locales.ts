@@ -176,6 +176,14 @@ export interface Messages {
    */
   compressionSettings(): string;
   /**
+   * `此预设已不存在，请选择其他预设或另存一个新预设。`
+   */
+  goErrUnknownPreset(): string;
+  /**
+   * `请填写预设名称。`
+   */
+  goErrPresetNameRequired(): string;
+  /**
    * `恢复推荐设置`
    */
   resetRecommendedTitle(): string;
@@ -2064,6 +2072,8 @@ const catalog = createCatalog<Messages>({
     "preferencesButton": [],
     "preferencesTitle": [],
     "compressionSettings": [],
+    "goErrUnknownPreset": [],
+    "goErrPresetNameRequired": [],
     "resetRecommendedTitle": [],
     "quality": [],
     "custom": [],
@@ -2569,6 +2579,8 @@ const catalog = createCatalog<Messages>({
       "preferencesButton": "偏好设置…",
       "preferencesTitle": "偏好设置",
       "compressionSettings": "压缩设置",
+      "goErrUnknownPreset": "此预设已不存在，请选择其他预设或另存一个新预设。",
+      "goErrPresetNameRequired": "请填写预设名称。",
       "resetRecommendedTitle": "恢复推荐设置",
       "quality": "质量",
       "custom": "自定义",
@@ -3073,6 +3085,8 @@ const catalog = createCatalog<Messages>({
       "preferencesButton": "Preferences…",
       "preferencesTitle": "Preferences",
       "compressionSettings": "Compression",
+      "goErrUnknownPreset": "This preset no longer exists. Choose another preset or save a new one.",
+      "goErrPresetNameRequired": "Enter a name for the preset.",
       "resetRecommendedTitle": "Restore the recommended settings",
       "quality": "Quality",
       "custom": "Custom",

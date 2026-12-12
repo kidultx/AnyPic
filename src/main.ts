@@ -7,6 +7,7 @@ import { bindPreview, closePreview, initPreview, invalidatePreview, openPreview,
 import { ensureQueueFocus, initQueueKeys, queueFocusAfterRemoval, queueRowFocus, queueRowKeys, queueRowTabIndex } from "./queue-keys";
 import { DEFAULT_SHORTCUT, acceleratorFromEvent, formatShortcut, isReservedShortcut, setShortcutPlatform } from "./shortcuts";
 import { clipboardCopyMessage, clipboardOutcomeMessage } from "./clipboard";
+import { defaultPresets } from "./presets";
 
 function signature(settings: Settings): string {
   return JSON.stringify([settings.format, settings.quality, settings.maxDimension, settings.suffix, settings.targetSize]);
@@ -81,6 +82,8 @@ function defaultSettings(): Settings {
     targetSize: 0,
     hideDockWhenTray: "on",
     openAtLogin: "off",
+    presets: defaultPresets(),
+    activePreset: "",
   };
 }
 

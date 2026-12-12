@@ -69,6 +69,8 @@
   "preferencesButton": "偏好设置…",
   "preferencesTitle": "偏好设置",
   "compressionSettings": "压缩设置",
+  "goErrUnknownPreset": "此预设已不存在，请选择其他预设或另存一个新预设。",
+  "goErrPresetNameRequired": "请填写预设名称。",
   "resetRecommendedTitle": "恢复推荐设置",
   "quality": "质量",
   "custom": "自定义",

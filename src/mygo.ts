@@ -254,6 +254,21 @@ export interface PhotoBackground {
   thumbnail: string;
 }
 
+/**
+ * Preset names a compression recipe, excluding output location and all app
+ * preferences. An empty built-in name is resolved through the catalogs by ID;
+ * a user-supplied name (including a renamed built-in) is displayed verbatim.
+ */
+export interface Preset {
+  id: string;
+  name: string;
+  format: string;
+  quality: number;
+  maxDimension: number;
+  targetBytes: number;
+  suffix: string;
+}
+
 /** Preview holds before and after previews for the comparison view. */
 export interface Preview {
   before: string;
@@ -338,6 +353,9 @@ export interface Settings {
    * system login item is toggled through mygo, not stored only here.
    */
   openAtLogin: string;
+  presets: Preset[];
+  /** ActivePreset is empty after a manual compression parameter change. */
+  activePreset: string;
 }
 
 /** SkippedFile says why a file was not added. */
@@ -490,6 +508,10 @@ export const AnyPic = {
   decorateItem(id: number, style: FrameStyle): Promise<Snapshot> {
     return call("AnyPic.DecorateItem", id, style);
   },
+  /** DeletePreset keeps the last parameters when the active recipe is deleted. */
+  deletePreset(id: string): Promise<Settings> {
+    return call("AnyPic.DeletePreset", id);
+  },
   /**
    * DownloadUpdate downloads the remembered release asset into the user's
    * Downloads folder, reporting progress on anypic:download. On Windows and
@@ -622,9 +644,23 @@ export const AnyPic = {
   revealPath(path: string): Promise<void> {
     return call("AnyPic.RevealPath", path);
   },
+  /**
+   * SavePreset creates (empty ID) or edits a recipe. Creating selects the new
+   * recipe; editing reapplies it only when it is already selected.
+   */
+  savePreset(p: Preset): Promise<Settings> {
+    return call("AnyPic.SavePreset", p);
+  },
   /** SaveSettings validates and persists settings. */
   saveSettings(s: Settings): Promise<Settings> {
     return call("AnyPic.SaveSettings", s);
+  },
+  /**
+   * SelectPreset changes the parameters for future additions only. The empty ID
+   * leaves the current parameters in manual mode; neither path touches the queue.
+   */
+  selectPreset(id: string): Promise<Settings> {
+    return call("AnyPic.SelectPreset", id);
   },
   /**
    * SetScreenshotShortcut rebinds the global screenshot shortcut and saves it.
