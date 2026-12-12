@@ -160,16 +160,24 @@ func TestNoNewNativeSelects(t *testing.T) {
 // controls to the existing inspector. Pixel math and history live in separate
 // modules; the added markup and theme-token styles belong to this panel.
 // index.html is 39,632 bytes and style.css is 68,764 bytes; allow ~2% headroom.
+// User-requested #52 adds the toolbar preset switch/save pair and a compact
+// management/editor dialog. Its state/helpers live in preset-controls.ts and
+// presets.ts; main.ts adds ordered persistence, manual/preset distinction and
+// parameter snapshots for the demo. Markup/styles use the existing tokens.
+// Budgets include these feature surfaces and ~2% headroom, with no extraction
+// or unrelated redesign of the incumbent UI.
 var uiBudgets = []struct {
 	file   string
 	budget int
 }{
-	{"src/main.ts", 102_800},
+	{"src/main.ts", 105_000},
+	{"src/preset-controls.ts", 14_900},
+	{"src/presets.ts", 3_600},
 	{"src/shortcuts.ts", 4_200},
 	{"src/queue-keys.ts", 12_900},
 	{"src/i18n.ts", 5_200},
-	{"src/style.css", 70_200},
-	{"index.html", 40_500},
+	{"src/style.css", 74_000},
+	{"index.html", 44_500},
 }
 
 // TestScriptAndStyleBudgets guards them. Sizes are counted with LF line

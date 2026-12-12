@@ -56,6 +56,18 @@
           <span class="wordmark">AnyPic</span>
         </div>
 
+        <div class="preset-toolbar" id="presetToolbar">
+          <button class="secondary-btn small" id="presetButton" type="button" aria-haspopup="listbox" aria-expanded="false" aria-controls="presetOptions" data-i18n-aria="presetLabel" data-i18n-title="presetFutureOnly">
+            <span id="presetValue"></span>
+            <svg aria-hidden="true" class="icon"><use href="#i-chevron" /></svg>
+          </button>
+          <button class="secondary-btn small" id="savePresetBtn" type="button" data-i18n="presetSaveAs"></button>
+          <div class="preset-menu" id="presetMenu" hidden>
+            <div id="presetOptions" role="listbox" data-i18n-aria="presetLabel"></div>
+            <div class="preset-menu-foot"><button class="text-button" id="managePresetsBtn" type="button" data-i18n="presetManage"></button></div>
+          </div>
+        </div>
+
         <div class="titlebar-actions">
           <button class="secondary-btn small" id="screenshotBtn" type="button" data-i18n-title="screenshotTitle">
             <svg aria-hidden="true" class="icon"><use href="#i-camera" /></svg>
@@ -179,6 +191,7 @@
                         <option value="3840">3840 px</option>
                         <option value="2560">2560 px</option>
                         <option value="1920">1920 px</option>
+                        <option value="1600">1600 px</option>
                         <option value="1280">1280 px</option>
                         <option value="800">800 px</option>
                       </select>
@@ -620,6 +633,41 @@
       </article>
     </div>
 
+    <div class="modal" id="presetModal" aria-hidden="true">
+      <div class="modal-backdrop" data-close-presets></div>
+      <article class="prefs-card preset-card" role="dialog" aria-modal="true" aria-labelledby="presetTitle">
+        <header class="prefs-head">
+          <h3 id="presetTitle"></h3>
+          <button class="icon-btn" id="presetClose" type="button" data-i18n-aria="close"><svg aria-hidden="true" class="icon"><use href="#i-x" /></svg></button>
+        </header>
+        <div class="prefs-body" id="presetManager" hidden></div>
+        <form class="prefs-body" id="presetForm" novalidate>
+          <div class="field"><label for="presetName" data-i18n="presetName"></label><input class="text-input" id="presetName" type="text" autocomplete="off" spellcheck="false" /></div>
+          <div class="field">
+            <label data-i18n="outputFormat"></label>
+            <div class="segmented" id="presetFormat" role="group" data-i18n-aria="outputFormat">
+              <button type="button" data-format="auto" aria-pressed="false" data-i18n="autoFormat"></button>
+              <button type="button" data-format="jpeg" aria-pressed="false">JPG</button>
+              <button type="button" data-format="png" aria-pressed="false">PNG</button>
+              <button type="button" data-format="webp" aria-pressed="false">WebP</button>
+            </div>
+          </div>
+          <div class="field-row"><label for="presetQuality" data-i18n="qualityValueLabel"></label><input class="text-input" id="presetQuality" type="number" min="1" max="100" step="1" /></div>
+          <div class="field-row"><label for="presetDimension" data-i18n="maxDimension"></label><div class="number-wrap"><input class="text-input" id="presetDimension" type="number" min="0" step="1" /><span class="number-unit">px</span></div></div>
+          <div class="field-row"><label for="presetTarget" data-i18n="sizeTargetCustomLabel"></label><div class="number-wrap"><input class="text-input" id="presetTarget" type="number" min="0" max="256000" step="any" /><span class="number-unit">KB</span></div></div>
+          <p class="field-note" data-i18n="presetZeroNote"></p>
+          <p class="field-note" id="presetQualityNote" hidden></p>
+          <div class="field-row"><label for="presetSuffix" data-i18n="filenameSuffix"></label><input class="text-input" id="presetSuffix" type="text" maxlength="32" spellcheck="false" /></div>
+          <p class="field-note" id="presetError" role="alert" hidden></p>
+        </form>
+        <p class="field-note preset-note" data-i18n="presetFutureOnly"></p>
+        <footer class="prefs-foot">
+          <button class="secondary-btn" id="presetCancel" type="button" data-i18n="close"></button>
+          <button class="secondary-btn" id="presetSubmit" type="submit" form="presetForm" data-i18n="presetSave"></button>
+        </footer>
+      </article>
+    </div>
+
     <div class="context-menu" id="queueMenu" role="menu" data-i18n-aria="imageActions" hidden>
       <button type="button" role="menuitem" data-menu="preview"><svg aria-hidden="true" class="icon"><use href="#i-eye" /></svg><span data-i18n="comparePreview"></span></button>
       <button type="button" role="menuitem" data-menu="copy"><svg aria-hidden="true" class="icon"><use href="#i-copy" /></svg><span data-i18n="copyImage"></span></button>
@@ -632,7 +680,9 @@
       <button type="button" role="menuitem" data-menu="remove" class="danger"><svg aria-hidden="true" class="icon"><use href="#i-trash" /></svg><span id="queueMenuRemoveLabel"></span></button>
     </div>
 
-    <div class="toast-stack" id="toasts" aria-live="polite"></div>
+    <div class="toast-stack" id="toasts" aria-live="polite">
+      <div class="preset-status" id="presetStatus" role="status" aria-live="polite" aria-atomic="true"></div>
+    </div>
 
     <script type="module" src="./src/main.ts"></script>
   </body>

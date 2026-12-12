@@ -43,7 +43,10 @@
      --radius-card: cards, menus, toasts, floating controls.
      --radius-dialog: dialogs and the drop overlay.
      --radius-pill: switches, badges, the filter's fully rounded shape.
-     --control-sm / --control-md: the only two control heights. */
+     --control-sm / --control-md: the only two control heights.
+     #52: the frequent preset switch/save pair shares --control-sm with
+     Capture/Add; editing stays in a --radius-dialog surface, leaving the
+     46px toolbar and its single primary action unchanged. */
   --fs-micro: 11px;
   --fs-small: 12px;
   --fs-body: 13px;
@@ -492,6 +495,160 @@ html.is-mac .titlebar {
 
 .titlebar-actions .secondary-btn {
   height: var(--control-sm);
+}
+
+/* #52: recipe selection is adjacent to save-as, with the existing pill,
+   text and floating-surface tokens. Long user names shrink before actions. */
+.preset-toolbar {
+  position: relative;
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 6px;
+  --app-region: no-drag;
+}
+
+#presetButton {
+  width: 180px;
+  min-width: 110px;
+  justify-content: space-between;
+}
+
+#presetValue {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+#savePresetBtn {
+  flex-shrink: 0;
+}
+
+.preset-menu {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  width: 320px;
+  padding: 4px;
+  border-radius: var(--radius-card);
+  background-color: var(--card);
+  box-shadow: var(--shadow-modal);
+}
+
+/* The popup crosses the sidebar's resize edge (z=20). Raise its titlebar
+   while open so every option/action receives input; dialogs still sit above. */
+.titlebar:has(.preset-menu:not([hidden])) {
+  z-index: 30;
+}
+
+#presetOptions {
+  position: relative;
+  max-height: min(400px, calc(100dvh - 120px));
+  overflow-y: auto;
+}
+
+.preset-option {
+  display: flex;
+  width: 100%;
+  min-height: var(--control-md);
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: var(--radius-control);
+  text-align: left;
+}
+
+.preset-option > span {
+  min-width: 0;
+}
+
+.preset-option-name,
+.preset-option small {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.preset-option small {
+  margin-top: 2px;
+  color: var(--ctl-fg);
+  font-size: var(--fs-micro);
+}
+
+.preset-option:hover,
+.preset-option:focus-visible,
+.preset-option[aria-selected="true"] {
+  background-color: var(--pill-hover);
+}
+
+.preset-menu-foot {
+  margin-top: 4px;
+  padding: 8px 10px 4px;
+  border-top: 1px solid var(--line);
+}
+
+.prefs-card.preset-card {
+  width: min(540px, 100%);
+}
+
+.preset-card .prefs-foot {
+  gap: 8px;
+}
+
+.preset-card .preset-note {
+  flex-shrink: 0;
+  margin: 12px 20px 0;
+}
+
+#presetForm > .field {
+  margin: 0 0 8px;
+}
+
+#presetForm > .field > label {
+  display: block;
+  margin-bottom: 6px;
+  color: var(--ctl-fg);
+  font-size: var(--fs-small);
+}
+
+#presetName {
+  width: 100%;
+}
+
+.preset-manager-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 12px 4px;
+  border-bottom: 1px solid var(--line-2);
+}
+
+.preset-manager-copy {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.preset-manager-row button {
+  flex-shrink: 0;
+}
+
+#presetError {
+  color: var(--danger);
+}
+
+/* Preset success is visible in the updated value/list; announce it without
+   placing a toast over the new toolbar controls or a just-reopened editor. */
+.preset-status {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
 }
 
 .icon-btn {

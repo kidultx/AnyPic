@@ -7,7 +7,8 @@ import { bindPreview, closePreview, initPreview, invalidatePreview, openPreview,
 import { ensureQueueFocus, initQueueKeys, queueFocusAfterRemoval, queueRowFocus, queueRowKeys, queueRowTabIndex } from "./queue-keys";
 import { DEFAULT_SHORTCUT, acceleratorFromEvent, formatShortcut, isReservedShortcut, setShortcutPlatform } from "./shortcuts";
 import { clipboardCopyMessage, clipboardOutcomeMessage } from "./clipboard";
-import { defaultPresets } from "./presets";
+import { applyPresetParameters, changeManualSettings, changesCompression, defaultPresets, presetFromSettings } from "./presets";
+import { initPresets, presetsBusy, renderPresets } from "./preset-controls";
 
 function signature(settings: Settings): string {
   return JSON.stringify([settings.format, settings.quality, settings.maxDimension, settings.suffix, settings.targetSize]);
@@ -41,6 +42,8 @@ let demoCanceled = false;
 let raf = 0;
 let saveTimer: number | undefined;
 let savePending = false;
+let settingsWrites: Promise<void> = Promise.resolve();
+const demoParameters = new Map<number, ReturnType<typeof presetFromSettings>>();
 let isMac = navigator.platform.toLowerCase().includes("mac");
 /* The built-in region selector exists on Windows only; the system screenshot
    tool preference is shown only where the alternative is real. */
@@ -103,6 +106,25 @@ function upsertItem(snapshot: ItemSnapshot): Item {
 async function init() {
   detectPlatform();
   setLanguage(settings.language);
+  initPresets({
+    settings: () => settings,
+    demo: () => demoMode,
+    mutate: async (action) => {
+      await flushSave();
+      const next = await writeSettings(action);
+      if (!dirty) compressedSignature = signature(settings);
+      renderAll();
+      return next;
+    },
+    applyDemo: (next) => {
+      settings = next;
+      if (!dirty) compressedSignature = signature(settings);
+      syncSettingsToUI();
+      renderAll();
+    },
+    confirmDelete: (name) => askConfirm(t.presetDeleteTitle(), t.presetDeleteBody(name), t.presetDelete(), t.cancel()),
+    refresh: renderAll,
+  });
   initPreview({
     items: () => items,
     visibleIds: () => visibleItems().map((item) => item.id),
@@ -343,6 +365,8 @@ function applyDemoState(browserPreview = false) {
       }),
     };
   });
+  demoParameters.clear();
+  for (const item of items) demoParameters.set(item.id, presetFromSettings(settings));
   batch = { running: false, total: items.length, done: 2, failed: 0, canceled: false };
   compressedSignature = signature(settings);
   syncSettingsToUI();
@@ -404,6 +428,7 @@ function renderIntro() {
 }
 
 function renderSettings() {
+  renderPresets();
   const format = settings.format;
   $$<HTMLButtonElement>("#formatSeg button").forEach((button) => {
     const active = button.dataset.format === format;
@@ -463,6 +488,13 @@ function renderSettings() {
   quality.disabled = format === "png" || batch.running || targetMode;
 
   const maxDim = $<HTMLSelectElement>("#maxDim");
+  const customDimension = maxDim.querySelector<HTMLOptionElement>("option[data-custom]");
+  if (customDimension && Number(customDimension.value) !== settings.maxDimension) customDimension.remove();
+  if (!Array.from(maxDim.options).some((option) => Number(option.value) === settings.maxDimension)) {
+    const option = new Option(`${settings.maxDimension} px`, String(settings.maxDimension));
+    option.dataset.custom = "true";
+    maxDim.add(option);
+  }
   if (document.activeElement !== maxDim) maxDim.value = String(settings.maxDimension);
 
   const suffix = $<HTMLInputElement>("#suffix");
@@ -1020,23 +1052,24 @@ function renderStageAction() {
 
 function renderActions() {
   const running = batch.running;
+  const editingDisabled = running || presetsBusy();
   $("#cancelBtn").hidden = !running;
   $<HTMLButtonElement>("#clearBtn").disabled = running || items.length === 0;
   $<HTMLButtonElement>("#addBtn").disabled = running;
   $<HTMLButtonElement>("#screenshotBtn").disabled = running;
   $<HTMLButtonElement>("#emptyAddBtn").disabled = running;
-  $<HTMLButtonElement>("#resetBtn").disabled = running;
-  $<HTMLButtonElement>("#suffix").disabled = running;
-  $<HTMLButtonElement>("#maxDim").disabled = running;
+  $<HTMLButtonElement>("#resetBtn").disabled = editingDisabled;
+  $<HTMLInputElement>("#suffix").disabled = editingDisabled;
+  $<HTMLSelectElement>("#maxDim").disabled = editingDisabled;
   $$<HTMLButtonElement>("#formatSeg button").forEach((button) => {
-    button.disabled = running;
+    button.disabled = editingDisabled;
   });
-  $<HTMLInputElement>("#quality").disabled = running || settings.format === "png" || targetSizeOn();
+  $<HTMLInputElement>("#quality").disabled = editingDisabled || settings.format === "png" || targetSizeOn();
   $$<HTMLButtonElement>("#qualityPresets button").forEach((button) => {
-    button.disabled = running || settings.format === "png" || targetSizeOn();
+    button.disabled = editingDisabled || settings.format === "png" || targetSizeOn();
   });
-  $<HTMLSelectElement>("#targetSize").disabled = running;
-  $<HTMLInputElement>("#targetCustomValue").disabled = running;
+  $<HTMLSelectElement>("#targetSize").disabled = editingDisabled;
+  $<HTMLInputElement>("#targetCustomValue").disabled = editingDisabled;
   // Selection follows the removal rules: nothing selectable or removable
   // while a pass owns the queue.
   $<HTMLButtonElement>("#selectAllBtn").disabled = running || visibleItems().length === 0;
@@ -1189,6 +1222,7 @@ function bindEvents() {
       maxDimension: 0,
       suffix: "-anypic",
       targetSize: 0,
+      activePreset: "",
     };
     void setSettings(next);
     showToast(t.resetDone(), "success");
@@ -1209,11 +1243,10 @@ function bindEvents() {
   const quality = $<HTMLInputElement>("#quality");
   quality.addEventListener("input", () => {
     const value = Number(quality.value);
-    settings = { ...settings, quality: value };
+    applyManualPatch({ quality: value });
     $("#qualityValue").textContent = String(value);
     $("#qualityFill").style.width = `${((value - 30) / 70) * 100}%`;
     $("#qualityLabel").textContent = qualityLabel(value);
-    markDirty();
     scheduleRender();
     queueSave();
   });
@@ -1256,8 +1289,7 @@ function bindEvents() {
 
   const suffix = $<HTMLInputElement>("#suffix");
   suffix.addEventListener("input", () => {
-    settings = { ...settings, suffix: suffix.value };
-    markDirty();
+    applyManualPatch({ suffix: suffix.value });
     scheduleRender();
     queueSave();
   });
@@ -1447,6 +1479,7 @@ async function pickFiles() {
     return;
   }
   try {
+    await flushSave();
     const result = await AnyPic.pickFiles();
     applyAddResult(result);
   } catch (error) {
@@ -1516,6 +1549,7 @@ async function pasteImage() {
     return;
   }
   try {
+    await flushSave();
     const result = await AnyPic.pasteImage();
     if (result.added > 0) filter = "all";
     applyAddResult(result, "clipboard");
@@ -1536,6 +1570,7 @@ type AddSource = "files" | "clipboard" | "capture";
 async function addPaths(paths: string[]) {
   if (demoMode || paths.length === 0) return;
   try {
+    await flushSave();
     const result = await AnyPic.addPaths(paths);
     applyAddResult(result);
   } catch (error) {
@@ -1651,12 +1686,13 @@ async function compressAll(auto = false) {
     auto && !autoProcessEnabled() && autoRun ? ready.filter((item) => autoRun!.ids.has(item.id)) : ready;
   const total = auto ? targets.length : items.length;
 
+  const reprocessDemo = demoMode && dirty;
   compressStarting = true;
   dirty = false;
   lastSaved = null;
-  markDirty();
 
   if (demoMode) {
+    if (reprocessDemo) items = items.map((item) => ({ ...item, status: "ready", outcome: null }));
     compressStarting = false;
     await demoCompress();
     return;
@@ -1686,7 +1722,6 @@ async function compressAll(auto = false) {
     else if (auto) await AnyPic.compressReady(settings);
     else await AnyPic.compress(settings);
     compressedSignature = runSignature;
-    markDirty();
   } catch (error) {
     batch = { ...batch, running: false };
     autoRun = null;
@@ -2055,18 +2090,15 @@ async function applyShortcut(accelerator: string) {
 }
 
 async function setSettings(patch: Partial<Settings>, then?: (next: Settings) => void, onError?: (error: unknown) => void) {
-  settings = { ...settings, ...patch };
+  applyManualPatch(patch);
   if (patch.theme) applyTheme(settings.theme);
-  markDirty();
   syncSettingsToUI();
   renderAll();
   queueSave();
   if (!demoMode && (then || onError)) {
     try {
-      const next = await AnyPic.saveSettings(settings);
-      settings = { ...defaultSettings(), ...next };
-      syncSettingsToUI();
-      then?.(settings);
+      const next = await writeSettings();
+      then?.(next);
     } catch (error) {
       // Keep the optimistic UI; the caller decides whether the failure needs
       // a message (toggles report it, silent preference changes do not).
@@ -2114,6 +2146,35 @@ function syncSettingsToUI() {
   } catch {
     /* storage can be unavailable */
   }
+  renderPresets();
+}
+
+function applyManualPatch(patch: Partial<Settings>) {
+  const changed = changesCompression(settings, patch);
+  settings = changeManualSettings(settings, patch);
+  if (!changed) return;
+  if (demoMode) for (const item of items) demoParameters.set(item.id, presetFromSettings(settings));
+  markDirty();
+}
+
+// All page writes and preset operations share an ordered chain. Read the
+// current state when a write actually begins, and retain edits made while its
+// response was in flight instead of restoring an older page snapshot (#52).
+function writeSettings(action: () => Promise<Settings> = () => AnyPic.saveSettings(settings)): Promise<Settings> {
+  const request = settingsWrites.then(async () => {
+    const before = settings;
+    const next = await action();
+    const newer: Partial<Settings> = {};
+    for (const key of Object.keys(settings) as (keyof Settings)[]) {
+      if (settings[key] !== before[key]) Object.assign(newer, { [key]: settings[key] });
+    }
+    settings = { ...defaultSettings(), ...next, ...newer };
+    syncSettingsToUI();
+    scheduleRender();
+    return settings;
+  });
+  settingsWrites = request.then(() => {}, () => {});
+  return request;
 }
 
 function queueSave() {
@@ -2123,21 +2184,25 @@ function queueSave() {
   saveTimer = window.setTimeout(() => {
     saveTimer = undefined;
     savePending = false;
-    AnyPic.saveSettings(settings).catch(() => {
+    writeSettings().catch(() => {
       // Settings are best effort; compression still works.
     });
   }, 220);
 }
 
 async function flushSave() {
-  if (demoMode || !savePending) return;
+  if (demoMode) return;
+  if (!savePending) {
+    await settingsWrites;
+    return;
+  }
   if (saveTimer) {
     window.clearTimeout(saveTimer);
     saveTimer = undefined;
   }
   savePending = false;
   try {
-    await AnyPic.saveSettings(settings);
+    await writeSettings();
   } catch {
     // Export still uses the settings the backend has.
   }
@@ -2529,9 +2594,11 @@ async function downloadUpdate() {
 
 async function demoCompress() {
   demoCanceled = false;
+  const runSettings = new Map(items.map((item) => [item.id, applyPresetParameters(settings, demoParameters.get(item.id) ?? presetFromSettings(settings))]));
   batch = { running: true, total: items.length, done: 0, failed: 0, canceled: false };
   scheduleRender();
   for (const item of items) {
+    const run = runSettings.get(item.id)!;
     if (demoCanceled) break;
     if (item.status === "done") {
       batch.done++;
@@ -2549,17 +2616,17 @@ async function demoCompress() {
     // the format is lossless PNG, or even the lowest lossy quality cannot
     // reach it. The floor is what makes the last case visible in the demo:
     // without it every non-PNG cap would look reachable.
-    const targetBytes = settings.targetSize > 0 ? settings.targetSize : 0;
+    const targetBytes = run.targetSize > 0 ? run.targetSize : 0;
     let targetMissed = false;
     const demoFloor = Math.max(1024, Math.round(item.originalSize * 0.04));
-    if (settings.targetSize > 0 && compressedSize > settings.targetSize) {
-      if (settings.format === "png" || item.originalSize <= settings.targetSize) {
+    if (run.targetSize > 0 && compressedSize > run.targetSize) {
+      if (run.format === "png" || item.originalSize <= run.targetSize) {
         targetMissed = true;
-      } else if (settings.targetSize < demoFloor) {
+      } else if (run.targetSize < demoFloor) {
         targetMissed = true;
         compressedSize = demoFloor;
       } else {
-        compressedSize = Math.round(settings.targetSize * (0.86 + Math.random() * 0.08));
+        compressedSize = Math.round(run.targetSize * (0.86 + Math.random() * 0.08));
       }
     }
     const savedPercent = ((item.originalSize - compressedSize) / item.originalSize) * 100;
@@ -2569,22 +2636,22 @@ async function demoCompress() {
     // A miss that hit the floor was encoded at the lowest quality the search
     // tries; a reachable cap lands somewhere in the usual range.
     const targetQuality =
-      targetBytes > 0 && settings.format !== "png"
+      targetBytes > 0 && run.format !== "png"
         ? targetMissed
           ? 10
           : Math.round(55 + Math.random() * 30)
         : 0;
-    const transparencyKept = settings.format === "jpeg" && item.hasAlpha;
+    const transparencyKept = run.format === "jpeg" && item.hasAlpha;
     let outputFormat: string;
     let outputName: string;
     if (transparencyKept) {
       // JPG cannot carry transparency; the demo mirrors the backend, which
       // saves a transparent image as lossless PNG instead (#15).
       outputFormat = "PNG";
-      outputName = item.name.replace(/\.[^.]+$/, `${settings.suffix}.png`);
+      outputName = item.name.replace(/\.[^.]+$/, `${run.suffix}.png`);
     } else {
-      outputFormat = settings.format === "auto" ? "WEBP" : settings.format.toUpperCase();
-      outputName = item.name.replace(/\.[^.]+$/, `${settings.suffix}.${settings.format === "png" ? "png" : settings.format === "jpeg" ? "jpg" : "webp"}`);
+      outputFormat = run.format === "auto" ? "WEBP" : run.format.toUpperCase();
+      outputName = item.name.replace(/\.[^.]+$/, `${run.suffix}.${run.format === "png" ? "png" : run.format === "jpeg" ? "jpg" : "webp"}`);
     }
     item.outcome = readOutcome({
       kind: "encoded", reason: "", compressedSize, outputFormat, outputName,

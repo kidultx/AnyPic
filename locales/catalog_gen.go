@@ -488,6 +488,226 @@ func (msgs Messages) GoErrPresetNameRequired() string {
 	return Catalog.Format(msgs.locale, "goErrPresetNameRequired", nil)
 }
 
+// PresetLabel says "场景预设"
+// in the language the app shows.
+func PresetLabel() string { return In(i18n.Locale()).PresetLabel() }
+
+// PresetLabel says "场景预设"
+// in the language of msgs.
+func (msgs Messages) PresetLabel() string {
+	return Catalog.Format(msgs.locale, "presetLabel", nil)
+}
+
+// PresetCustom says "自定义参数"
+// in the language the app shows.
+func PresetCustom() string { return In(i18n.Locale()).PresetCustom() }
+
+// PresetCustom says "自定义参数"
+// in the language of msgs.
+func (msgs Messages) PresetCustom() string {
+	return Catalog.Format(msgs.locale, "presetCustom", nil)
+}
+
+// PresetDocument says "发文档"
+// in the language the app shows.
+func PresetDocument() string { return In(i18n.Locale()).PresetDocument() }
+
+// PresetDocument says "发文档"
+// in the language of msgs.
+func (msgs Messages) PresetDocument() string {
+	return Catalog.Format(msgs.locale, "presetDocument", nil)
+}
+
+// PresetSocial says "发社媒"
+// in the language the app shows.
+func PresetSocial() string { return In(i18n.Locale()).PresetSocial() }
+
+// PresetSocial says "发社媒"
+// in the language of msgs.
+func (msgs Messages) PresetSocial() string {
+	return Catalog.Format(msgs.locale, "presetSocial", nil)
+}
+
+// PresetLossless says "原图无损"
+// in the language the app shows.
+func PresetLossless() string { return In(i18n.Locale()).PresetLossless() }
+
+// PresetLossless says "原图无损"
+// in the language of msgs.
+func (msgs Messages) PresetLossless() string {
+	return Catalog.Format(msgs.locale, "presetLossless", nil)
+}
+
+// PresetSaveAs says "存为预设"
+// in the language the app shows.
+func PresetSaveAs() string { return In(i18n.Locale()).PresetSaveAs() }
+
+// PresetSaveAs says "存为预设"
+// in the language of msgs.
+func (msgs Messages) PresetSaveAs() string {
+	return Catalog.Format(msgs.locale, "presetSaveAs", nil)
+}
+
+// PresetManage says "管理预设…"
+// in the language the app shows.
+func PresetManage() string { return In(i18n.Locale()).PresetManage() }
+
+// PresetManage says "管理预设…"
+// in the language of msgs.
+func (msgs Messages) PresetManage() string {
+	return Catalog.Format(msgs.locale, "presetManage", nil)
+}
+
+// PresetSaveTitle says "将当前参数存为预设"
+// in the language the app shows.
+func PresetSaveTitle() string { return In(i18n.Locale()).PresetSaveTitle() }
+
+// PresetSaveTitle says "将当前参数存为预设"
+// in the language of msgs.
+func (msgs Messages) PresetSaveTitle() string {
+	return Catalog.Format(msgs.locale, "presetSaveTitle", nil)
+}
+
+// PresetEditTitle says "编辑预设"
+// in the language the app shows.
+func PresetEditTitle() string { return In(i18n.Locale()).PresetEditTitle() }
+
+// PresetEditTitle says "编辑预设"
+// in the language of msgs.
+func (msgs Messages) PresetEditTitle() string {
+	return Catalog.Format(msgs.locale, "presetEditTitle", nil)
+}
+
+// PresetName says "预设名称"
+// in the language the app shows.
+func PresetName() string { return In(i18n.Locale()).PresetName() }
+
+// PresetName says "预设名称"
+// in the language of msgs.
+func (msgs Messages) PresetName() string {
+	return Catalog.Format(msgs.locale, "presetName", nil)
+}
+
+// PresetSave says "保存预设"
+// in the language the app shows.
+func PresetSave() string { return In(i18n.Locale()).PresetSave() }
+
+// PresetSave says "保存预设"
+// in the language of msgs.
+func (msgs Messages) PresetSave() string {
+	return Catalog.Format(msgs.locale, "presetSave", nil)
+}
+
+// PresetEdit says "编辑"
+// in the language the app shows.
+func PresetEdit() string { return In(i18n.Locale()).PresetEdit() }
+
+// PresetEdit says "编辑"
+// in the language of msgs.
+func (msgs Messages) PresetEdit() string {
+	return Catalog.Format(msgs.locale, "presetEdit", nil)
+}
+
+// PresetDelete says "删除"
+// in the language the app shows.
+func PresetDelete() string { return In(i18n.Locale()).PresetDelete() }
+
+// PresetDelete says "删除"
+// in the language of msgs.
+func (msgs Messages) PresetDelete() string {
+	return Catalog.Format(msgs.locale, "presetDelete", nil)
+}
+
+// PresetDeleteTitle says "删除预设？"
+// in the language the app shows.
+func PresetDeleteTitle() string { return In(i18n.Locale()).PresetDeleteTitle() }
+
+// PresetDeleteTitle says "删除预设？"
+// in the language of msgs.
+func (msgs Messages) PresetDeleteTitle() string {
+	return Catalog.Format(msgs.locale, "presetDeleteTitle", nil)
+}
+
+// PresetDeleteBody says "删除「{name}」？队列中的图片保留参数，正在运行的任务继续完成。"
+// in the language the app shows.
+func PresetDeleteBody(name string) string { return In(i18n.Locale()).PresetDeleteBody(name) }
+
+// PresetDeleteBody says "删除「{name}」？队列中的图片保留参数，正在运行的任务继续完成。"
+// in the language of msgs.
+func (msgs Messages) PresetDeleteBody(name string) string {
+	return Catalog.Format(msgs.locale, "presetDeleteBody", map[string]any{"name": name})
+}
+
+// PresetFutureOnly says "预设用于之后加入的图片。已有队列和运行中的任务保留原参数。"
+// in the language the app shows.
+func PresetFutureOnly() string { return In(i18n.Locale()).PresetFutureOnly() }
+
+// PresetFutureOnly says "预设用于之后加入的图片。已有队列和运行中的任务保留原参数。"
+// in the language of msgs.
+func (msgs Messages) PresetFutureOnly() string {
+	return Catalog.Format(msgs.locale, "presetFutureOnly", nil)
+}
+
+// PresetEmpty says "还没有预设，可将当前参数另存为预设。"
+// in the language the app shows.
+func PresetEmpty() string { return In(i18n.Locale()).PresetEmpty() }
+
+// PresetEmpty says "还没有预设，可将当前参数另存为预设。"
+// in the language of msgs.
+func (msgs Messages) PresetEmpty() string {
+	return Catalog.Format(msgs.locale, "presetEmpty", nil)
+}
+
+// PresetSaved says "预设已保存"
+// in the language the app shows.
+func PresetSaved() string { return In(i18n.Locale()).PresetSaved() }
+
+// PresetSaved says "预设已保存"
+// in the language of msgs.
+func (msgs Messages) PresetSaved() string {
+	return Catalog.Format(msgs.locale, "presetSaved", nil)
+}
+
+// PresetDeleted says "预设已删除"
+// in the language the app shows.
+func PresetDeleted() string { return In(i18n.Locale()).PresetDeleted() }
+
+// PresetDeleted says "预设已删除"
+// in the language of msgs.
+func (msgs Messages) PresetDeleted() string {
+	return Catalog.Format(msgs.locale, "presetDeleted", nil)
+}
+
+// PresetOperationFailed says "无法保存预设更改，请重试。"
+// in the language the app shows.
+func PresetOperationFailed() string { return In(i18n.Locale()).PresetOperationFailed() }
+
+// PresetOperationFailed says "无法保存预设更改，请重试。"
+// in the language of msgs.
+func (msgs Messages) PresetOperationFailed() string {
+	return Catalog.Format(msgs.locale, "presetOperationFailed", nil)
+}
+
+// PresetInvalidParameters says "请检查质量（1–100）、长边（0 或至少 320 px）和目标体积（0–256000 KB）。"
+// in the language the app shows.
+func PresetInvalidParameters() string { return In(i18n.Locale()).PresetInvalidParameters() }
+
+// PresetInvalidParameters says "请检查质量（1–100）、长边（0 或至少 320 px）和目标体积（0–256000 KB）。"
+// in the language of msgs.
+func (msgs Messages) PresetInvalidParameters() string {
+	return Catalog.Format(msgs.locale, "presetInvalidParameters", nil)
+}
+
+// PresetZeroNote says "尺寸填 0 保留原图尺寸，目标体积填 0 关闭体积上限。"
+// in the language the app shows.
+func PresetZeroNote() string { return In(i18n.Locale()).PresetZeroNote() }
+
+// PresetZeroNote says "尺寸填 0 保留原图尺寸，目标体积填 0 关闭体积上限。"
+// in the language of msgs.
+func (msgs Messages) PresetZeroNote() string {
+	return Catalog.Format(msgs.locale, "presetZeroNote", nil)
+}
+
 // ResetRecommendedTitle says "恢复推荐设置"
 // in the language the app shows.
 func ResetRecommendedTitle() string { return In(i18n.Locale()).ResetRecommendedTitle() }

@@ -184,6 +184,94 @@ export interface Messages {
    */
   goErrPresetNameRequired(): string;
   /**
+   * `场景预设`
+   */
+  presetLabel(): string;
+  /**
+   * `自定义参数`
+   */
+  presetCustom(): string;
+  /**
+   * `发文档`
+   */
+  presetDocument(): string;
+  /**
+   * `发社媒`
+   */
+  presetSocial(): string;
+  /**
+   * `原图无损`
+   */
+  presetLossless(): string;
+  /**
+   * `存为预设`
+   */
+  presetSaveAs(): string;
+  /**
+   * `管理预设…`
+   */
+  presetManage(): string;
+  /**
+   * `将当前参数存为预设`
+   */
+  presetSaveTitle(): string;
+  /**
+   * `编辑预设`
+   */
+  presetEditTitle(): string;
+  /**
+   * `预设名称`
+   */
+  presetName(): string;
+  /**
+   * `保存预设`
+   */
+  presetSave(): string;
+  /**
+   * `编辑`
+   */
+  presetEdit(): string;
+  /**
+   * `删除`
+   */
+  presetDelete(): string;
+  /**
+   * `删除预设？`
+   */
+  presetDeleteTitle(): string;
+  /**
+   * `删除「{name}」？队列中的图片保留参数，正在运行的任务继续完成。`
+   */
+  presetDeleteBody(name: string): string;
+  /**
+   * `预设用于之后加入的图片。已有队列和运行中的任务保留原参数。`
+   */
+  presetFutureOnly(): string;
+  /**
+   * `还没有预设，可将当前参数另存为预设。`
+   */
+  presetEmpty(): string;
+  /**
+   * `预设已保存`
+   */
+  presetSaved(): string;
+  /**
+   * `预设已删除`
+   */
+  presetDeleted(): string;
+  /**
+   * `无法保存预设更改，请重试。`
+   */
+  presetOperationFailed(): string;
+  /**
+   * `请检查质量（1–100）、长边（0 或至少 320 px）和目标体积（0–256000 KB）。`
+   */
+  presetInvalidParameters(): string;
+  /**
+   * `尺寸填 0 保留原图尺寸，目标体积填 0 关闭体积上限。`
+   */
+  presetZeroNote(): string;
+  /**
    * `恢复推荐设置`
    */
   resetRecommendedTitle(): string;
@@ -2074,6 +2162,28 @@ const catalog = createCatalog<Messages>({
     "compressionSettings": [],
     "goErrUnknownPreset": [],
     "goErrPresetNameRequired": [],
+    "presetLabel": [],
+    "presetCustom": [],
+    "presetDocument": [],
+    "presetSocial": [],
+    "presetLossless": [],
+    "presetSaveAs": [],
+    "presetManage": [],
+    "presetSaveTitle": [],
+    "presetEditTitle": [],
+    "presetName": [],
+    "presetSave": [],
+    "presetEdit": [],
+    "presetDelete": [],
+    "presetDeleteTitle": [],
+    "presetDeleteBody": ["name"],
+    "presetFutureOnly": [],
+    "presetEmpty": [],
+    "presetSaved": [],
+    "presetDeleted": [],
+    "presetOperationFailed": [],
+    "presetInvalidParameters": [],
+    "presetZeroNote": [],
     "resetRecommendedTitle": [],
     "quality": [],
     "custom": [],
@@ -2581,6 +2691,28 @@ const catalog = createCatalog<Messages>({
       "compressionSettings": "压缩设置",
       "goErrUnknownPreset": "此预设已不存在，请选择其他预设或另存一个新预设。",
       "goErrPresetNameRequired": "请填写预设名称。",
+      "presetLabel": "场景预设",
+      "presetCustom": "自定义参数",
+      "presetDocument": "发文档",
+      "presetSocial": "发社媒",
+      "presetLossless": "原图无损",
+      "presetSaveAs": "存为预设",
+      "presetManage": "管理预设…",
+      "presetSaveTitle": "将当前参数存为预设",
+      "presetEditTitle": "编辑预设",
+      "presetName": "预设名称",
+      "presetSave": "保存预设",
+      "presetEdit": "编辑",
+      "presetDelete": "删除",
+      "presetDeleteTitle": "删除预设？",
+      "presetDeleteBody": "删除「{name}」？队列中的图片保留参数，正在运行的任务继续完成。",
+      "presetFutureOnly": "预设用于之后加入的图片。已有队列和运行中的任务保留原参数。",
+      "presetEmpty": "还没有预设，可将当前参数另存为预设。",
+      "presetSaved": "预设已保存",
+      "presetDeleted": "预设已删除",
+      "presetOperationFailed": "无法保存预设更改，请重试。",
+      "presetInvalidParameters": "请检查质量（1–100）、长边（0 或至少 320 px）和目标体积（0–256000 KB）。",
+      "presetZeroNote": "尺寸填 0 保留原图尺寸，目标体积填 0 关闭体积上限。",
       "resetRecommendedTitle": "恢复推荐设置",
       "quality": "质量",
       "custom": "自定义",
@@ -3087,6 +3219,28 @@ const catalog = createCatalog<Messages>({
       "compressionSettings": "Compression",
       "goErrUnknownPreset": "This preset no longer exists. Choose another preset or save a new one.",
       "goErrPresetNameRequired": "Enter a name for the preset.",
+      "presetLabel": "Scenario preset",
+      "presetCustom": "Custom parameters",
+      "presetDocument": "For documents",
+      "presetSocial": "For social media",
+      "presetLossless": "Original, lossless",
+      "presetSaveAs": "Save as preset",
+      "presetManage": "Manage presets…",
+      "presetSaveTitle": "Save current parameters as a preset",
+      "presetEditTitle": "Edit preset",
+      "presetName": "Preset name",
+      "presetSave": "Save preset",
+      "presetEdit": "Edit",
+      "presetDelete": "Delete",
+      "presetDeleteTitle": "Delete preset?",
+      "presetDeleteBody": "Delete “{name}”? Queued images keep their parameters, and running tasks continue.",
+      "presetFutureOnly": "Presets apply to images added next. Queued images and running tasks keep their parameters.",
+      "presetEmpty": "No presets yet. Save the current parameters to create one.",
+      "presetSaved": "Preset saved",
+      "presetDeleted": "Preset deleted",
+      "presetOperationFailed": "Could not save the preset change. Try again.",
+      "presetInvalidParameters": "Check the quality (1–100), longest edge (0 or at least 320 px), and size cap (0–256000 KB).",
+      "presetZeroNote": "0 keeps the original dimensions or turns off the size cap.",
       "resetRecommendedTitle": "Restore the recommended settings",
       "quality": "Quality",
       "custom": "Custom",
