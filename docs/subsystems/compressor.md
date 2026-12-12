@@ -10,6 +10,7 @@
 路径与设置字段以源码为准。目标体积搜索与 SSIM 测量在 `quality.go`，动图
 帧计数在 `animation.go`，美化在 `decorate.go`，截图链路见
 [screenshot.md](screenshot.md)。
+HEIC/HEIF 的解码、方向补偿、透明辅助层和元数据提取见 [heic.md](heic.md)。
 
 ## Source of truth
 
@@ -94,12 +95,15 @@
 - **ICC 透传**：输出与源同格式时，PNG 把 iCCP chunk 原样插入 IHDR 之后，
   JPEG 按序拷贝完整的 `ICC_PROFILE` APP2 段；段数不全就整组丢弃（半截
   profile 比没有更糟）。不做任何色彩转换——profile 是不透明字节。
-- **EXIF 选择性保留**（仅 JPEG）：`sanitizeEXIF` 就地清洗 TIFF 结构——
-  Orientation 改写为 1（像素已由 `imaging.AutoOrientation` 物理旋转，
+- **HEIF 的原始 ICC**：主图关联的 `colr` profile 原始字节可封装为 JPEG
+  APP2 或 PNG iCCP；仍先检查与输出像素的色彩空间兼容性，WebP 仍明确报告移除。
+- **EXIF 选择性保留**（JPEG 输出，源为 JPEG 或 HEIC/HEIF）：`sanitizeEXIF`
+  就地清洗 TIFF 结构——Orientation 改写为 1（像素已由解码入口物理旋转或翻转，
   保留原值会让查看器再转一次）；GPS 目录的条目表、内联值和越界 rational
   全部置零，留下一个合法的空 IFD，坐标字节不残留在文件里。解析不了的
   EXIF 整块丢弃，绝不把没洗干净的 GPS 带进输出。
-- **跨格式不硬拷**：PNG↔JPEG 转换需要改写 profile 表示，当前不做；残缺
+- **跨格式不硬拷**：PNG↔JPEG 转换仍不改写 profile 表示；HEIF 的原始 ICC
+  可直接封装，EXIF 仅进入 JPG 输出，其他输出移除并标注。残缺
   ICC、无法解析的 EXIF 同样不携带，全部记入 `MetadataReport.Dropped`。
   页面按 `ICCKept / EXIFKept / GPSRemoved / OrientationReset / Dropped`
   显示「ICC · GPS 已移除」之类的短句，悬停给出完整说明。

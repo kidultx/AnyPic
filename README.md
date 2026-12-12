@@ -22,7 +22,7 @@ AnyPic 是一款使用 [MyGo](https://github.com/egoist/mygo) 构建的跨平台
 
 ## 功能
 
-- **批量处理**：拖入文件、整个文件夹，或使用系统选择器一次添加最多 500 张图片。超出单批上限的图片会作为一条汇总提示报出数量，不会静默截断；文件夹里认得出是图片但暂不支持的格式（HEIC、AVIF、PSD、RAW 等）也会如实计入跳过提示，`.DS_Store`、视频、文本等普通文件则不会制造噪音。
+- **批量处理**：拖入文件、整个文件夹，或使用系统选择器一次添加最多 500 张图片。超出单批上限的图片会作为一条汇总提示报出数量，不会静默截断；文件夹里认得出是图片但暂不支持的格式（AVIF、PSD、RAW 等）也会如实计入跳过提示，`.DS_Store`、视频、文本等普通文件则不会制造噪音。
 - **打开方式**：AnyPic 注册为图片的打开方式之一——在 Finder / 资源管理器里用「打开方式」选 AnyPic、把图拖到 Dock / 任务栏图标，或命令行传入，都会直接加入队列（Windows / Linux 上后续启动会把文件交给已运行的实例）。
 - **队列批量操作**：勾选多张或全选后一键移除所选（可撤销），并可按文件名过滤队列。队列也像真正的列表一样工作：↑/↓ 移动、Shift+↑/↓ 或 Shift+点击连选、⌘/Ctrl+A 全选可见项、⌘/Ctrl+C 复制当前行的压缩结果、Delete/Backspace 移除所选（⌘⌫ 仍是清空队列），空格或回车打开预览；右键任意一行可预览、复制图片、美化、导出、在文件夹中显示或移除——列表与网格两种视图一致。
 - **复制压缩结果**：行内「复制图片」按钮、右键菜单、预览窗口，或对着一行按 ⌘C / Ctrl+C，macOS / Windows 同时提供压缩文件引用与 PNG 位图，让接收应用选择。文件引用保留 JPEG / WebP / PNG 的原始字节、体积及动图全部帧；位图供网页与图片编辑器粘贴，提示分别报告文件和 PNG 的实际体积。Linux 为保住只接受 PNG 的网页粘贴行为，默认只写 PNG 位图；文件引用写入失败时也回退 PNG。所有位图路径的动图只复制首帧，提示会说明。PNG 准备实际超过 200ms 或按平台估算的缓冲超过 50MiB 时，只写文件引用，提示具体时间或内存原因、未附位图及部分应用可能无法粘贴图片；现有 PNG 复用在 macOS / Linux 只计字节缓冲，不因 Retina/4K 尺寸本身降级，Windows 因延迟提供 CF_DIB 会在本进程内解码，超大画布仍按像素预算检查。平台预算边界、实测、读取优先级及临时文件保留见[剪贴板契约](docs/subsystems/clipboard.md)。
@@ -31,13 +31,13 @@ AnyPic 是一款使用 [MyGo](https://github.com/egoist/mygo) 构建的跨平台
 - **预览内美化**：预览界面里有「对比 / 美化」两个页签，美化工作台提供背景（纯色 / 渐变预设 / 15 种 day-card 图案与自定义取色 / 4 张可调模糊与压暗的照片）、圆角、细描边、投影、边距与画布比例（1:1 / 4:3 / 16:9，只外扩不裁切）六组旋钮，调整实时反映在大图上，满意后一键应用——生成 `原名-美化.png` 旁存于原图旁，原图不动，随后照常压缩导出。「打码」工具可拖拽多个矩形做马赛克、逐个删除，并支持撤销/重做；先打码原图内容，再叠加装饰，应用后的导出与复制都包含真实打码像素，详见[打码契约](docs/subsystems/redaction.md)。美化完全在本机生成，图案背景是纯代码绘制，照片背景随应用内嵌，都不联网取素材。
 - **托盘常驻**：关闭窗口后 AnyPic 留在菜单栏 / 通知区域，截图快捷键继续可用；可在「偏好设置」里选择关闭窗口后是否隐藏 Dock 图标（默认隐藏），从菜单栏图标可重新打开窗口或退出。AnyPic 同一时间只运行一份：它已在运行时再次启动，会把已有的窗口带回前面，不会开出第二份。
 - **开机启动**：可在「偏好设置」里开关「开机时启动 AnyPic」，写入系统的登录项（macOS 登录项 / Linux XDG autostart / Windows 注册表 Run），开关状态与系统实际状态保持同步。
-- **智能压缩**：JPG/PNG/WebP 保持原格式；GIF/BMP/TIFF 自动转为更通用的 JPG 或 PNG；透明图片不会被悄悄压成黑底或白底。
+- **智能压缩**：JPG/PNG/WebP 保持原格式；GIF/BMP/TIFF 与 HEIC/HEIF 自动转为更通用的 JPG（不透明）或 PNG（透明）。iPhone 默认拍摄的 HEIC 照片可直接加入队列，在本机解码并校正竖拍方向，不需要另装解码器；目标体积、缩放、美化和打码沿用同一流程，也可按设置转为 WebP。HEIC/HEIF 只作为输入，透明图片不会被悄悄压成黑底或白底。解码路径、批量性能及变体限制见 [HEIC 说明](docs/subsystems/heic.md)。
 - **动图转 WebP**：动画 GIF / WebP 转成动画 WebP，帧数、节奏、循环与透明都保留，绝不只留第一帧；转码反而更大就保留原图并标注「未压小」——只说明这次没有压小，不谎称原图已是最优。APNG（动图 PNG）暂不改写，保留原图并在行内标注「APNG 保留原图」，同样绝不只留第一帧；动图识别按文件内容而不是扩展名，改了后缀的动图也不会被骗过去。美化（描边/背景等）暂不支持动图。
 - **三种输出**：自动 / JPG / PNG / WebP，质量滑杆覆盖 30–100；选 JPG 时，带透明的图片改存 PNG，不铺白底。
 - **按需缩放**：可把长边限制到 3840、2560、1920、1280 或 800 像素，使用 Lanczos 重采样。
 - **目标体积**：可按每张 500 KB / 1 MB / 2 MB 或自定义上限压缩。JPG/WebP 与动图（转成动画 WebP）都会搜索能放进上限的最高质量；连最低质量也放不下时如实标注「未达目标 · 最小 58 KB · 质量 10」，把实际体积和实际质量一起给出，并保留能压出的最小结果，不会悄悄放弃。PNG 是无损格式，无法按上限调质量，选择器旁会明确提示；结果仍可能超出。透明图片在目标模式下也保持 PNG 无损，同样可能超出。
 - **不牺牲清晰度的诚实处理**：如果重新编码没有更小，会直接使用原图并标注「未压小」——只说明本次没能压小，不谎称原图已是最优；目标体积模式下原图本就达标时标「已在目标内」。无损 PNG 输出前还会逐像素校验，像素有任何变化就退回原图并说明。队列还会按实测 SSIM 标出「几乎无差别 / 轻微损失 / 明显损失」，并在悬停时显示具体分数——判断依据是压缩后的实际画质，不是设置里的质量数字。动图不测 SSIM，会明确显示「画质未测量」，不会把未测量混成 0 分。超过 1600 万像素且内容不易压缩的 PNG 会采用快速编码以控制耗时，行内标注「大图快速模式」，说明体积可能不是最小；容易压缩的大图（UI 截图、纯色/渐变背景等）仍会走完整搜索，拿到应有的压缩收益。
-- **色彩与元数据**：重新编码时保留源文件的 ICC 色彩配置（PNG 的 iCCP、JPEG 的 APP2 段原样拷贝，不做任何色彩转换），P3 截图不会因为丢了 profile 而偏色。只有 ICC 声明的色彩空间与输出像素一致时才会透传：CMYK profile 配上 3 通道输出、灰度图带 RGB profile 这类矛盾组合会丢弃 profile 并在行内如实标注「不兼容的 … ICC 已移除」，绝不把错误的 profile 写进文件。CMYK 源图没有本机色彩转换引擎，直接保留原图并标注，颜色不被猜着改。WebP 输出目前不写 ICC，会在行内标注「ICC 未写入（WebP）」，不再无声消失。JPEG 的 EXIF 选择性保留：GPS 位置信息被移除，拍摄时间、机型等字段保留，方向标记按已旋转的像素校正为 1。队列行会写明「ICC · GPS 已移除」；跨格式转换带不走、残缺或无法解析的元数据同样如实标注。
+- **色彩与元数据**：重新编码时保留源文件的 ICC 色彩配置（PNG 的 iCCP、JPEG 的 APP2 段原样拷贝；HEIC/HEIF 主图的 ICC 原始字节封装进 JPG 或 PNG，不做额外色彩转换），P3 图片不会因为丢了 profile 而偏色。只有 ICC 声明的色彩空间与输出像素一致时才会透传：CMYK profile 配上 3 通道输出、灰度图带 RGB profile 这类矛盾组合会丢弃 profile 并在行内如实标注「不兼容的 … ICC 已移除」，绝不把错误的 profile 写进文件。CMYK 源图没有本机色彩转换引擎，直接保留原图并标注，颜色不被猜着改。WebP 输出目前不写 ICC，会在行内标注「ICC 未写入（WebP）」，不再无声消失。JPEG 与 HEIC/HEIF 的 EXIF 在 JPG 输出时选择性保留：GPS 位置信息被移除，拍摄时间、机型等字段保留，方向标记按已旋转或翻转的像素校正为 1；HEIF 容器变换优先，避免与 EXIF 重复旋转。HEIC 转 PNG/WebP 时不携带 EXIF，会标注移除；源图有 GPS 时也如实报告其移除。队列行会写明「ICC · GPS 已移除」；跨格式转换带不走、残缺或无法解析的元数据同样如实标注。
 - **失败可重试**：处理失败的图片可一键重试，已完成的不再重新编码。
 - **前后对比**：在应用内拖动分割线查看压缩前后的细节差异；滚轮或触控板缩放、拖动平移（原图与压缩后同步），「适应窗口 / 100%」一键切换并显示当前比例，←/→ 切换上一张 / 下一张。
 - **灵活的保存方式**：保存到原图旁边或指定文件夹，支持自定义文件名后缀与批量导出。
@@ -55,6 +55,7 @@ AnyPic 是一款使用 [MyGo](https://github.com/egoist/mygo) 构建的跨平台
 | JPEG / PNG | Go 标准库；PNG 另用自写 filter 搜索 |
 | WebP | `gen2brain/webp`（纯 Go，内嵌 libwebp） |
 | BMP / TIFF | `golang.org/x/image` |
+| HEIC / HEIF | `gen2brain/heic`（purego 加载 libheif / 内嵌 WASM）；透明辅助层用 `gen2brain/h265`（纯 Go） |
 
 MyGo 负责窗口、菜单、文件对话框、文件拖放与 Go ↔ TypeScript 事件桥接；`compressor.go` 中的 `AnyPic` 服务负责队列、压缩、缩略图、预览与导出。
 
@@ -119,12 +120,12 @@ macOS 发布包用一张固定不变的自签名证书「AnyPic Release Signing�
 
 ## 支持格式与限制
 
-- 可输入：JPG/JPEG、PNG（含 APNG）、WebP、GIF（含动画）、BMP、TIFF/TIF。
+- 可输入：JPG/JPEG、PNG（含 APNG）、WebP、GIF（含动画）、BMP、TIFF/TIF、HEIC/HEIF（HEVC 静态主图）。
 - 可输出：JPG、PNG、WebP（选 JPG 时，带透明的图片改存 PNG，不铺白底）；动画 GIF / WebP 输出为动画 WebP；APNG 与 CMYK 源图保留原图并说明原因。
 - 单文件上限 250 MB，单批最多 500 张；超出数量会汇总提示。
-- 暂不支持 HEIC 与 AVIF；文件夹中拖到这些格式时会计入跳过提示，不会被无声丢弃。
+- 暂不支持 AVIF；文件夹中拖到它时会计入跳过提示。HEIC/HEIF 解码失败会保留错误行，明确提示「HEIC/HEIF 解码失败」并可重试；加密文件、图像序列及非 HEVC 的 HEIF 变体等限制见 [HEIC 说明](docs/subsystems/heic.md)。
 - PNG 输出为无损重编码，编码器会在逐像素校验内尝试多种 filter 取最小结果（超过 1600 万像素或非 8-bit RGB 图沿用标准库档位）；质量滑杆不生效是 PNG 格式本身的限制。
-- 重新编码保留 ICC 色彩配置与 JPEG EXIF：GPS 位置信息移除，方向标记校正为 1，其余字段保留；XMP、IPTC、注释等其它元数据不保留。跨格式转换无法原样携带的元数据会在结果行如实标注。
+- 重新编码保留兼容的 ICC 色彩配置；JPG 输出保留 JPEG/HEIC 的 EXIF，移除 GPS 并把方向校正为 1，其余字段保留。HEIC 的 EXIF 在 PNG/WebP 输出中移除并标注；XMP、IPTC、注释等其它元数据不保留。跨格式转换无法携带的元数据会在结果行如实标注。
 - Windows 截图默认用 AnyPic 自己的浮层；抓屏全黑（远程桌面、受保护内容、独占全屏）或浮层启动失败时，会如实提示并回退到系统截图工具（Snipping Tool）。「偏好设置 → 截图」的「使用系统截图工具」开关可以始终走系统工具。
 - macOS 上截图前，AnyPic 会检查「屏幕与系统录音」（旧系统叫「屏幕录制」）权限；没有权限时不会去截图，而是提示你去「系统设置 → 隐私与安全性 → 屏幕与系统录音」允许 AnyPic（如果 AnyPic 的开关已经打开，却还是出现这个提示，先选中它点「−」删掉，再重新允许；允许后退出并重新打开 AnyPic）。「偏好设置 → 截图」里的「无法截图？检查屏幕录制权限」可直接打开该设置。正式版安装包用固定的自签名证书签名，升级后这项权限会保留；从 0.1.7 及更早的版本升级时，需要按提示重新允许一次。从源码构建时请参考上文「验证与打包」配置固定的签名身份，否则每次重新打包都要重新授权；对外分发时改用 Developer ID 证书并公证。Linux 需要 gnome-screenshot、spectacle 或 grim + slurp + wl-copy 之一。
 
@@ -136,6 +137,8 @@ compressor.go      图片队列、压缩管线、预览、导出、设置持久�
 outcome.go         一次压缩的不可变结果、稳定原因与 IPC 快照
 quality.go         目标体积质量搜索与 SSIM 画质测量
 metadata.go        色彩配置兼容性检查与透传、EXIF 选择性保留与无损 PNG 逐像素校验
+heic.go            HEIC/HEIF 解码入口、透明辅助层路径、EXIF 方向补偿与失败诊断
+heic_metadata.go   HEIF 主图属性与 EXIF item 提取、ICC 封装、序列和保护声明检测
 png_lossless.go    纯 Go PNG filter 搜索编码器（无损输出，标准库编码作为基线）
 clipboard.go       压缩结果复制、剪贴板防覆盖与 Markdown 链接
 animation.go       动图帧数检测（GIF/WebP/APNG，按内容嗅探）：走文件结构计数，不解码像素
@@ -163,6 +166,7 @@ mygo.config.ts     应用名称、标识符、版本与构建配置
 .github/workflows  CI 与发布工作流
 docs/              界面截图与子系统说明
 testdata/benchmark/ 固定压缩基准图、生成器与 baseline.json
+testdata/issue-51/  真实 HEIC 照片、方向/透明/损坏样本与来源许可
 site/              官网静态页（GitHub Pages），无构建步骤
 site/video/        介绍视频成品，及生成它的分镜（src/）与脚本（render.mjs）
 ```
@@ -172,6 +176,8 @@ site/video/        介绍视频成品，及生成它的分镜（src/）与脚本
 - [MyGo](https://github.com/egoist/mygo) — MIT
 - [disintegration/imaging](https://github.com/disintegration/imaging) — MIT
 - [gen2brain/webp](https://github.com/gen2brain/webp) — BSD-3-Clause，内含 [libwebp](https://chromium.googlesource.com/webm/libwebp)（BSD-3-Clause）
+- [gen2brain/heic](https://github.com/gen2brain/heic) — MIT；内嵌纯 Rust HEIC 解码器的 WASM，经 [wazero](https://github.com/tetratelabs/wazero)（Apache-2.0）运行
+- [gen2brain/h265](https://github.com/gen2brain/h265) — MIT；用于透明 HEIC 的纯 Go 解码，保留上游解码器署名
 - [golang.org/x/image](https://pkg.go.dev/golang.org/x/image) — BSD-3-Clause
 - [kbinani/screenshot](https://github.com/kbinani/screenshot) — MIT（Copyright (c) 2016 kbinani；Windows 截图浮层的 GDI 抓屏改编自其 windows.go，许可全文见 [LICENSE-kbinani-screenshot.txt](LICENSE-kbinani-screenshot.txt)）
 - [magpie](https://github.com/yetone/magpie) — 界面语言参考（未包含其代码）
