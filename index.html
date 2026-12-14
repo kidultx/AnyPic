@@ -211,6 +211,7 @@
               <button class="text-button" id="prefsBtn" type="button" data-i18n="preferencesButton"></button>
               <kbd class="mod-key" data-shortcut="prefs">⌘,</kbd>
             </div>
+            <p class="watch-indicator" id="watchIndicator" role="status" hidden></p>
           </div>
 
           <div class="side-edge" id="sideEdge" role="separator" aria-orientation="vertical" data-i18n-aria="resizeSidebar" tabindex="0"></div>
@@ -625,6 +626,34 @@
             </label>
             <p class="field-note" id="pipelineNote"></p>
             <button class="text-button screen-permission" id="screenPermissionBtn" type="button" hidden data-i18n="checkScreenRecording"></button>
+          </section>
+
+          <section class="settings-block" id="watchSection">
+            <div class="block-head"><h2 data-i18n="watchSection"></h2></div>
+            <label class="toggle-row">
+              <span data-i18n="watchEnable"></span>
+              <input class="switch-input" id="watchToggle" type="checkbox" />
+              <span class="switch" aria-hidden="true"></span>
+            </label>
+            <div class="watch-path-row">
+              <span data-i18n="watchInputFolder"></span>
+              <button class="secondary-btn small" id="watchChooseFolder" type="button" data-i18n="watchChooseFolder" data-i18n-aria="watchChooseInput"></button>
+            </div>
+            <p class="field-note watch-path" id="watchFolderPath"></p>
+            <label class="toggle-row">
+              <span data-i18n="watchRecursive"></span>
+              <input class="switch-input" id="watchRecursiveToggle" type="checkbox" />
+              <span class="switch" aria-hidden="true"></span>
+            </label>
+            <div class="watch-path-row">
+              <span data-i18n="watchOutputFolder"></span>
+              <button class="secondary-btn small" id="watchChooseOutput" type="button" data-i18n="watchChooseFolder" data-i18n-aria="watchChooseOutput"></button>
+            </div>
+            <p class="field-note watch-path" id="watchOutputPath"></p>
+            <button class="text-button" id="watchResetOutput" type="button" hidden data-i18n="watchUseDefaultOutput"></button>
+            <p class="field-note" data-i18n="watchBehaviorNote"></p>
+            <p class="field-note" id="watchDemoNote" hidden data-i18n="watchDemo"></p>
+            <p class="field-note watch-status" id="watchStatus" role="status" aria-live="polite" aria-atomic="true"></p>
           </section>
         </div>
         <footer class="prefs-foot">

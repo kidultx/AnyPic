@@ -166,6 +166,9 @@ func TestNoNewNativeSelects(t *testing.T) {
 // parameter snapshots for the demo. Markup/styles use the existing tokens.
 // Budgets include these feature surfaces and ~2% headroom, with no extraction
 // or unrelated redesign of the incumbent UI.
+// User-requested #53 adds a watched-folder section to preferences and a
+// persistent sidebar status. Polling stays in Go; bindings/status rendering
+// live in watch-folder.ts. The dialog markup needs ~2.5 KB plus 2% headroom.
 var uiBudgets = []struct {
 	file   string
 	budget int
@@ -177,7 +180,8 @@ var uiBudgets = []struct {
 	{"src/queue-keys.ts", 12_900},
 	{"src/i18n.ts", 5_200},
 	{"src/style.css", 74_000},
-	{"index.html", 44_500},
+	{"index.html", 47_200},
+	{"src/watch-folder.ts", 6_400},
 }
 
 // TestScriptAndStyleBudgets guards them. Sizes are counted with LF line

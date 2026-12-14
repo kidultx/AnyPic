@@ -9,6 +9,7 @@ import { DEFAULT_SHORTCUT, acceleratorFromEvent, formatShortcut, isReservedShort
 import { clipboardCopyMessage, clipboardOutcomeMessage } from "./clipboard";
 import { applyPresetParameters, changeManualSettings, changesCompression, defaultPresets, presetFromSettings } from "./presets";
 import { initPresets, presetsBusy, renderPresets } from "./preset-controls";
+import { initWatchFolder, renderWatchFolder, updateWatchStatus } from "./watch-folder";
 
 function signature(settings: Settings): string {
   return JSON.stringify([settings.format, settings.quality, settings.maxDimension, settings.suffix, settings.targetSize]);
@@ -110,6 +111,18 @@ function upsertItem(snapshot: ItemSnapshot): Item {
 async function init() {
   detectPlatform();
   setLanguage(settings.language);
+  initWatchFolder({
+    settings: () => settings,
+    demo: () => demoMode,
+    save: async (patch) => {
+      await flushSave();
+      applyManualPatch(patch);
+      syncSettingsToUI();
+      renderAll();
+      return demoMode ? settings : writeSettings();
+    },
+    stopped: () => { settings = { ...settings, watchFolder: "off" }; },
+  });
   initPresets({
     settings: () => settings,
     demo: () => demoMode,
@@ -167,6 +180,7 @@ async function init() {
       applySnapshot(snapshot);
       events.anypicItem.on((item) => renderItemUpdate(item));
       events.anypicBatch.on((next) => handleBatch(next));
+      events.anypicWatch.on((next) => updateWatchStatus(next));
       events.anypicCommand.on((command) => void handleCommand(command));
       // Files opened from the file manager, a Dock drop or the command line
       // (#6): several can arrive at once, so they are merged into one add.
@@ -317,11 +331,12 @@ function applySnapshot(snapshot: Snapshot, includeSettings = true) {
     applyTheme(settings.theme);
   }
   batch = snapshot.batch;
+  updateWatchStatus(snapshot.watch, false);
   if (includeSettings) {
-    if (!snapshot.batch.running && items.some((item) => item.status === "done")) {
+    if (!snapshot.batch.running && items.some((item) => item.status === "done" && !item.watched)) {
       compressedSignature = signature(settings);
     }
-    dirty = compressedSignature !== "" && signature(settings) !== compressedSignature && items.some((item) => item.status === "done");
+    dirty = compressedSignature !== "" && signature(settings) !== compressedSignature && items.some((item) => item.status === "done" && !item.watched);
   }
   syncSettingsToUI();
 }
@@ -433,6 +448,7 @@ function renderIntro() {
 
 function renderSettings() {
   renderPresets();
+  renderWatchFolder();
   const format = settings.format;
   $$<HTMLButtonElement>("#formatSeg button").forEach((button) => {
     const active = button.dataset.format === format;
@@ -1675,7 +1691,7 @@ function startAutoRun(ids: number[], copyResult: boolean) {
 async function compressAll(auto = false) {
   if (batch.running || compressStarting || items.length === 0) return;
 
-  const ready = items.filter((item) => item.status === "ready");
+  const ready = items.filter((item) => item.status === "ready" && (!auto || !item.watched));
   if (auto && ready.length === 0) return;
   if (auto && !autoRun) autoRun = { ids: new Set<number>(), copyIDs: [] };
   if (auto) {
@@ -2216,12 +2232,21 @@ function markDirty() {
   dirty =
     compressedSignature !== "" &&
     signature(settings) !== compressedSignature &&
-    items.some((item) => item.status === "done");
+    items.some((item) => item.status === "done" && !item.watched);
 }
 
 function handleBatch(next: Batch) {
   const wasRunning = batch.running;
   batch = next;
+  if (next.watched) {
+    if (wasRunning !== next.running) scheduleRender();
+    else renderFooter();
+    if (wasRunning && !next.running && autoRun) {
+      if (items.some((item) => item.status === "ready" && autoRun!.ids.has(item.id))) void compressAll(true);
+      else void finishAutoRun();
+    }
+    return;
+  }
   if (wasRunning && !next.running) {
     compressedSignature = signature(settings);
     markDirty();

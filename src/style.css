@@ -46,7 +46,10 @@
      --control-sm / --control-md: the only two control heights.
      #52: the frequent preset switch/save pair shares --control-sm with
      Capture/Add; editing stays in a --radius-dialog surface, leaving the
-     46px toolbar and its single primary action unchanged. */
+     46px toolbar and its single primary action unchanged.
+     #53: watching is an app preference. Its directory pickers use
+     --control-sm inside the existing scrolling preferences dialog; status
+     uses --ctl-fg so errors and backlog remain readable in either theme. */
   --fs-micro: 11px;
   --fs-small: 12px;
   --fs-body: 13px;
@@ -3105,6 +3108,32 @@ body.side-drag * {
 
 .prefs-body .field-row {
   margin-bottom: 0;
+}
+
+.watch-path-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 8px;
+  color: var(--text-soft);
+  font-size: var(--fs-small);
+}
+
+.watch-path,
+.watch-status {
+  overflow-wrap: anywhere;
+}
+
+.watch-indicator {
+  margin: 0;
+  overflow-wrap: anywhere;
+  color: var(--ctl-fg);
+  font-size: var(--fs-micro);
+}
+
+.watch-error {
+  color: var(--danger);
 }
 
 .prefs-theme,

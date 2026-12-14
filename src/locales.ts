@@ -84,6 +84,110 @@ export interface Messages {
    */
   screenshotSection(): string;
   /**
+   * `监听文件夹`
+   */
+  watchSection(): string;
+  /**
+   * `自动压缩新图片`
+   */
+  watchEnable(): string;
+  /**
+   * `被监听目录`
+   */
+  watchInputFolder(): string;
+  /**
+   * `输出目录（可选）`
+   */
+  watchOutputFolder(): string;
+  /**
+   * `选目录…`
+   */
+  watchChooseFolder(): string;
+  /**
+   * `选择被监听的目录`
+   */
+  watchChooseInput(): string;
+  /**
+   * `选择监听流程的输出目录`
+   */
+  watchChooseOutput(): string;
+  /**
+   * `先选择要监听的目录`
+   */
+  watchChooseFirst(): string;
+  /**
+   * `包含子文件夹（最多 8 层）`
+   */
+  watchRecursive(): string;
+  /**
+   * `沿用「保存到」设置，或存到原图旁`
+   */
+  watchOutputDefault(): string;
+  /**
+   * `沿用默认保存位置`
+   */
+  watchUseDefaultOutput(): string;
+  /**
+   * `只处理开启后新增或修改的图片，连续两次扫描稳定后入队；使用到达时的参数，关闭监听不取消已入队项。`
+   */
+  watchBehaviorNote(): string;
+  /**
+   * `浏览器预览不会读取目录或监听本机文件，请在桌面应用中使用。`
+   */
+  watchDemo(): string;
+  /**
+   * `监听已关闭`
+   */
+  watchOff(): string;
+  /**
+   * `正在准备监听…`
+   */
+  watchPreparing(): string;
+  /**
+   * `正在监听：{folder}`
+   */
+  watchListening(folder: string): string;
+  /**
+   * `本轮已处理并保存 {n} 张`
+   */
+  watchProcessed(n: number): string;
+  /**
+   * `{n} 张等待或正在处理`
+   */
+  watchPending(n: number): string;
+  /**
+   * `{n} 张待入队：队列已达 500 张，移除条目后自动重试`
+   */
+  watchOverflow(n: number): string;
+  /**
+   * `{n} 张因文件过大或无法读取而跳过`
+   */
+  watchSkipped(n: number): string;
+  /**
+   * `{n} 张压缩失败，请查看队列并重试`
+   */
+  watchFailed(n: number): string;
+  /**
+   * `监听中 · 已保存 {n} 张`
+   */
+  watchSummary(n: number): string;
+  /**
+   * `监听已停止：目录不可用`
+   */
+  watchUnavailable(): string;
+  /**
+   * `监听目录不可用，已停止：{detail}`
+   */
+  watchInputUnavailable(detail: string): string;
+  /**
+   * `无法写入监听输出，已停止：{detail}`
+   */
+  watchOutputUnavailable(detail: string): string;
+  /**
+   * `无法保存监听设置，请检查目录和访问权限。`
+   */
+  watchSettingsFailed(): string;
+  /**
    * `无法监听此目录，请检查路径和读取权限。`
    */
   goErrWatchInput(): string;
@@ -2153,6 +2257,32 @@ const catalog = createCatalog<Messages>({
     "appearance": [],
     "windowSection": [],
     "screenshotSection": [],
+    "watchSection": [],
+    "watchEnable": [],
+    "watchInputFolder": [],
+    "watchOutputFolder": [],
+    "watchChooseFolder": [],
+    "watchChooseInput": [],
+    "watchChooseOutput": [],
+    "watchChooseFirst": [],
+    "watchRecursive": [],
+    "watchOutputDefault": [],
+    "watchUseDefaultOutput": [],
+    "watchBehaviorNote": [],
+    "watchDemo": [],
+    "watchOff": [],
+    "watchPreparing": [],
+    "watchListening": ["folder"],
+    "watchProcessed": ["n"],
+    "watchPending": ["n"],
+    "watchOverflow": ["n"],
+    "watchSkipped": ["n"],
+    "watchFailed": ["n"],
+    "watchSummary": ["n"],
+    "watchUnavailable": [],
+    "watchInputUnavailable": ["detail"],
+    "watchOutputUnavailable": ["detail"],
+    "watchSettingsFailed": [],
     "goErrWatchInput": [],
     "goErrWatchOutput": [],
     "goDialogWatchFolderTitle": [],
@@ -2686,6 +2816,32 @@ const catalog = createCatalog<Messages>({
       "appearance": "外观",
       "windowSection": "窗口",
       "screenshotSection": "截图",
+      "watchSection": "监听文件夹",
+      "watchEnable": "自动压缩新图片",
+      "watchInputFolder": "被监听目录",
+      "watchOutputFolder": "输出目录（可选）",
+      "watchChooseFolder": "选目录…",
+      "watchChooseInput": "选择被监听的目录",
+      "watchChooseOutput": "选择监听流程的输出目录",
+      "watchChooseFirst": "先选择要监听的目录",
+      "watchRecursive": "包含子文件夹（最多 8 层）",
+      "watchOutputDefault": "沿用「保存到」设置，或存到原图旁",
+      "watchUseDefaultOutput": "沿用默认保存位置",
+      "watchBehaviorNote": "只处理开启后新增或修改的图片，连续两次扫描稳定后入队；使用到达时的参数，关闭监听不取消已入队项。",
+      "watchDemo": "浏览器预览不会读取目录或监听本机文件，请在桌面应用中使用。",
+      "watchOff": "监听已关闭",
+      "watchPreparing": "正在准备监听…",
+      "watchListening": "正在监听：{folder}",
+      "watchProcessed": "本轮已处理并保存 {n} 张",
+      "watchPending": "{n} 张等待或正在处理",
+      "watchOverflow": "{n} 张待入队：队列已达 500 张，移除条目后自动重试",
+      "watchSkipped": "{n} 张因文件过大或无法读取而跳过",
+      "watchFailed": "{n} 张压缩失败，请查看队列并重试",
+      "watchSummary": "监听中 · 已保存 {n} 张",
+      "watchUnavailable": "监听已停止：目录不可用",
+      "watchInputUnavailable": "监听目录不可用，已停止：{detail}",
+      "watchOutputUnavailable": "无法写入监听输出，已停止：{detail}",
+      "watchSettingsFailed": "无法保存监听设置，请检查目录和访问权限。",
       "goErrWatchInput": "无法监听此目录，请检查路径和读取权限。",
       "goErrWatchOutput": "无法保存监听结果，请检查输出目录和写入权限。",
       "goDialogWatchFolderTitle": "选择被监听的目录",
@@ -3218,6 +3374,32 @@ const catalog = createCatalog<Messages>({
       "appearance": "Appearance",
       "windowSection": "Window",
       "screenshotSection": "Screenshots",
+      "watchSection": "Watched folder",
+      "watchEnable": "Automatically compress new images",
+      "watchInputFolder": "Folder to watch",
+      "watchOutputFolder": "Output folder (optional)",
+      "watchChooseFolder": "Choose folder…",
+      "watchChooseInput": "Choose the folder to watch",
+      "watchChooseOutput": "Choose the watched-folder output directory",
+      "watchChooseFirst": "Choose a folder before enabling watching",
+      "watchRecursive": "Include subfolders (up to 8 levels)",
+      "watchOutputDefault": "Use Save to, or save beside each original",
+      "watchUseDefaultOutput": "Use the default save location",
+      "watchBehaviorNote": "Only new or changed images are processed. Files must stay unchanged across two scans; their arrival-time settings are kept. Turning watching off does not cancel queued items.",
+      "watchDemo": "Browser preview does not read folders or watch local files. Use the desktop app for this feature.",
+      "watchOff": "Watching is off",
+      "watchPreparing": "Preparing to watch…",
+      "watchListening": "Watching: {folder}",
+      "watchProcessed": "Processed and saved {n} images this session",
+      "watchPending": "{n} images waiting or processing",
+      "watchOverflow": "{n} images waiting to join the queue: the 500-image limit is reached. Remove items to retry automatically",
+      "watchSkipped": "Skipped {n} images that were too large or unreadable",
+      "watchFailed": "{n} images failed compression. Check the queue and retry",
+      "watchSummary": "Watching · {n} saved",
+      "watchUnavailable": "Watching stopped: directory unavailable",
+      "watchInputUnavailable": "Watch directory unavailable; watching stopped: {detail}",
+      "watchOutputUnavailable": "Cannot write watched-folder output; watching stopped: {detail}",
+      "watchSettingsFailed": "Could not save watch settings. Check the folders and access permissions.",
       "goErrWatchInput": "Cannot watch this directory. Check its path and read permissions.",
       "goErrWatchOutput": "Cannot save watched-folder results. Check the output directory and write permissions.",
       "goDialogWatchFolderTitle": "Choose the folder to watch",

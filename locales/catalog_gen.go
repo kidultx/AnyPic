@@ -234,6 +234,270 @@ func (msgs Messages) ScreenshotSection() string {
 	return Catalog.Format(msgs.locale, "screenshotSection", nil)
 }
 
+// WatchSection says "监听文件夹"
+// in the language the app shows.
+func WatchSection() string { return In(i18n.Locale()).WatchSection() }
+
+// WatchSection says "监听文件夹"
+// in the language of msgs.
+func (msgs Messages) WatchSection() string {
+	return Catalog.Format(msgs.locale, "watchSection", nil)
+}
+
+// WatchEnable says "自动压缩新图片"
+// in the language the app shows.
+func WatchEnable() string { return In(i18n.Locale()).WatchEnable() }
+
+// WatchEnable says "自动压缩新图片"
+// in the language of msgs.
+func (msgs Messages) WatchEnable() string {
+	return Catalog.Format(msgs.locale, "watchEnable", nil)
+}
+
+// WatchInputFolder says "被监听目录"
+// in the language the app shows.
+func WatchInputFolder() string { return In(i18n.Locale()).WatchInputFolder() }
+
+// WatchInputFolder says "被监听目录"
+// in the language of msgs.
+func (msgs Messages) WatchInputFolder() string {
+	return Catalog.Format(msgs.locale, "watchInputFolder", nil)
+}
+
+// WatchOutputFolder says "输出目录（可选）"
+// in the language the app shows.
+func WatchOutputFolder() string { return In(i18n.Locale()).WatchOutputFolder() }
+
+// WatchOutputFolder says "输出目录（可选）"
+// in the language of msgs.
+func (msgs Messages) WatchOutputFolder() string {
+	return Catalog.Format(msgs.locale, "watchOutputFolder", nil)
+}
+
+// WatchChooseFolder says "选目录…"
+// in the language the app shows.
+func WatchChooseFolder() string { return In(i18n.Locale()).WatchChooseFolder() }
+
+// WatchChooseFolder says "选目录…"
+// in the language of msgs.
+func (msgs Messages) WatchChooseFolder() string {
+	return Catalog.Format(msgs.locale, "watchChooseFolder", nil)
+}
+
+// WatchChooseInput says "选择被监听的目录"
+// in the language the app shows.
+func WatchChooseInput() string { return In(i18n.Locale()).WatchChooseInput() }
+
+// WatchChooseInput says "选择被监听的目录"
+// in the language of msgs.
+func (msgs Messages) WatchChooseInput() string {
+	return Catalog.Format(msgs.locale, "watchChooseInput", nil)
+}
+
+// WatchChooseOutput says "选择监听流程的输出目录"
+// in the language the app shows.
+func WatchChooseOutput() string { return In(i18n.Locale()).WatchChooseOutput() }
+
+// WatchChooseOutput says "选择监听流程的输出目录"
+// in the language of msgs.
+func (msgs Messages) WatchChooseOutput() string {
+	return Catalog.Format(msgs.locale, "watchChooseOutput", nil)
+}
+
+// WatchChooseFirst says "先选择要监听的目录"
+// in the language the app shows.
+func WatchChooseFirst() string { return In(i18n.Locale()).WatchChooseFirst() }
+
+// WatchChooseFirst says "先选择要监听的目录"
+// in the language of msgs.
+func (msgs Messages) WatchChooseFirst() string {
+	return Catalog.Format(msgs.locale, "watchChooseFirst", nil)
+}
+
+// WatchRecursive says "包含子文件夹（最多 8 层）"
+// in the language the app shows.
+func WatchRecursive() string { return In(i18n.Locale()).WatchRecursive() }
+
+// WatchRecursive says "包含子文件夹（最多 8 层）"
+// in the language of msgs.
+func (msgs Messages) WatchRecursive() string {
+	return Catalog.Format(msgs.locale, "watchRecursive", nil)
+}
+
+// WatchOutputDefault says "沿用「保存到」设置，或存到原图旁"
+// in the language the app shows.
+func WatchOutputDefault() string { return In(i18n.Locale()).WatchOutputDefault() }
+
+// WatchOutputDefault says "沿用「保存到」设置，或存到原图旁"
+// in the language of msgs.
+func (msgs Messages) WatchOutputDefault() string {
+	return Catalog.Format(msgs.locale, "watchOutputDefault", nil)
+}
+
+// WatchUseDefaultOutput says "沿用默认保存位置"
+// in the language the app shows.
+func WatchUseDefaultOutput() string { return In(i18n.Locale()).WatchUseDefaultOutput() }
+
+// WatchUseDefaultOutput says "沿用默认保存位置"
+// in the language of msgs.
+func (msgs Messages) WatchUseDefaultOutput() string {
+	return Catalog.Format(msgs.locale, "watchUseDefaultOutput", nil)
+}
+
+// WatchBehaviorNote says "…"
+// in the language the app shows.
+func WatchBehaviorNote() string { return In(i18n.Locale()).WatchBehaviorNote() }
+
+// WatchBehaviorNote says "…"
+// in the language of msgs.
+func (msgs Messages) WatchBehaviorNote() string {
+	return Catalog.Format(msgs.locale, "watchBehaviorNote", nil)
+}
+
+// WatchDemo says "浏览器预览不会读取目录或监听本机文件，请在桌面应用中使用。"
+// in the language the app shows.
+func WatchDemo() string { return In(i18n.Locale()).WatchDemo() }
+
+// WatchDemo says "浏览器预览不会读取目录或监听本机文件，请在桌面应用中使用。"
+// in the language of msgs.
+func (msgs Messages) WatchDemo() string {
+	return Catalog.Format(msgs.locale, "watchDemo", nil)
+}
+
+// WatchOff says "监听已关闭"
+// in the language the app shows.
+func WatchOff() string { return In(i18n.Locale()).WatchOff() }
+
+// WatchOff says "监听已关闭"
+// in the language of msgs.
+func (msgs Messages) WatchOff() string {
+	return Catalog.Format(msgs.locale, "watchOff", nil)
+}
+
+// WatchPreparing says "正在准备监听…"
+// in the language the app shows.
+func WatchPreparing() string { return In(i18n.Locale()).WatchPreparing() }
+
+// WatchPreparing says "正在准备监听…"
+// in the language of msgs.
+func (msgs Messages) WatchPreparing() string {
+	return Catalog.Format(msgs.locale, "watchPreparing", nil)
+}
+
+// WatchListening says "正在监听：{folder}"
+// in the language the app shows.
+func WatchListening(folder string) string { return In(i18n.Locale()).WatchListening(folder) }
+
+// WatchListening says "正在监听：{folder}"
+// in the language of msgs.
+func (msgs Messages) WatchListening(folder string) string {
+	return Catalog.Format(msgs.locale, "watchListening", map[string]any{"folder": folder})
+}
+
+// WatchProcessed says "本轮已处理并保存 {n} 张"
+// in the language the app shows.
+func WatchProcessed(n int) string { return In(i18n.Locale()).WatchProcessed(n) }
+
+// WatchProcessed says "本轮已处理并保存 {n} 张"
+// in the language of msgs.
+func (msgs Messages) WatchProcessed(n int) string {
+	return Catalog.Format(msgs.locale, "watchProcessed", map[string]any{"n": n})
+}
+
+// WatchPending says "{n} 张等待或正在处理"
+// in the language the app shows.
+func WatchPending(n int) string { return In(i18n.Locale()).WatchPending(n) }
+
+// WatchPending says "{n} 张等待或正在处理"
+// in the language of msgs.
+func (msgs Messages) WatchPending(n int) string {
+	return Catalog.Format(msgs.locale, "watchPending", map[string]any{"n": n})
+}
+
+// WatchOverflow says "{n} 张待入队：队列已达 500 张，移除条目后自动重试"
+// in the language the app shows.
+func WatchOverflow(n int) string { return In(i18n.Locale()).WatchOverflow(n) }
+
+// WatchOverflow says "{n} 张待入队：队列已达 500 张，移除条目后自动重试"
+// in the language of msgs.
+func (msgs Messages) WatchOverflow(n int) string {
+	return Catalog.Format(msgs.locale, "watchOverflow", map[string]any{"n": n})
+}
+
+// WatchSkipped says "{n} 张因文件过大或无法读取而跳过"
+// in the language the app shows.
+func WatchSkipped(n int) string { return In(i18n.Locale()).WatchSkipped(n) }
+
+// WatchSkipped says "{n} 张因文件过大或无法读取而跳过"
+// in the language of msgs.
+func (msgs Messages) WatchSkipped(n int) string {
+	return Catalog.Format(msgs.locale, "watchSkipped", map[string]any{"n": n})
+}
+
+// WatchFailed says "{n} 张压缩失败，请查看队列并重试"
+// in the language the app shows.
+func WatchFailed(n int) string { return In(i18n.Locale()).WatchFailed(n) }
+
+// WatchFailed says "{n} 张压缩失败，请查看队列并重试"
+// in the language of msgs.
+func (msgs Messages) WatchFailed(n int) string {
+	return Catalog.Format(msgs.locale, "watchFailed", map[string]any{"n": n})
+}
+
+// WatchSummary says "监听中 · 已保存 {n} 张"
+// in the language the app shows.
+func WatchSummary(n int) string { return In(i18n.Locale()).WatchSummary(n) }
+
+// WatchSummary says "监听中 · 已保存 {n} 张"
+// in the language of msgs.
+func (msgs Messages) WatchSummary(n int) string {
+	return Catalog.Format(msgs.locale, "watchSummary", map[string]any{"n": n})
+}
+
+// WatchUnavailable says "监听已停止：目录不可用"
+// in the language the app shows.
+func WatchUnavailable() string { return In(i18n.Locale()).WatchUnavailable() }
+
+// WatchUnavailable says "监听已停止：目录不可用"
+// in the language of msgs.
+func (msgs Messages) WatchUnavailable() string {
+	return Catalog.Format(msgs.locale, "watchUnavailable", nil)
+}
+
+// WatchInputUnavailable says "监听目录不可用，已停止：{detail}"
+// in the language the app shows.
+func WatchInputUnavailable(detail string) string {
+	return In(i18n.Locale()).WatchInputUnavailable(detail)
+}
+
+// WatchInputUnavailable says "监听目录不可用，已停止：{detail}"
+// in the language of msgs.
+func (msgs Messages) WatchInputUnavailable(detail string) string {
+	return Catalog.Format(msgs.locale, "watchInputUnavailable", map[string]any{"detail": detail})
+}
+
+// WatchOutputUnavailable says "无法写入监听输出，已停止：{detail}"
+// in the language the app shows.
+func WatchOutputUnavailable(detail string) string {
+	return In(i18n.Locale()).WatchOutputUnavailable(detail)
+}
+
+// WatchOutputUnavailable says "无法写入监听输出，已停止：{detail}"
+// in the language of msgs.
+func (msgs Messages) WatchOutputUnavailable(detail string) string {
+	return Catalog.Format(msgs.locale, "watchOutputUnavailable", map[string]any{"detail": detail})
+}
+
+// WatchSettingsFailed says "无法保存监听设置，请检查目录和访问权限。"
+// in the language the app shows.
+func WatchSettingsFailed() string { return In(i18n.Locale()).WatchSettingsFailed() }
+
+// WatchSettingsFailed says "无法保存监听设置，请检查目录和访问权限。"
+// in the language of msgs.
+func (msgs Messages) WatchSettingsFailed() string {
+	return Catalog.Format(msgs.locale, "watchSettingsFailed", nil)
+}
+
 // GoErrWatchInput says "无法监听此目录，请检查路径和读取权限。"
 // in the language the app shows.
 func GoErrWatchInput() string { return In(i18n.Locale()).GoErrWatchInput() }
