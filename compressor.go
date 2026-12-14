@@ -91,6 +91,12 @@ type Item struct {
 	// parameters is captured at enqueue and replaced only by an explicit
 	// manual parameter change; selecting/editing a preset never replaces it.
 	parameters *compressionParameters
+	// Watched items own their arrival-time recipe and output destination (#53).
+	Watched  bool `json:"watched,omitempty"`
+	watchJob *watchJob
+	// Shared manual/watch additions can acknowledge the same input version
+	// without creating a second task, while a later modification is new.
+	sourceStamp watchStamp
 }
 
 type ItemSnapshot struct {
@@ -170,6 +176,19 @@ type Settings struct {
 	Presets     []Preset `json:"presets"`
 	// ActivePreset is empty after a manual compression parameter change.
 	ActivePreset string `json:"activePreset"`
+	// WatchFolder enables the watched-folder flow (#53): "on" or "off". New
+	// supported images in WatchFolderPath join the queue and are compressed
+	// with the parameters captured when they arrive.
+	WatchFolder string `json:"watchFolder"`
+	// WatchFolderPath is the directory being watched; empty means none chosen.
+	WatchFolderPath string `json:"watchFolderPath"`
+	// WatchRecursive includes subdirectories of the watched folder: "on" or
+	// "off" (default off, so a screenshot folder is just its own files).
+	WatchRecursive string `json:"watchRecursive"`
+	// WatchOutputFolder receives the watched flow's saved results. Empty
+	// follows the ordinary output behaviour: OutputFolder in "folder" mode,
+	// otherwise beside each original.
+	WatchOutputFolder string `json:"watchOutputFolder"`
 }
 
 // Batch is the state of a running compression pass.
@@ -179,6 +198,7 @@ type Batch struct {
 	Done     int  `json:"done"`
 	Failed   int  `json:"failed"`
 	Canceled bool `json:"canceled"`
+	Watched  bool `json:"watched,omitempty"`
 }
 
 // Snapshot is everything the page needs to draw the queue.
@@ -186,6 +206,7 @@ type Snapshot struct {
 	Items    []ItemSnapshot `json:"items"`
 	Settings Settings       `json:"settings"`
 	Batch    Batch          `json:"batch"`
+	Watch    WatchStatus    `json:"watch"`
 }
 
 // SkippedFile says why a file was not added.
@@ -247,13 +268,14 @@ type AppInfo struct {
 type AnyPic struct {
 	mu sync.Mutex
 
-	items    []*Item
-	byID     map[int64]*Item
-	nextID   int64
-	settings Settings
-	batch    Batch
-	running  bool
-	cancel   context.CancelFunc
+	items     []*Item
+	byID      map[int64]*Item
+	nextID    int64
+	settings  Settings
+	batch     Batch
+	running   bool
+	cancel    context.CancelFunc
+	batchDone chan struct{}
 
 	statePath string
 	tempDir   string
@@ -261,6 +283,12 @@ type AnyPic struct {
 	// Serialize writers so rapid preset/parameter changes cannot leave an
 	// older snapshot on disk after a newer write has completed.
 	settingsWriteMu sync.Mutex
+
+	// watch is the polled watched-folder flow (#53); watchConfigureMu
+	// serializes starting and stopping it. The runtime has its own lock so a
+	// tick never holds a.mu while reading the disk.
+	watch            watchRuntime
+	watchConfigureMu sync.Mutex
 
 	// Clipboard copies outlive queue results. Writes are serialized, but quit
 	// must not wait for a worker that is waiting on the native UI thread.
@@ -317,6 +345,8 @@ func NewAnyPic() *AnyPic {
 		a.statePath = filepath.Join(dir, "settings.json")
 		a.loadSettings()
 	}
+	// A watched folder saved in settings.json resumes before the page loads.
+	_ = a.reconfigureWatch()
 	return a
 }
 
@@ -336,6 +366,9 @@ func defaultSettings() Settings {
 		HideDockWhenTray:    "on",
 		OpenAtLogin:         "off",
 		Presets:             defaultPresets(),
+		// Watching is opt-in; an old settings file has none of its fields.
+		WatchFolder:    "off",
+		WatchRecursive: "off",
 	}
 }
 
@@ -479,9 +512,36 @@ func (a *AnyPic) PickFiles(ctx context.Context) (AddResult, error) {
 
 func (a *AnyPic) addPaths(paths []string) (AddResult, error) {
 	a.mu.Lock()
-	parameters := parametersOf(a.settings)
+	s := cloneSettings(a.settings)
 	a.mu.Unlock()
-	candidates, skipped, overflow := collectImages(paths)
+	result, _, err := a.enqueuePaths(paths, s, nil, nil)
+	return result, err
+}
+
+// enqueuePaths shares decoding and queue insertion with the watcher. A watch
+// job permits another version of an existing path and freezes its recipe.
+func (a *AnyPic) enqueuePaths(paths []string, s Settings, jobs map[string]*watchJob, rejected func(string)) (AddResult, []*Item, error) {
+	parameters := parametersOf(s)
+	var candidates []string
+	var skipped []SkippedFile
+	overflow := 0
+	if jobs == nil {
+		candidates, skipped, overflow = collectImages(paths)
+	} else {
+		// The scanner already checked extensions and content. Bound metadata
+		// and decoding work as well as insertion when the queue is full.
+		a.mu.Lock()
+		capacity := max(0, maxBatchSize-len(a.items))
+		a.mu.Unlock()
+		candidates = paths[:min(len(paths), capacity)]
+		overflow = len(paths) - len(candidates)
+	}
+	skipFile := func(path, reason string) {
+		skipped = append(skipped, SkippedFile{Name: filepath.Base(path), Reason: reason})
+		if rejected != nil {
+			rejected(path)
+		}
+	}
 
 	a.mu.Lock()
 	existing := make(map[string]bool, len(a.items))
@@ -496,26 +556,29 @@ func (a *AnyPic) addPaths(paths []string) (AddResult, error) {
 	for _, path := range candidates {
 		info, err := os.Stat(path)
 		if err != nil {
-			skipped = append(skipped, SkippedFile{Name: filepath.Base(path), Reason: tr().GoSkippedUnreadable()})
+			skipFile(path, tr().GoSkippedUnreadable())
 			continue
 		}
 		if info.Size() > maxFileSize {
-			skipped = append(skipped, SkippedFile{Name: filepath.Base(path), Reason: tr().GoSkippedTooLarge()})
+			skipFile(path, tr().GoSkippedTooLarge())
 			continue
 		}
-		if existing[path] {
+		if existing[path] && jobs[path] == nil {
 			continue
+		}
+		if job := jobs[path]; job != nil && stampOf(info) != job.stamp {
+			continue // The writer resumed after the stability check; try next poll.
 		}
 
 		frames, err := animationFrameCount(path)
 		if err != nil {
-			skipped = append(skipped, SkippedFile{Name: filepath.Base(path), Reason: tr().GoSkippedUnreadable()})
+			skipFile(path, tr().GoSkippedUnreadable())
 			continue
 		}
 
 		f, err := os.Open(path)
 		if err != nil {
-			skipped = append(skipped, SkippedFile{Name: filepath.Base(path), Reason: tr().GoSkippedUnreadable()})
+			skipFile(path, tr().GoSkippedUnreadable())
 			continue
 		}
 		cfg, format, err := decodeImageConfig(f)
@@ -524,7 +587,7 @@ func (a *AnyPic) addPaths(paths []string) (AddResult, error) {
 		var outcome *Outcome
 		if err != nil {
 			if !isHEICPath(path) && format != "heic" {
-				skipped = append(skipped, SkippedFile{Name: filepath.Base(path), Reason: tr().GoSkippedUnsupported()})
+				skipFile(path, tr().GoSkippedUnsupported())
 				continue
 			}
 			// A damaged or unsupported HEIC remains visible and retryable,
@@ -545,26 +608,59 @@ func (a *AnyPic) addPaths(paths []string) (AddResult, error) {
 			Outcome:      outcome,
 			Animated:     frames > 1,
 			parameters:   &parameters,
+			sourceStamp:  stampOf(info),
+		}
+		if job := jobs[path]; job != nil {
+			p := parametersOf(job.settings)
+			item.parameters = &p
+			item.Watched, item.watchJob = true, job
 		}
 		newItems = append(newItems, item)
 		existing[path] = true
 	}
 
 	a.mu.Lock()
+	accepted := newItems[:0]
 	for _, item := range newItems {
+		duplicate := false
+		for _, queued := range a.items {
+			if queued.Path == item.Path && (!item.Watched || queued.sourceStamp == item.sourceStamp) {
+				duplicate = true
+				break
+			}
+		}
+		if duplicate {
+			if item.Watched && rejected != nil {
+				rejected(item.Path)
+			}
+			continue
+		}
+		if item.Watched && (a.clipboardClosed.Load() || len(a.items) >= maxBatchSize) {
+			overflow++
+			continue
+		}
 		a.nextID++
 		item.ID = a.nextID
 		a.items = append(a.items, item)
 		a.byID[item.ID] = item
+		accepted = append(accepted, item)
 	}
+	newItems = accepted
 	snap := a.snapshotLocked()
 	a.mu.Unlock()
 
 	for _, item := range newItems {
-		go a.makeThumb(item.ID)
+		if item.Watched {
+			a.mu.Lock()
+			snapshot := item.snapshot()
+			a.mu.Unlock()
+			_ = ItemChanged.Broadcast(snapshot)
+		} else {
+			go a.makeThumb(item.ID)
+		}
 	}
 
-	return AddResult{Snapshot: snap, Added: len(newItems), Skipped: skipped, Overflow: overflow}, nil
+	return AddResult{Snapshot: snap, Added: len(newItems), Skipped: skipped, Overflow: overflow}, newItems, nil
 }
 
 // Remove deletes images from the queue.
@@ -631,7 +727,9 @@ func (a *AnyPic) SaveSettings(s Settings) (Settings, error) {
 	if s.ActivePreset == "" && parametersOf(s) != parametersOf(a.settings) {
 		parameters := parametersOf(s)
 		for _, item := range a.items {
-			item.parameters = &parameters
+			if !item.Watched {
+				item.parameters = &parameters
+			}
 		}
 	}
 	a.settings = cloneSettings(s)
@@ -657,10 +755,14 @@ func (a *AnyPic) SaveSettings(s Settings) (Settings, error) {
 			return s, fmt.Errorf("%s: %w", tr().GoErrLoginItem(), err)
 		}
 	}
+	watchErr := a.reconfigureWatch()
+	a.mu.Lock()
+	s = cloneSettings(a.settings)
+	a.mu.Unlock()
 	if err := a.persistSettings(); err != nil {
 		return s, err
 	}
-	return s, nil
+	return s, watchErr
 }
 
 // OpenAtLoginSetting reports the app's startup-at-login preference as the
@@ -776,6 +878,7 @@ func (a *AnyPic) DecorateItem(id int64, style FrameStyle) (Snapshot, error) {
 	if err := os.WriteFile(dest, buf.Bytes(), 0o644); err != nil {
 		return Snapshot{}, errors.New(tr().GoErrSaveBeautify())
 	}
+	decoratedInfo, _ := os.Stat(dest)
 
 	a.mu.Lock()
 	if a.running {
@@ -801,6 +904,16 @@ func (a *AnyPic) DecorateItem(id int64, style FrameStyle) (Snapshot, error) {
 	item.Width = out.Bounds().Dx()
 	item.Height = out.Bounds().Dy()
 	item.Status = statusReady
+	if decoratedInfo != nil {
+		item.sourceStamp = stampOf(decoratedInfo)
+	}
+	if item.Watched {
+		// Beautify explicitly creates a new manual input. The old watcher
+		// source/version and frozen recipe must not own these new pixels.
+		parameters := parametersOf(a.settings)
+		item.parameters = &parameters
+		item.Watched, item.watchJob = false, nil
+	}
 	snapshot := item.snapshot()
 	snap := a.snapshotLocked()
 	a.mu.Unlock()
@@ -907,7 +1020,8 @@ func (a *AnyPic) CompressReady(s Settings) error {
 
 // CompressFailed resets the images that failed the previous pass (#11) and
 // starts the same kind of pass CompressReady runs, so finished images are
-// never re-encoded by a retry.
+// never re-encoded by a retry. Watched failures are explicitly selected so
+// retry also works after folder watching has been turned off.
 func (a *AnyPic) CompressFailed(s Settings) error {
 	a.mu.Lock()
 	if a.running {
@@ -915,18 +1029,23 @@ func (a *AnyPic) CompressFailed(s Settings) error {
 		return errors.New(tr().GoErrAlreadyRunning())
 	}
 	found := false
+	var ids []int64
 	for _, item := range a.items {
-		if item.Status == statusError {
+		failed := item.Status == statusError
+		if failed {
 			a.resetOutcome(item)
 			item.Status = statusReady
 			found = true
+		}
+		if item.Status == statusReady && (!item.Watched || failed) {
+			ids = append(ids, item.ID)
 		}
 	}
 	a.mu.Unlock()
 	if !found {
 		return errors.New(tr().GoErrNoFailed())
 	}
-	return a.startCompression(s, true)
+	return a.startCompressionIDs(normalizeSettings(s), true, ids)
 }
 
 func (a *AnyPic) startCompression(s Settings, onlyReady bool) error {
@@ -937,7 +1056,15 @@ func (a *AnyPic) startCompression(s Settings, onlyReady bool) error {
 // startCompressionIDs is the shared body; onlyIDs != nil restricts the pass
 // to those images (the pipeline's scoped pass).
 func (a *AnyPic) startCompressionIDs(s Settings, onlyReady bool, onlyIDs []int64) error {
+	return a.startCompressionBatch(s, onlyReady, onlyIDs, false)
+}
+
+func (a *AnyPic) startCompressionBatch(s Settings, onlyReady bool, onlyIDs []int64, watchOnly bool) error {
 	a.mu.Lock()
+	if watchOnly && a.clipboardClosed.Load() {
+		a.mu.Unlock()
+		return nil
+	}
 	if a.running {
 		a.mu.Unlock()
 		return errors.New(tr().GoErrAlreadyRunning())
@@ -953,6 +1080,9 @@ func (a *AnyPic) startCompressionIDs(s Settings, onlyReady bool, onlyIDs []int64
 	runSettings := make(map[int64]Settings, len(a.items))
 	manualChange := s.ActivePreset == "" && parametersOf(s) != parametersOf(a.settings)
 	for _, item := range a.items {
+		if (watchOnly && !item.Watched) || (!watchOnly && onlyReady && onlyIDs == nil && item.Watched) {
+			continue
+		}
 		if wanted != nil && !wanted[item.ID] {
 			continue
 		}
@@ -960,13 +1090,16 @@ func (a *AnyPic) startCompressionIDs(s Settings, onlyReady bool, onlyIDs []int64
 			continue
 		}
 		ids = append(ids, item.ID)
-		if item.parameters == nil || manualChange {
+		if item.parameters == nil || (manualChange && !item.Watched) {
 			parameters := parametersOf(s)
 			item.parameters = &parameters
 		}
 		// Each worker owns a value captured before the batch starts. A later
 		// preset switch, edit, or addition cannot change this pass's recipe.
 		runSettings[item.ID] = item.parameters.apply(s)
+		if item.watchJob != nil {
+			runSettings[item.ID] = item.parameters.apply(item.watchJob.settings)
+		}
 		a.resetOutcome(item)
 		item.Status = statusReady
 	}
@@ -978,20 +1111,29 @@ func (a *AnyPic) startCompressionIDs(s Settings, onlyReady bool, onlyIDs []int64
 		}
 		return errors.New(tr().GoErrAddFirst())
 	}
-	a.settings = cloneSettings(s)
+	if !watchOnly {
+		a.settings = cloneSettings(s)
+	}
 	a.running = true
-	a.batch = Batch{Running: true, Total: len(ids)}
+	a.batch = Batch{Running: true, Total: len(ids), Watched: watchOnly}
 	ctx, cancel := context.WithCancel(context.Background())
 	a.cancel = cancel
+	done := make(chan struct{})
+	a.batchDone = done
 	a.mu.Unlock()
 
-	if err := a.persistSettings(); err != nil {
-		// Settings persistence must not stop a compression pass.
-		_ = err
+	if !watchOnly {
+		if err := a.persistSettings(); err != nil {
+			// Settings persistence must not stop a compression pass.
+			_ = err
+		}
 	}
 	a.emitBatch()
 
-	go a.runBatch(ctx, ids, runSettings)
+	go func() {
+		defer close(done)
+		a.runBatch(ctx, ids, runSettings)
+	}()
 	return nil
 }
 
@@ -1044,6 +1186,16 @@ func (a *AnyPic) runBatch(ctx context.Context, ids []int64, runSettings map[int6
 	batch := a.batch
 	a.mu.Unlock()
 	_ = BatchChanged.Broadcast(batch)
+	// Turning acquisition off does not strand already accepted jobs behind a
+	// manual pass. Enabled watchers dispatch at the next ordinary poll.
+	if ctx.Err() == nil && !a.clipboardClosed.Load() {
+		a.mu.Lock()
+		s := cloneSettings(a.settings)
+		a.mu.Unlock()
+		if s.WatchFolder != "on" {
+			_ = a.startCompressionBatch(s, true, nil, true)
+		}
+	}
 }
 
 func (a *AnyPic) compressItem(ctx context.Context, id int64, s Settings) {
@@ -1060,7 +1212,28 @@ func (a *AnyPic) compressItem(ctx context.Context, id int64, s Settings) {
 	a.mu.Unlock()
 	_ = ItemChanged.Broadcast(snapshot)
 
-	outcome := a.compressOne(ctx, id, source.Path, source.Format, source.Name, source.Animated, s)
+	var outcome *Outcome
+	if source.watchJob != nil && !watchSourceMatches(source.Path, source.watchJob.stamp) {
+		outcome = newFailedOutcome(compressionError{reason: ReasonReadOriginal})
+	} else {
+		outcome = a.compressOne(ctx, id, source.Path, source.Format, source.Name, source.Animated, s)
+		if source.watchJob != nil && outcome.Successful() && !watchSourceMatches(source.Path, source.watchJob.stamp) {
+			// The version whose parameters we captured no longer exists. Do
+			// not export the replacement under the old version's recipe.
+			a.resetOutcome(&Item{Path: source.Path, Outcome: outcome})
+			outcome = newFailedOutcome(compressionError{reason: ReasonReadOriginal})
+		}
+	}
+	var savedPath string
+	if source.watchJob != nil && outcome.Successful() && ctx.Err() == nil {
+		var err error
+		savedPath, err = a.saveWatchResult(ctx, source, outcome)
+		if errors.Is(err, errWatchVersionChanged) {
+			outcome = newFailedOutcome(compressionError{reason: ReasonReadOriginal})
+		} else if err != nil && ctx.Err() == nil {
+			a.failWatch(source.watchJob.generation, "output", err)
+		}
+	}
 
 	a.mu.Lock()
 	item = a.byID[id]
@@ -1070,6 +1243,9 @@ func (a *AnyPic) compressItem(ctx context.Context, id int64, s Settings) {
 		return
 	}
 	item.Outcome = outcome
+	if savedPath != "" {
+		item.saved, item.savedPath = true, savedPath
+	}
 	if !outcome.Successful() {
 		item.Status = statusError
 	} else {
@@ -1086,6 +1262,14 @@ func (a *AnyPic) compressItem(ctx context.Context, id int64, s Settings) {
 
 	_ = ItemChanged.Broadcast(snapshot)
 	_ = BatchChanged.Broadcast(batch)
+	if source.watchJob != nil {
+		a.finishWatchItem(source.watchJob.generation, savedPath != "", !outcome.Successful())
+		// Thumbnails belong to the existing joined batch workers, rather than
+		// spawning additional watcher goroutines on every arrival.
+		if ctx.Err() == nil {
+			a.makeThumb(id)
+		}
+	}
 }
 
 func (a *AnyPic) compressOne(ctx context.Context, id int64, path, srcFormat, name string, animated bool, s Settings) *Outcome {
@@ -1422,7 +1606,7 @@ func (a *AnyPic) ExportAll(ctx context.Context) (ExportResult, error) {
 // saving half of the automatic flow, so it never opens a dialog.
 func (a *AnyPic) ExportProcessed(ids []int64) (ExportResult, error) {
 	a.mu.Lock()
-	if a.running {
+	if a.running && !a.batch.Watched {
 		a.mu.Unlock()
 		return ExportResult{}, errors.New(tr().GoErrWaitCompression())
 	}
@@ -1721,11 +1905,18 @@ func (a *AnyPic) UnsavedResults() int {
 // Cleanup removes this session's temporary files.
 func (a *AnyPic) Cleanup() {
 	a.clipboardClosed.Store(true)
+	a.stopWatch()
 	a.mu.Lock()
-	defer a.mu.Unlock()
 	if a.cancel != nil {
 		a.cancel()
 	}
+	done := a.batchDone
+	a.mu.Unlock()
+	if done != nil {
+		<-done
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
 	for _, item := range a.items {
 		a.resetOutcome(item)
 	}
@@ -1741,7 +1932,7 @@ func (a *AnyPic) snapshotLocked() Snapshot {
 	for _, item := range a.items {
 		items = append(items, item.snapshot())
 	}
-	return Snapshot{Items: items, Settings: cloneSettings(a.settings), Batch: a.batch}
+	return Snapshot{Items: items, Settings: cloneSettings(a.settings), Batch: a.batch, Watch: a.watchStatus()}
 }
 
 func (a *AnyPic) emitBatch() {
@@ -2002,6 +2193,14 @@ func normalizeSettings(s Settings) Settings {
 	if s.OpenAtLogin != "on" {
 		s.OpenAtLogin = "off"
 	}
+	if s.WatchFolder != "on" {
+		s.WatchFolder = "off"
+	}
+	if s.WatchRecursive != "on" {
+		s.WatchRecursive = "off"
+	}
+	s.WatchFolderPath = strings.TrimSpace(s.WatchFolderPath)
+	s.WatchOutputFolder = strings.TrimSpace(s.WatchOutputFolder)
 	return normalizePresetSettings(s)
 }
 
@@ -2176,15 +2375,28 @@ func previewImage(path string) (string, int, int, error) {
 	return s, w, h, err
 }
 
-func uniquePath(path string) string {
-	if _, err := os.Stat(path); os.IsNotExist(err) {
+func uniquePath(path string, lookupError ...*error) string {
+	// Broken symlinks occupy names too. The watcher opts into error reporting
+	// so revoked directory access stops it instead of spinning in this loop.
+	available := func(candidate string) bool {
+		_, err := os.Lstat(candidate)
+		if os.IsNotExist(err) {
+			return true
+		}
+		if err != nil && len(lookupError) > 0 && lookupError[0] != nil {
+			*lookupError[0] = err
+			return true
+		}
+		return false
+	}
+	if available(path) {
 		return path
 	}
 	ext := filepath.Ext(path)
 	base := strings.TrimSuffix(path, ext)
 	for i := 2; ; i++ {
 		candidate := fmt.Sprintf("%s %d%s", base, i, ext)
-		if _, err := os.Stat(candidate); os.IsNotExist(err) {
+		if available(candidate) {
 			return candidate
 		}
 	}

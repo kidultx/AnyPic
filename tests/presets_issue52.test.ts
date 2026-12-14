@@ -10,6 +10,7 @@ function settings(): Settings {
     outputMode: "folder", outputFolder: "/chosen/folder", theme: "dark", language: "en", autoProcess: "off",
     screenshotShortcut: "Control+Alt+A", screenshotClipboard: "off", screenshotPipeline: "off",
     screenshotTool: "system", hideDockWhenTray: "off", openAtLogin: "off", presets: defaultPresets(), activePreset: "",
+    watchFolder: "off", watchFolderPath: "", watchRecursive: "off", watchOutputFolder: "",
   };
 }
 

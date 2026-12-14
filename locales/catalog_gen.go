@@ -234,6 +234,46 @@ func (msgs Messages) ScreenshotSection() string {
 	return Catalog.Format(msgs.locale, "screenshotSection", nil)
 }
 
+// GoErrWatchInput says "无法监听此目录，请检查路径和读取权限。"
+// in the language the app shows.
+func GoErrWatchInput() string { return In(i18n.Locale()).GoErrWatchInput() }
+
+// GoErrWatchInput says "无法监听此目录，请检查路径和读取权限。"
+// in the language of msgs.
+func (msgs Messages) GoErrWatchInput() string {
+	return Catalog.Format(msgs.locale, "goErrWatchInput", nil)
+}
+
+// GoErrWatchOutput says "无法保存监听结果，请检查输出目录和写入权限。"
+// in the language the app shows.
+func GoErrWatchOutput() string { return In(i18n.Locale()).GoErrWatchOutput() }
+
+// GoErrWatchOutput says "无法保存监听结果，请检查输出目录和写入权限。"
+// in the language of msgs.
+func (msgs Messages) GoErrWatchOutput() string {
+	return Catalog.Format(msgs.locale, "goErrWatchOutput", nil)
+}
+
+// GoDialogWatchFolderTitle says "选择被监听的目录"
+// in the language the app shows.
+func GoDialogWatchFolderTitle() string { return In(i18n.Locale()).GoDialogWatchFolderTitle() }
+
+// GoDialogWatchFolderTitle says "选择被监听的目录"
+// in the language of msgs.
+func (msgs Messages) GoDialogWatchFolderTitle() string {
+	return Catalog.Format(msgs.locale, "goDialogWatchFolderTitle", nil)
+}
+
+// GoDialogWatchOutputTitle says "选择监听流程的输出目录"
+// in the language the app shows.
+func GoDialogWatchOutputTitle() string { return In(i18n.Locale()).GoDialogWatchOutputTitle() }
+
+// GoDialogWatchOutputTitle says "选择监听流程的输出目录"
+// in the language of msgs.
+func (msgs Messages) GoDialogWatchOutputTitle() string {
+	return Catalog.Format(msgs.locale, "goDialogWatchOutputTitle", nil)
+}
+
 // Shortcut says "快捷键"
 // in the language the app shows.
 func Shortcut() string { return In(i18n.Locale()).Shortcut() }

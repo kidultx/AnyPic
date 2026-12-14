@@ -87,6 +87,10 @@ function defaultSettings(): Settings {
     openAtLogin: "off",
     presets: defaultPresets(),
     activePreset: "",
+    watchFolder: "off",
+    watchFolderPath: "",
+    watchRecursive: "off",
+    watchOutputFolder: "",
   };
 }
 

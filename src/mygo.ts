@@ -44,6 +44,7 @@ export interface Batch {
   done: number;
   failed: number;
   canceled: boolean;
+  watched?: boolean;
 }
 
 /**
@@ -164,6 +165,8 @@ export interface ItemSnapshot {
    * instead of a still re-encode (#8).
    */
   animated: boolean;
+  /** Watched items own their arrival-time recipe and output destination (#53). */
+  watched?: boolean;
   outcome: OutcomeSnapshot | null;
 }
 
@@ -356,6 +359,25 @@ export interface Settings {
   presets: Preset[];
   /** ActivePreset is empty after a manual compression parameter change. */
   activePreset: string;
+  /**
+   * WatchFolder enables the watched-folder flow (#53): "on" or "off". New
+   * supported images in WatchFolderPath join the queue and are compressed
+   * with the parameters captured when they arrive.
+   */
+  watchFolder: string;
+  /** WatchFolderPath is the directory being watched; empty means none chosen. */
+  watchFolderPath: string;
+  /**
+   * WatchRecursive includes subdirectories of the watched folder: "on" or
+   * "off" (default off, so a screenshot folder is just its own files).
+   */
+  watchRecursive: string;
+  /**
+   * WatchOutputFolder receives the watched flow's saved results. Empty
+   * follows the ordinary output behaviour: OutputFolder in "folder" mode,
+   * otherwise beside each original.
+   */
+  watchOutputFolder: string;
 }
 
 /** SkippedFile says why a file was not added. */
@@ -369,6 +391,7 @@ export interface Snapshot {
   items: ItemSnapshot[];
   settings: Settings;
   batch: Batch;
+  watch: WatchStatus;
 }
 
 /**
@@ -390,6 +413,24 @@ export interface UpdateInfo {
   assetName: string;
   assetSize: number;
   assetURL: string;
+}
+
+/**
+ * WatchStatus is session state, never another settings file. ErrorKind is a
+ * stable code so the page can relabel an OS error when its language changes.
+ */
+export interface WatchStatus {
+  /** off / starting / watching / error */
+  state: string;
+  folder: string;
+  processed: number;
+  pending: number;
+  /** Stable files retained for a later poll. */
+  overflow: number;
+  skipped: number;
+  failed: number;
+  errorKind: string;
+  error: string;
 }
 
 // ---- Services ----
@@ -429,6 +470,16 @@ export const AnyPic = {
   chooseOutputFolder(): Promise<Settings> {
     return call("AnyPic.ChooseOutputFolder");
   },
+  /**
+   * Directory pickers return a path; the page saves its patch through the same
+   * ordered settings chain as presets, avoiding stale compression parameters.
+   */
+  chooseWatchFolder(): Promise<string> {
+    return call("AnyPic.ChooseWatchFolder");
+  },
+  chooseWatchOutputFolder(): Promise<string> {
+    return call("AnyPic.ChooseWatchOutputFolder");
+  },
   /** Cleanup removes this session's temporary files. */
   cleanup(): Promise<void> {
     return call("AnyPic.Cleanup");
@@ -444,7 +495,8 @@ export const AnyPic = {
   /**
    * CompressFailed resets the images that failed the previous pass (#11) and
    * starts the same kind of pass CompressReady runs, so finished images are
-   * never re-encoded by a retry.
+   * never re-encoded by a retry. Watched failures are explicitly selected so
+   * retry also works after folder watching has been turned off.
    */
   compressFailed(s: Settings): Promise<void> {
     return call("AnyPic.CompressFailed", s);
@@ -716,4 +768,5 @@ export const events = {
   anypicCommand: event<string>("anypic:command"),
   /** DownloadProgressChanged is sent while the installer downloads. */
   anypicDownload: event<DownloadProgress>("anypic:download"),
+  anypicWatch: event<WatchStatus>("anypic:watch"),
 } as const;

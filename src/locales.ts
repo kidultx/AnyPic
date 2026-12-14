@@ -84,6 +84,22 @@ export interface Messages {
    */
   screenshotSection(): string;
   /**
+   * `无法监听此目录，请检查路径和读取权限。`
+   */
+  goErrWatchInput(): string;
+  /**
+   * `无法保存监听结果，请检查输出目录和写入权限。`
+   */
+  goErrWatchOutput(): string;
+  /**
+   * `选择被监听的目录`
+   */
+  goDialogWatchFolderTitle(): string;
+  /**
+   * `选择监听流程的输出目录`
+   */
+  goDialogWatchOutputTitle(): string;
+  /**
    * `快捷键`
    */
   shortcut(): string;
@@ -2137,6 +2153,10 @@ const catalog = createCatalog<Messages>({
     "appearance": [],
     "windowSection": [],
     "screenshotSection": [],
+    "goErrWatchInput": [],
+    "goErrWatchOutput": [],
+    "goDialogWatchFolderTitle": [],
+    "goDialogWatchOutputTitle": [],
     "shortcut": [],
     "shortcutButtonTitle": [],
     "shortcutHint": [],
@@ -2666,6 +2686,10 @@ const catalog = createCatalog<Messages>({
       "appearance": "外观",
       "windowSection": "窗口",
       "screenshotSection": "截图",
+      "goErrWatchInput": "无法监听此目录，请检查路径和读取权限。",
+      "goErrWatchOutput": "无法保存监听结果，请检查输出目录和写入权限。",
+      "goDialogWatchFolderTitle": "选择被监听的目录",
+      "goDialogWatchOutputTitle": "选择监听流程的输出目录",
       "shortcut": "快捷键",
       "shortcutButtonTitle": "点击后按下新的组合键；关闭窗口后仍可用",
       "shortcutHint": "按住修饰键再按一个键，Esc 取消",
@@ -3194,6 +3218,10 @@ const catalog = createCatalog<Messages>({
       "appearance": "Appearance",
       "windowSection": "Window",
       "screenshotSection": "Screenshots",
+      "goErrWatchInput": "Cannot watch this directory. Check its path and read permissions.",
+      "goErrWatchOutput": "Cannot save watched-folder results. Check the output directory and write permissions.",
+      "goDialogWatchFolderTitle": "Choose the folder to watch",
+      "goDialogWatchOutputTitle": "Choose the watched-folder output directory",
       "shortcut": "Shortcut",
       "shortcutButtonTitle": "Click, then press a new key combination. It keeps working after the window is closed.",
       "shortcutHint": "Hold a modifier and press a key; Esc cancels",
