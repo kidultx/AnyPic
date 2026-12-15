@@ -361,7 +361,7 @@ func (a *AnyPic) runWatch(ctx context.Context, generation uint64, scanner *watch
 		a.mu.Lock()
 		queued := make(map[watchVersion]bool, len(a.items))
 		for _, item := range a.items {
-			queued[watchVersion{item.Path, item.sourceStamp}] = true
+			queued[watchVersion{item.sourceKey(), item.sourceStamp}] = true
 		}
 		a.mu.Unlock()
 		for _, candidate := range candidates {

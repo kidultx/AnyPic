@@ -97,6 +97,9 @@ type Item struct {
 	// Shared manual/watch additions can acknowledge the same input version
 	// without creating a second task, while a later modification is new.
 	sourceStamp watchStamp
+	// Resolve aliases once, outside the state lock, for queue identity only.
+	// Path retains the user's spelling (macOS /var and Windows short paths).
+	sourcePathKey string
 }
 
 type ItemSnapshot struct {
@@ -122,6 +125,13 @@ func (item Item) resultPath() string {
 		return item.Outcome.Path()
 	}
 	return item.Path
+}
+
+func (item Item) sourceKey() string {
+	if item.sourcePathKey != "" {
+		return item.sourcePathKey
+	}
+	return item.Path // Single-result helpers can construct items without enqueue.
 }
 
 func (item Item) completed() bool {
@@ -518,6 +528,20 @@ func (a *AnyPic) addPaths(paths []string) (AddResult, error) {
 	return result, err
 }
 
+// inputPathKey makes directory/file aliases share queue identity. Keep the
+// original path for reads, display and output names; read failures are still
+// reported by enqueuePaths when an input cannot be resolved.
+func inputPathKey(path string) string {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return filepath.Clean(path)
+	}
+	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
+		return resolved
+	}
+	return abs
+}
+
 // enqueuePaths shares decoding and queue insertion with the watcher. A watch
 // job permits another version of an existing path and freezes its recipe.
 func (a *AnyPic) enqueuePaths(paths []string, s Settings, jobs map[string]*watchJob, rejected func(string)) (AddResult, []*Item, error) {
@@ -546,14 +570,15 @@ func (a *AnyPic) enqueuePaths(paths []string, s Settings, jobs map[string]*watch
 	a.mu.Lock()
 	existing := make(map[string]bool, len(a.items))
 	for _, item := range a.items {
-		existing[item.Path] = true
+		existing[item.sourceKey()] = true
 	}
-	// Hold the lock while reading metadata only for the dedupe set; image
-	// decoding happens outside so the UI never waits on a large photo.
+	// Copy cached identities under the lock; path resolution and image
+	// decoding happen outside so the UI never waits on a large photo.
 	a.mu.Unlock()
 
 	var newItems []*Item
 	for _, path := range candidates {
+		pathKey := inputPathKey(path)
 		info, err := os.Stat(path)
 		if err != nil {
 			skipFile(path, tr().GoSkippedUnreadable())
@@ -563,7 +588,7 @@ func (a *AnyPic) enqueuePaths(paths []string, s Settings, jobs map[string]*watch
 			skipFile(path, tr().GoSkippedTooLarge())
 			continue
 		}
-		if existing[path] && jobs[path] == nil {
+		if existing[pathKey] && jobs[path] == nil {
 			continue
 		}
 		if job := jobs[path]; job != nil && stampOf(info) != job.stamp {
@@ -597,18 +622,19 @@ func (a *AnyPic) enqueuePaths(paths []string, s Settings, jobs map[string]*watch
 			outcome = newFailedOutcome(imageDecodeFailure(err, true))
 		}
 		item := &Item{
-			Name:         filepath.Base(path),
-			Path:         path,
-			Dir:          filepath.Dir(path),
-			Format:       displayFormat(format),
-			Width:        cfg.Width,
-			Height:       cfg.Height,
-			OriginalSize: info.Size(),
-			Status:       status,
-			Outcome:      outcome,
-			Animated:     frames > 1,
-			parameters:   &parameters,
-			sourceStamp:  stampOf(info),
+			Name:          filepath.Base(path),
+			Path:          path,
+			Dir:           filepath.Dir(path),
+			Format:        displayFormat(format),
+			Width:         cfg.Width,
+			Height:        cfg.Height,
+			OriginalSize:  info.Size(),
+			Status:        status,
+			Outcome:       outcome,
+			Animated:      frames > 1,
+			parameters:    &parameters,
+			sourceStamp:   stampOf(info),
+			sourcePathKey: pathKey,
 		}
 		if job := jobs[path]; job != nil {
 			p := parametersOf(job.settings)
@@ -616,7 +642,7 @@ func (a *AnyPic) enqueuePaths(paths []string, s Settings, jobs map[string]*watch
 			item.Watched, item.watchJob = true, job
 		}
 		newItems = append(newItems, item)
-		existing[path] = true
+		existing[pathKey] = true
 	}
 
 	a.mu.Lock()
@@ -624,7 +650,7 @@ func (a *AnyPic) enqueuePaths(paths []string, s Settings, jobs map[string]*watch
 	for _, item := range newItems {
 		duplicate := false
 		for _, queued := range a.items {
-			if queued.Path == item.Path && (!item.Watched || queued.sourceStamp == item.sourceStamp) {
+			if queued.sourceKey() == item.sourceKey() && (!item.Watched || queued.sourceStamp == item.sourceStamp) {
 				duplicate = true
 				break
 			}
@@ -879,6 +905,7 @@ func (a *AnyPic) DecorateItem(id int64, style FrameStyle) (Snapshot, error) {
 		return Snapshot{}, errors.New(tr().GoErrSaveBeautify())
 	}
 	decoratedInfo, _ := os.Stat(dest)
+	decoratedPathKey := inputPathKey(dest)
 
 	a.mu.Lock()
 	if a.running {
@@ -897,6 +924,7 @@ func (a *AnyPic) DecorateItem(id int64, style FrameStyle) (Snapshot, error) {
 	}
 	a.resetOutcome(item)
 	item.Path = dest
+	item.sourcePathKey = decoratedPathKey
 	item.Dir = dir
 	item.Name = filepath.Base(dest)
 	item.Format = "PNG"
@@ -2088,10 +2116,11 @@ func collectImages(paths []string) ([]string, []SkippedFile, int) {
 
 	addFile := func(path string) {
 		path = filepath.Clean(path)
-		if seen[path] {
+		pathKey := inputPathKey(path)
+		if seen[pathKey] {
 			return
 		}
-		seen[path] = true
+		seen[pathKey] = true
 		ext := strings.ToLower(filepath.Ext(path))
 		if !supportedExtensions[ext] {
 			skipped = append(skipped, SkippedFile{Name: filepath.Base(path), Reason: tr().GoSkippedUnsupportedShort()})

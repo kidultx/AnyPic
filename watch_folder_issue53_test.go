@@ -44,6 +44,31 @@ func issue53JPEG(t *testing.T, path string, version int64) {
 	}
 }
 
+func issue53SameFile(t *testing.T, got, want string) bool {
+	t.Helper()
+	gotInfo, err := os.Stat(got)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantInfo, err := os.Stat(want)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return os.SameFile(gotInfo, wantInfo)
+}
+
+func issue53DirectoryAlias(t *testing.T, root string) string {
+	t.Helper()
+	alias := filepath.Join(t.TempDir(), "watched")
+	if err := os.Symlink(root, alias); err != nil {
+		if runtime.GOOS == "windows" {
+			t.Skipf("directory symlinks unavailable: %v", err)
+		}
+		t.Fatal(err)
+	}
+	return alias
+}
+
 func issue53Scan(t *testing.T, scanner *watchScanner, settings Settings, outputs map[string]bool) []watchCandidate {
 	t.Helper()
 	got, err := scanner.scan(context.Background(), settings, outputs)
@@ -328,7 +353,7 @@ func TestIssue53AutomaticallyQueuesCompressesAndExportsOnlyNewImages(t *testing.
 	a.mu.Lock()
 	item := *a.items[1]
 	a.mu.Unlock()
-	if !item.saved || filepath.Dir(item.savedPath) != output || filepath.Base(item.savedPath) != "shot-arrival.jpg" {
+	if !item.saved || !issue53SameFile(t, filepath.Dir(item.savedPath), output) || filepath.Base(item.savedPath) != "shot-arrival.jpg" {
 		t.Fatalf("watched output was not saved: %+v", item)
 	}
 	if saved, err := os.ReadFile(item.savedPath); err != nil || len(saved) == 0 {
@@ -589,7 +614,7 @@ func TestIssue53OutputFallbackCollisionAndNoFeedback(t *testing.T) {
 			a.mu.Lock()
 			savedPath := a.items[0].savedPath
 			a.mu.Unlock()
-			if savedPath != filepath.Join(dest, "shot-anypic 2.jpg") {
+			if !issue53SameFile(t, savedPath, filepath.Join(dest, "shot-anypic 2.jpg")) {
 				t.Fatalf("output/collision path = %q", savedPath)
 			}
 			if data, _ := os.ReadFile(collision); string(data) != "keep existing" {
@@ -773,6 +798,92 @@ func TestIssue53ManualAdditionOfTheSameVersionIsNotDuplicated(t *testing.T) {
 	issue53BatchDone(t, a)
 	if got := a.State(); len(got.Items) != 2 || got.Items[0].Status != statusReady || got.Watch.Processed != 1 {
 		t.Fatalf("existing manual path prevented the modified version: items=%d watch=%+v", len(got.Items), got.Watch)
+	}
+}
+
+func TestIssue53DirectoryAliasesShareQueuedVersions(t *testing.T) {
+	// CI uses /var -> /private/var on macOS and RUNNER~1 -> runneradmin on
+	// Windows. A directory link reproduces the same two spellings locally;
+	// retain the screenshot format, dimensions and mtime from the CI failures.
+	for _, order := range []string{"manual-first", "watch-first"} {
+		t.Run(order, func(t *testing.T) {
+			a, clock := issue53Runtime(t)
+			root := t.TempDir()
+			alias := issue53DirectoryAlias(t, root)
+			s := defaultSettings()
+			s.WatchFolder, s.WatchFolderPath, s.AutoProcess = "on", alias, "off"
+			s.Format, s.Quality = "jpeg", 41
+			issue53Start(t, a, clock, s)
+			path := filepath.Join(root, "manual-shot.jpg")
+			aliasPath := filepath.Join(alias, "manual-shot.jpg")
+			issue53JPEG(t, path, 1)
+			manualFirst := order == "manual-first"
+			if manualFirst {
+				if _, err := a.AddPaths([]string{aliasPath}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			clock.pulse(t)
+			clock.pulse(t)
+			if !manualFirst {
+				issue53BatchDone(t, a)
+				if _, err := a.AddPaths([]string{aliasPath}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			got := a.State()
+			if len(got.Items) != 1 || got.Watch.Pending != 0 || got.Watch.Overflow != 0 {
+				t.Fatalf("directory alias duplicated one version: items=%d watch=%+v", len(got.Items), got.Watch)
+			}
+			wantStatus, wantProcessed := statusDone, 1
+			if manualFirst {
+				wantStatus, wantProcessed = statusReady, 0
+				if got.Items[0].Path != aliasPath {
+					t.Fatalf("manual input spelling changed: %q", got.Items[0].Path)
+				}
+			}
+			if got.Items[0].Status != wantStatus || got.Watch.Processed != wantProcessed {
+				t.Fatalf("directory alias changed existing task: status=%s watch=%+v", got.Items[0].Status, got.Watch)
+			}
+			issue53JPEG(t, path, 2)
+			clock.pulse(t)
+			clock.pulse(t)
+			issue53BatchDone(t, a)
+			got = a.State()
+			if len(got.Items) != 2 || got.Items[0].Status != wantStatus || got.Items[1].Status != statusDone || got.Watch.Processed != wantProcessed+1 {
+				t.Fatalf("directory alias hid a modified version: items=%d watch=%+v", len(got.Items), got.Watch)
+			}
+		})
+	}
+}
+
+func TestIssue53DirectoryAliasesDoNotConsumeCollectionCapacity(t *testing.T) {
+	root := t.TempDir()
+	alias := issue53DirectoryAlias(t, root)
+	first := filepath.Join(root, "shot-000.jpg")
+	issue53JPEG(t, first, 1)
+	data, err := os.ReadFile(first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	count := maxBatchSize/2 + 1
+	paths := make([]string, 0, count*2)
+	for i := range count {
+		name := fmt.Sprintf("shot-%03d.jpg", i)
+		path := filepath.Join(root, name)
+		if i > 0 {
+			if err := os.WriteFile(path, data, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		paths = append(paths, path, filepath.Join(alias, name))
+	}
+	images, skipped, overflow := collectImages(paths)
+	if len(images) != count || len(skipped) != 0 || overflow != 0 {
+		t.Fatalf("aliases consumed capacity twice: images=%d skipped=%d overflow=%d", len(images), len(skipped), overflow)
+	}
+	if images[0] != first {
+		t.Fatalf("collection changed the selected input spelling: %q", images[0])
 	}
 }
 
