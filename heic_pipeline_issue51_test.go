@@ -237,10 +237,10 @@ func BenchmarkIssue51HEIC12MP(b *testing.B) {
 	}
 	backend := "libheif"
 	if err := heic.Dynamic(); err != nil {
-		backend = "WASM"
+		backend = "embedded"
 		b.Logf("libheif unavailable: %v", err)
 	}
-	b.Logf("backend=%s input=%d bytes 3024x4032 pixels; no race instrumentation", backend, len(data))
+	b.Logf("backend=%s GOFLAGS=%q input=%d bytes 3024x4032 pixels; no race instrumentation", backend, os.Getenv("GOFLAGS"), len(data))
 	// Initialize and warm the pooled decoder outside the timed iterations.
 	if _, err := heic.Decode(bytes.NewReader(data)); err != nil {
 		b.Fatal(err)
