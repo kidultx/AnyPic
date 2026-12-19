@@ -11,7 +11,7 @@
 | 压缩管线：输出格式与诚实结果标记 | [compressor.md](compressor.md) |
 | 场景预设：持久化、参数记忆与队列隔离 | [presets.md](presets.md) |
 | 监听文件夹：轮询、去重、快照、自动保存与生命周期 | [watch-folder.md](watch-folder.md) |
-| HEIC/HEIF：解码、方向、元数据与性能限制 | [heic.md](heic.md) |
+| HEIC/HEIF：wasm2go 构建、hardened runtime、方向、元数据与性能 | [heic.md](heic.md) |
 | 一次压缩的不可变结果与 IPC | [outcome.md](outcome.md) |
 | 剪贴板：文件与位图表示、平台降级、租约与临时副本 | [clipboard.md](clipboard.md) |
 | 截图链路（快捷键、美化工作台、归档） | [screenshot.md](screenshot.md) |

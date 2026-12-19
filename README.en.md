@@ -59,7 +59,7 @@ Download the installer for your platform from the [Releases](../../releases) pag
 | JPEG / PNG | Go standard library; PNG also uses a custom filter search |
 | WebP | `gen2brain/webp` (pure Go, embeds libwebp) |
 | BMP / TIFF | `golang.org/x/image` |
-| HEIC / HEIF | `gen2brain/heic` (libheif via purego / embedded WASM); `gen2brain/h265` (pure Go) for auxiliary alpha |
+| HEIC / HEIF | `gen2brain/heic` (libheif via purego / pure Go transpiled with wasm2go); `gen2brain/h265` (pure Go) for auxiliary alpha |
 
 MyGo handles the window, menus, file dialogs, file drag and drop, and the Go ↔ TypeScript event bridge; the `AnyPic` service in `compressor.go` owns the queue, compression, thumbnails, previews and export.
 
@@ -83,10 +83,16 @@ bun run dev:web
 ```bash
 bun run typecheck    # TypeScript type check
 bun run test         # Outcome value-semantics and presentation tests
-go vet ./...
-go test -race ./...  # backend unit and integration tests (including the compression benchmark)
+GOFLAGS=-tags=wasm2go go vet ./...
+GOFLAGS=-tags=wasm2go go test -race -count=1 -timeout 25m ./...  # backend unit and integration tests (including the compression benchmark)
 bun run build        # build the app bundle and installers under build/
 ```
+
+`bun run dev` / `bun run build` and all three CI platforms set
+`GOFLAGS=-tags=wasm2go`. The embedded HEIC backend compiles to Go, avoiding
+wazero's JIT executable pages that macOS hardened runtime kills. The existing
+signing policy and entitlements stay in place. See the [HEIC notes](docs/subsystems/heic.md)
+for flag propagation, signed regression tests and measured performance.
 
 The compressor ships with a fixed benchmark set (`testdata/benchmark/`, 19 cases, `du` 832 KB: two screenshots including a real app capture, three photos including two public-domain NASA JPL Earth photos, two transparent PNGs including the project logo, and two animations including one derived from the real screenshot). `TestBenchmarkSet` records each output format's size, SSIM, and the not-measured flag for animations, and compares them with `baseline.json`, catching a size regression above 2% or an SSIM loss above 0.002. The three quality tiers (0.98 / 0.92) are calibrated against this set at quality 82: real screenshots and the logo score 0.999–0.991, real photos 0.994–0.987, and the synthetic photo and target-size result 0.933–0.942. After changing encoder parameters, `go test -run TestBenchmarkSet -v .` prints the comparison table; for a deliberate trade-off change, re-record the baseline with `-update-benchmark` and say why in the commit.
 
@@ -95,7 +101,7 @@ The compressor ships with a fixed benchmark set (`testdata/benchmark/`, 19 cases
 Cross-platform packaging (MyGo does not depend on cgo, so you can cross-build on macOS):
 
 ```bash
-bunx mygo build -platform linux/amd64,windows/amd64
+GOFLAGS=-tags=wasm2go bunx mygo build -platform darwin/universal,linux/amd64,windows/amd64
 ```
 
 > Linux requires system WebKitGTK and Windows requires WebView2 (usually preinstalled on Windows 10/11); MyGo itself does not depend on cgo.
@@ -107,6 +113,10 @@ The repository ships three GitHub Actions workflows:
 - **`.github/workflows/ci.yml`**: on every push to `main` and on every pull request, runs `tsc`, `go vet`, `go test -race`, and a darwin/amd64 build smoke test.
 - **`.github/workflows/release.yml`**: when a `v*` tag is pushed (or the workflow is run manually from the Actions page), builds `darwin/universal`, `linux/amd64` and `windows/amd64` on a three-OS build matrix and uploads the artifacts; tag builds also collect all artifacts into a draft GitHub Release with generated release notes — review and publish it.
 - **`.github/workflows/pages.yml`**: when `site/` changes are pushed to `main` (or the workflow is run manually from the Actions page), publishes `site/` as-is to GitHub Pages (<https://kidultx.github.io/AnyPic/>). The site has no build step; to change the intro video, edit the storyboard in `site/video/src/index.html` and re-render following the instructions at the top of `site/video/render.mjs`.
+
+CI and Release use `wasm2go` for Go checks and builds, then verify each binary's
+tags and linked dependencies. Both architectures of macOS universal binaries
+are inspected; a missing tag or a linked wazero dependency fails the build.
 
 To release a new version:
 
@@ -182,7 +192,7 @@ site/video/        rendered intro video, plus its storyboard (src/) and render s
 - [MyGo](https://github.com/egoist/mygo) — MIT
 - [disintegration/imaging](https://github.com/disintegration/imaging) — MIT
 - [gen2brain/webp](https://github.com/gen2brain/webp) — BSD-3-Clause, includes [libwebp](https://chromium.googlesource.com/webm/libwebp) (BSD-3-Clause)
-- [gen2brain/heic](https://github.com/gen2brain/heic) — MIT; embeds a pure Rust HEIC decoder as WASM, run with [wazero](https://github.com/tetratelabs/wazero) (Apache-2.0)
+- [gen2brain/heic](https://github.com/gen2brain/heic) — MIT; its pure Rust HEIC decoder's WASM is transpiled to pure Go with [wasm2go](https://github.com/ncruces/wasm2go) and compiled into the app
 - [gen2brain/h265](https://github.com/gen2brain/h265) — MIT; pure Go decoding for transparent HEIC, with upstream decoder notices retained
 - [golang.org/x/image](https://pkg.go.dev/golang.org/x/image) — BSD-3-Clause
 - [kbinani/screenshot](https://github.com/kbinani/screenshot) — MIT (Copyright (c) 2016 kbinani; the GDI capture in the Windows selector is adapted from its windows.go; full license in [LICENSE-kbinani-screenshot.txt](LICENSE-kbinani-screenshot.txt))

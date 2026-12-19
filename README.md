@@ -57,7 +57,7 @@ AnyPic 是一款使用 [MyGo](https://github.com/egoist/mygo) 构建的跨平台
 | JPEG / PNG | Go 标准库；PNG 另用自写 filter 搜索 |
 | WebP | `gen2brain/webp`（纯 Go，内嵌 libwebp） |
 | BMP / TIFF | `golang.org/x/image` |
-| HEIC / HEIF | `gen2brain/heic`（purego 加载 libheif / 内嵌 WASM）；透明辅助层用 `gen2brain/h265`（纯 Go） |
+| HEIC / HEIF | `gen2brain/heic`（purego 加载 libheif / wasm2go 转译的纯 Go）；透明辅助层用 `gen2brain/h265`（纯 Go） |
 
 MyGo 负责窗口、菜单、文件对话框、文件拖放与 Go ↔ TypeScript 事件桥接；`compressor.go` 中的 `AnyPic` 服务负责队列、压缩、缩略图、预览与导出。
 
@@ -81,10 +81,15 @@ bun run dev:web
 ```bash
 bun run typecheck    # TypeScript 类型检查
 bun run test         # Outcome 前端值语义与展示测试
-go vet ./...
-go test -race -count=1 -timeout 25m ./...  # 后端单元与集成测试（含压缩基准集对比）
+GOFLAGS=-tags=wasm2go go vet ./...
+GOFLAGS=-tags=wasm2go go test -race -count=1 -timeout 25m ./...  # 后端单元与集成测试（含压缩基准集对比）
 bun run build        # 生成 build/ 下的应用包与安装包
 ```
+
+`bun run dev` / `bun run build` 与 CI 三平台构建统一设置
+`GOFLAGS=-tags=wasm2go`，HEIC 的内嵌后端在编译期转成 Go，避免 macOS
+hardened runtime 因 wazero 的 JIT 可执行页杀死应用。签名策略和 entitlement
+保持原有配置。构建标记透传、签名回归与性能实测见 [HEIC 说明](docs/subsystems/heic.md)。
 
 压缩器带一组固定的基准图（`testdata/benchmark/`，19 个用例、`du` 832 KB：两张截图（含应用真实截图）、三张照片（含两张 NASA JPL 公版地球照片）、两张透明 PNG（含项目 logo）和两段动画（含真实截图派生的动画）），`TestBenchmarkSet` 会记录每个输出格式的体积、SSIM 与动画的未测量标记，并对照 `baseline.json` 拦截超过 2% 的体积回退或 0.002 的画质回退。画质三档的阈值（0.98 / 0.92）按这组数据在质量 82 下的分布校准：真实截图与 logo 为 0.999–0.991，真实照片 0.994–0.987，合成照片与目标体积结果为 0.933–0.942。改动编码参数后用 `go test -run TestBenchmarkSet -v .` 查看对比表；有意改变取舍时用 `-update-benchmark` 重录基线，并在提交里说明原因。
 
@@ -93,7 +98,7 @@ bun run build        # 生成 build/ 下的应用包与安装包
 跨平台打包（MyGo 不依赖 cgo，可在 macOS 上交叉构建）：
 
 ```bash
-bunx mygo build -platform linux/amd64,windows/amd64
+GOFLAGS=-tags=wasm2go bunx mygo build -platform darwin/universal,linux/amd64,windows/amd64
 ```
 
 > Linux 运行需要系统 WebKitGTK，Windows 需要 WebView2（Windows 10/11 通常已预装）；MyGo 本身不依赖 cgo。
@@ -105,6 +110,9 @@ bunx mygo build -platform linux/amd64,windows/amd64
 - **`.github/workflows/ci.yml`**：push 到 `main` 或每个 pull request 时，跑 `tsc`、`go vet`、`go test -race` 并做一次 darwin/amd64 构建冒烟。
 - **`.github/workflows/release.yml`**：推送 `v*` tag（或在 Actions 页手动触发）时，在三个矩阵系统上分别构建 `darwin/universal`、`linux/amd64`、`windows/amd64`，上传构建产物为 artifact；tag 构建还会汇总所有产物创建一个 GitHub Release（草稿，自动生成发布说明），确认后发布即可。
 - **`.github/workflows/pages.yml`**：`site/` 有改动并 push 到 `main` 时（或在 Actions 页手动触发），把 `site/` 原样发布到 GitHub Pages（<https://kidultx.github.io/AnyPic/>）。官网没有构建步骤；改介绍视频时改 `site/video/src/index.html` 的分镜，再按 `site/video/render.mjs` 开头的说明重新生成。
+
+CI 与 Release 的 Go 检查和构建都使用 `wasm2go`；构建后检查二进制的标签和
+链接依赖，macOS universal 的两种架构分别检查，遗漏标签或链接 wazero 就失败。
 
 发一个新版本的流程：
 
@@ -180,7 +188,7 @@ site/video/        介绍视频成品，及生成它的分镜（src/）与脚本
 - [MyGo](https://github.com/egoist/mygo) — MIT
 - [disintegration/imaging](https://github.com/disintegration/imaging) — MIT
 - [gen2brain/webp](https://github.com/gen2brain/webp) — BSD-3-Clause，内含 [libwebp](https://chromium.googlesource.com/webm/libwebp)（BSD-3-Clause）
-- [gen2brain/heic](https://github.com/gen2brain/heic) — MIT；内嵌纯 Rust HEIC 解码器的 WASM，经 [wazero](https://github.com/tetratelabs/wazero)（Apache-2.0）运行
+- [gen2brain/heic](https://github.com/gen2brain/heic) — MIT；纯 Rust HEIC 解码器的 WASM 经 [wasm2go](https://github.com/ncruces/wasm2go) 转译为纯 Go，随应用编译
 - [gen2brain/h265](https://github.com/gen2brain/h265) — MIT；用于透明 HEIC 的纯 Go 解码，保留上游解码器署名
 - [golang.org/x/image](https://pkg.go.dev/golang.org/x/image) — BSD-3-Clause
 - [kbinani/screenshot](https://github.com/kbinani/screenshot) — MIT（Copyright (c) 2016 kbinani；Windows 截图浮层的 GDI 抓屏改编自其 windows.go，许可全文见 [LICENSE-kbinani-screenshot.txt](LICENSE-kbinani-screenshot.txt)）
