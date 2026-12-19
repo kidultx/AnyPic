@@ -8,6 +8,10 @@ on:
 jobs:
   check:
     runs-on: macos-latest
+    # HEIC's embedded decoder must use compiled Go: wazero's JIT is killed
+    # by macOS hardened runtime (#51). Apply to checks and builds alike.
+    env:
+      GOFLAGS: -tags=wasm2go
     steps:
       - uses: actions/checkout@v6
 
@@ -44,3 +48,6 @@ jobs:
 
       - name: Build (sanity)
         run: bunx mygo build -platform darwin/amd64
+
+      - name: Verify HEIC build backend
+        run: go run ./tools/check-heic-build build/darwin-amd64/AnyPic.app/Contents/MacOS/AnyPic

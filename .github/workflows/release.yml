@@ -32,6 +32,10 @@ jobs:
             files: |
               *Setup*.exe
     runs-on: ${{ matrix.os }}
+    # Keep the same HEIC backend on every platform, including Go checks.
+    # wasm2go avoids JIT executable pages under macOS hardened runtime (#51).
+    env:
+      GOFLAGS: -tags=wasm2go
     steps:
       - uses: actions/checkout@v6
 
@@ -70,6 +74,10 @@ jobs:
         if: runner.os == 'macOS'
         run: bunx mygo build -platform darwin/universal
 
+      - name: Verify HEIC build backend (macOS, both architectures)
+        if: runner.os == 'macOS'
+        run: go run ./tools/check-heic-build build/darwin-universal/AnyPic.app/Contents/MacOS/AnyPic
+
       - name: Verify macOS signature
         if: runner.os == 'macOS'
         run: |
@@ -85,9 +93,17 @@ jobs:
         if: runner.os == 'Linux'
         run: bunx mygo build -platform linux/amd64
 
+      - name: Verify HEIC build backend (Linux)
+        if: runner.os == 'Linux'
+        run: go run ./tools/check-heic-build build/linux-amd64/anypic
+
       - name: Build (Windows)
         if: runner.os == 'Windows'
         run: bunx mygo build -platform windows/amd64
+
+      - name: Verify HEIC build backend (Windows)
+        if: runner.os == 'Windows'
+        run: go run ./tools/check-heic-build build/windows-amd64/AnyPic.exe
 
       - name: Collect artifacts
         shell: bash

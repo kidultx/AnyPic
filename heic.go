@@ -62,7 +62,7 @@ func decodeHEIC(f *os.File) (image.Image, error) {
 	if meta.alpha {
 		// heic v0.7.2's WASM corrupts the auxiliary monochrome alpha plane
 		// (#51's ImageIO-verified fixture). Keep this exception local to
-		// HEICs with alpha; ordinary photos retain libheif/WASM decoding.
+		// HEICs with alpha; ordinary photos retain libheif/wasm2go decoding.
 		img, err = alphaheic.Decode(f, alphaheic.Options{AutoRotate: true, Threads: 1})
 	} else {
 		img, err = heic.Decode(f)
