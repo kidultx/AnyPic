@@ -32,10 +32,6 @@ jobs:
             files: |
               *Setup*.exe
     runs-on: ${{ matrix.os }}
-    # Keep the same HEIC backend on every platform, including Go checks.
-    # wasm2go avoids JIT executable pages under macOS hardened runtime (#51).
-    env:
-      GOFLAGS: -tags=wasm2go
     steps:
       - uses: actions/checkout@v6
 

@@ -1,10 +1,12 @@
 // check-heic-build verifies the linked HEIC backend of packaged executables.
 // Inspect every Mach-O slice: go version -m alone only reports one architecture
-// of a universal macOS binary. Build tags must not silently regress to wazero,
-// whose JIT pages are killed by macOS hardened runtime (#51).
+// of a universal macOS binary. HEIC must use the h265 pure-Go decoder (#54),
+// without the archived heic library or wazero JIT that crashed under hardened
+// runtime (#51), and builds must remain free of cgo.
 package main
 
 import (
+	"bytes"
 	"debug/buildinfo"
 	"debug/macho"
 	"encoding/binary"
@@ -12,7 +14,6 @@ import (
 	"io"
 	"os"
 	"runtime/debug"
-	"slices"
 	"strings"
 )
 
@@ -63,35 +64,71 @@ func checkImage(path string, r io.ReaderAt) error {
 	if err := checkBuildInfo(info); err != nil {
 		return err
 	}
+	linked, err := containsHEICPackage(r)
+	if err != nil {
+		return err
+	}
+	if !linked {
+		return fmt.Errorf("github.com/gen2brain/h265/heic package is not linked")
+	}
 	settings := map[string]string{}
 	for _, setting := range info.Settings {
 		settings[setting.Key] = setting.Value
 	}
-	fmt.Printf("%s: %s/%s tags=%s; HEIC linked, wazero absent\n", path, settings["GOOS"], settings["GOARCH"], settings["-tags"])
+	fmt.Printf("%s: %s/%s CGO_ENABLED=0; h265/heic linked, archived heic and wazero absent\n", path, settings["GOOS"], settings["GOARCH"])
 	return nil
 }
 
 func checkBuildInfo(info *debug.BuildInfo) error {
-	var tags []string
+	cgo := ""
 	for _, setting := range info.Settings {
-		if setting.Key == "-tags" {
-			tags = strings.Fields(strings.ReplaceAll(setting.Value, ",", " "))
+		if setting.Key == "CGO_ENABLED" {
+			cgo = setting.Value
 		}
 	}
-	if !slices.Contains(tags, "wasm2go") {
-		return fmt.Errorf("missing wasm2go build tag (got %v)", tags)
+	if cgo != "0" {
+		return fmt.Errorf("CGO_ENABLED must be 0 (got %q)", cgo)
 	}
-	heicLinked := false
+	h265Linked := false
 	for _, dep := range info.Deps {
+		if dep.Path == "github.com/gen2brain/h265" {
+			h265Linked = true
+		}
 		if dep.Path == "github.com/gen2brain/heic" {
-			heicLinked = true
+			return fmt.Errorf("archived github.com/gen2brain/heic is linked")
 		}
 		if dep.Path == "github.com/tetratelabs/wazero" || strings.HasPrefix(dep.Path, "github.com/tetratelabs/wazero/") {
 			return fmt.Errorf("wazero is linked; HEIC must not use JIT executable pages")
 		}
 	}
-	if !heicLinked {
-		return fmt.Errorf("HEIC dependency missing; expected an AnyPic executable")
+	if !h265Linked {
+		return fmt.Errorf("h265 dependency missing; expected an AnyPic executable")
 	}
 	return nil
+}
+
+// Build info lists modules, not packages. Go retains package-qualified symbol
+// names even in MyGo's stripped executables, so require the HEIC package too,
+// not merely the lower-level HEVC decoder from the same module.
+func containsHEICPackage(r io.ReaderAt) (bool, error) {
+	prefix := []byte("github.com/gen2brain/h265/heic.")
+	buf := make([]byte, 64<<10)
+	var offset int64
+	carry := 0
+	for {
+		n, err := r.ReadAt(buf[carry:], offset)
+		if bytes.Contains(buf[:carry+n], prefix) {
+			return true, nil
+		}
+		if err == io.EOF {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		offset += int64(n)
+		end := carry + n
+		carry = min(len(prefix)-1, end)
+		copy(buf, buf[end-carry:end])
+	}
 }

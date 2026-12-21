@@ -8,10 +8,6 @@ on:
 jobs:
   check:
     runs-on: macos-latest
-    # HEIC's embedded decoder must use compiled Go: wazero's JIT is killed
-    # by macOS hardened runtime (#51). Apply to checks and builds alike.
-    env:
-      GOFLAGS: -tags=wasm2go
     steps:
       - uses: actions/checkout@v6
 
