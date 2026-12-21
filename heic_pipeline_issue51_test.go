@@ -10,7 +10,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/gen2brain/heic"
+	"github.com/gen2brain/h265/heic"
 )
 
 func TestIssue51HEICQueueCompressPreviewExport(t *testing.T) {
@@ -235,22 +235,25 @@ func BenchmarkIssue51HEIC12MP(b *testing.B) {
 	if err != nil {
 		b.Fatal(err)
 	}
-	backend := "libheif"
-	if err := heic.Dynamic(); err != nil {
-		backend = "embedded"
-		b.Logf("libheif unavailable: %v", err)
-	}
-	b.Logf("backend=%s GOFLAGS=%q input=%d bytes 3024x4032 pixels; no race instrumentation", backend, os.Getenv("GOFLAGS"), len(data))
-	// Initialize and warm the pooled decoder outside the timed iterations.
-	if _, err := heic.Decode(bytes.NewReader(data)); err != nil {
-		b.Fatal(err)
-	}
-	b.ReportAllocs()
-	b.ResetTimer()
-	for b.Loop() {
-		img, err := heic.Decode(bytes.NewReader(data))
-		if err != nil || img.Bounds().Dx() != 3024 || img.Bounds().Dy() != 4032 {
-			b.Fatalf("12MP decode failed: %v", err)
-		}
+	for _, tc := range []struct {
+		name    string
+		threads int
+	}{{"single-thread", 1}, {"default-threads", 0}} {
+		b.Run(tc.name, func(b *testing.B) {
+			opts := heic.Options{AutoRotate: true, Threads: tc.threads}
+			b.Logf("backend=h265 pure Go threads=%d input=%d bytes 3024x4032 pixels; no race instrumentation", tc.threads, len(data))
+			// Warm outside the timed iterations. The input is already in memory.
+			if _, err := heic.Decode(bytes.NewReader(data), opts); err != nil {
+				b.Fatal(err)
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				img, err := heic.Decode(bytes.NewReader(data), opts)
+				if err != nil || img.Bounds().Dx() != 3024 || img.Bounds().Dy() != 4032 {
+					b.Fatalf("12MP decode failed: %v", err)
+				}
+			}
+		})
 	}
 }

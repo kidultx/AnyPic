@@ -10,7 +10,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/gen2brain/heic"
+	"github.com/gen2brain/h265/heic"
 )
 
 // The reporter supplied no image. These fixtures contain actual HEVC image

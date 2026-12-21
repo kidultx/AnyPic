@@ -10,8 +10,6 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
-
-	"github.com/gen2brain/heic"
 )
 
 // #51's HEIC decoder worked in unsigned development tests but killed v0.1.20
@@ -22,12 +20,12 @@ import (
 func TestIssue51HardenedRuntimeHEIC(t *testing.T) {
 	const childEnv = "ANYPIC_HEIC_HARDENED_TEST_CHILD"
 	if os.Getenv(childEnv) == "1" {
-		// Exercise the embedded backend even on Macs with libheif installed.
-		// No parallel tests run in this child; set this before any decoding.
-		heic.ForceWasmMode = true
+		// The single h265 backend is pure Go on every platform (#54); still
+		// exercise it in a real hardened runtime process to preserve #51.
 		t.Run("JPEGThenHEICInWatchedFolder", issue51HardenedWatch)
 		t.Run("12MPPortrait", TestIssue51HEIC12MPRealPortrait)
 		t.Run("QueuePreviewExport", TestIssue51HEICQueueCompressPreviewExport)
+		t.Run("AuxiliaryAlpha", TestIssue51TransparentHEICKeepsActualAlpha)
 		return
 	}
 

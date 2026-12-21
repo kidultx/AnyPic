@@ -10,8 +10,7 @@ import (
 	"strings"
 
 	"github.com/disintegration/imaging"
-	alphaheic "github.com/gen2brain/h265/heic"
-	"github.com/gen2brain/heic"
+	"github.com/gen2brain/h265/heic"
 )
 
 func isHEICPath(path string) bool {
@@ -57,20 +56,14 @@ func decodeHEIC(f *os.File) (image.Image, error) {
 	if _, err := f.Seek(0, io.SeekStart); err != nil {
 		return nil, fmt.Errorf("HEIC: %w", err)
 	}
-	var img image.Image
-	var err error
-	if meta.alpha {
-		// heic v0.7.2's WASM corrupts the auxiliary monochrome alpha plane
-		// (#51's ImageIO-verified fixture). Keep this exception local to
-		// HEICs with alpha; ordinary photos retain libheif/wasm2go decoding.
-		img, err = alphaheic.Decode(f, alphaheic.Options{AutoRotate: true, Threads: 1})
-	} else {
-		img, err = heic.Decode(f)
-	}
+	// h265 defaults AutoRotate to false. Apply the container transforms for
+	// both ordinary photos and auxiliary alpha; the queue already runs up to
+	// three images concurrently, so each decoder stays on one thread (#54).
+	img, err := heic.Decode(f, heic.Options{AutoRotate: true, Threads: 1})
 	if err != nil {
 		return nil, fmt.Errorf("HEIC: %w", err)
 	}
-	// Both backends apply HEIF irot/imir themselves, but ignore an EXIF-only
+	// The decoder applies HEIF irot/imir, but ignores an EXIF-only
 	// orientation. Container transforms take precedence; never rotate twice.
 	if !meta.transformed {
 		img = orientHEICImage(img, heicEXIFOrientation(meta.exif))
@@ -79,6 +72,42 @@ func decodeHEIC(f *os.File) (image.Image, error) {
 }
 
 func orientHEICImage(img image.Image, orientation int) image.Image {
+	if src, ok := img.(*image.NRGBA64); ok && orientation >= 2 && orientation <= 8 {
+		// imaging's transforms return 8-bit NRGBA. Preserve all eight bytes of
+		// high-bit-depth HEIC pixels, including transparent RGB, instead (#54).
+		b := src.Bounds()
+		w, h := b.Dx(), b.Dy()
+		dw, dh := w, h
+		if orientation >= 5 {
+			dw, dh = h, w
+		}
+		dst := image.NewNRGBA64(image.Rect(0, 0, dw, dh))
+		for y := range h {
+			for x := range w {
+				dx, dy := x, y
+				switch orientation {
+				case 2:
+					dx = w - 1 - x
+				case 3:
+					dx, dy = w-1-x, h-1-y
+				case 4:
+					dy = h - 1 - y
+				case 5:
+					dx, dy = y, x
+				case 6:
+					dx, dy = h-1-y, x
+				case 7:
+					dx, dy = h-1-y, w-1-x
+				case 8:
+					dx, dy = y, w-1-x
+				}
+				from := src.PixOffset(b.Min.X+x, b.Min.Y+y)
+				to := dst.PixOffset(dx, dy)
+				copy(dst.Pix[to:to+8], src.Pix[from:from+8])
+			}
+		}
+		return dst
+	}
 	switch orientation {
 	case 2:
 		return imaging.FlipH(img)
@@ -111,7 +140,10 @@ func decodeImageConfig(f *os.File) (image.Config, string, error) {
 			return image.Config{}, "heic", err
 		}
 		cfg, err := heic.DecodeConfig(f)
-		if !meta.transformed && heicEXIFOrientation(meta.exif) >= 5 {
+		// h265 reports storage dimensions. A 90°/270° container rotation swaps
+		// them; a mirror or 180° rotation does not. EXIF applies only when the
+		// container has no non-identity transform, as in decodeHEIC (#54).
+		if meta.rotation&1 != 0 || !meta.transformed && heicEXIFOrientation(meta.exif) >= 5 {
 			cfg.Width, cfg.Height = cfg.Height, cfg.Width
 		}
 		return cfg, "heic", err

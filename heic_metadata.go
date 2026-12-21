@@ -13,8 +13,8 @@ const heicMaxMetadata = 16 << 20
 type heicMetadata struct {
 	sourceMetadata
 	transformed bool // primary image has a non-identity irot or an imir
+	rotation    byte // primary irot, in anti-clockwise quarter turns (0–3)
 	sequence    bool
-	alpha       bool // an alpha auxiliary image needs the reliable Go decoder
 	protected   bool
 }
 
@@ -171,18 +171,6 @@ func readHEICMetadata(f *os.File) heicMetadata {
 			ipco, _ = heicBoxes(box.data)
 		}
 	}
-	for _, property := range ipco {
-		if property.typ != "auxC" || len(property.data) < 4 {
-			continue
-		}
-		aux := property.data[4:] // auxC is a FullBox, then a zero-terminated URN
-		if end := bytes.IndexByte(aux, 0); end >= 0 {
-			switch string(aux[:end]) {
-			case "urn:mpeg:hevc:2015:auxid:1", "urn:mpeg:mpegB:cicp:systems:auxiliary:alpha":
-				result.alpha = true
-			}
-		}
-	}
 	for _, box := range properties {
 		if box.typ != "ipma" {
 			continue
@@ -195,7 +183,10 @@ func readHEICMetadata(f *os.File) heicMetadata {
 			property := ipco[index-1]
 			switch property.typ {
 			case "irot":
-				result.transformed = result.transformed || len(property.data) == 1 && property.data[0]&3 != 0
+				if len(property.data) == 1 {
+					result.rotation = property.data[0] & 3
+					result.transformed = result.transformed || result.rotation != 0
+				}
 			case "imir":
 				result.transformed = result.transformed || len(property.data) == 1
 			case "colr":
