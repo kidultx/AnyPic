@@ -92,8 +92,8 @@ TypeScript 前端）。产品定位、功能与下载见 [README.md](README.md)�
 
 ```sh
 bun run typecheck       # tsc --noEmit
-GOFLAGS=-tags=wasm2go go vet ./...
-GOFLAGS=-tags=wasm2go go test -race ./... # 全量跑；与发布包的 HEIC 后端一致
+go vet ./...
+go test -race -count=1 -timeout 25m ./... # 全量跑；HEIC 使用 h265 纯 Go 后端
 ```
 
 - 测试一律用 `t.TempDir()`，不读写真实的 `settings.json`、用户图片目录
