@@ -1,0 +1,2600 @@
+//! AnyPic v2 (M3): the smallest useful batch image compressor on Rust + CPUI.
+//!
+//! - Queue: add via the file dialog, by dropping files / folders onto the window, by pasting an
+//!   image from the clipboard (⌘V), or by taking a screenshot (「截图」 button or the global hot
+//!   key ⌥⌘S). JPEG / PNG, up to 500 per batch, de-duplicated.
+//! - Settings: output format (Auto / JPG / PNG; WebP is shown disabled, not supported),
+//!   long-edge downscale (Lanczos), target size (500 KB / 1 MB / 2 MB). There is no quality
+//!   knob: JPEG quality is chosen per image — the lowest quality whose output still measures
+//!   SSIM >= 0.98 against the encoder input (and lower still only when a target size cannot be
+//!   met otherwise).
+//! - Compression runs on a background thread and reports each image as it finishes; the UI stays
+//!   responsive. Rows update in place: `→ new size · saved %`, or badges such as 「未压小」.
+//! - Export: the primary button turns into 「导出」 once every image is processed. Files are
+//!   written next to the originals as `name-anypic.ext`, or into a chosen folder, without
+//!   clobbering unrelated files.
+//! - Clipboard: 「复制」 on a finished row puts the compressed result on the system clipboard as
+//!   PNG (PNG results as-is, JPEG results re-encoded). ⌘V saves the clipboard image to
+//!   `~/Pictures/AnyPic/paste-YYYYMMDD-HHMMSS.png` and queues it.
+//! - Screenshot: hides the main window, captures the main display with `screencapture`, shows a
+//!   borderless overlay (raised above the menu bar and Dock) with the frozen picture, and lets
+//!   the user drag a rectangle: everything outside dims, a white frame and a live pixel-size
+//!   pill follow the drag. Release saves `~/Pictures/AnyPic/shot-YYYYMMDD-HHMMSS.png` and queues
+//!   it; Esc or a right click cancels.
+//! - Thumbnails: every queue row shows a 64 × 48 thumbnail of the original picture, so a
+//!   screenshot can be recognised in the list. Decoding and scaling run on background workers;
+//!   the row shows a plain tile until the bitmap (128 × 96) arrives, and a file icon when the
+//!   file is not a readable image. Compressing and exporting leave the thumbnail unchanged.
+//! - Two switches in the settings card, saved between runs in `settings.json` (see `prefs`):
+//!   「启用截图快捷键」 (default on) holds the system-wide hot key ⌥⌘S; off means nothing is
+//!   registered and the 「截图」 button is the only way in. 「截图后复制到剪贴板」 (default on)
+//!   puts each saved screenshot on the clipboard as PNG, through the same path as 「复制」.
+
+mod capture;
+mod clipboard;
+mod compress;
+mod paths;
+mod prefs;
+mod queue;
+mod selection;
+mod ssim;
+mod thumb;
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::time::Duration;
+
+use cpui::{
+    App, AppControl, Bitmap, ClipboardImage, Color, CursorIcon, FileDialog, Font, Frame, IconName,
+    Key, Options, Rect, Shortcut, Sizing, Ui, Waker, Window,
+};
+use cpui_desktop::{Event as ShortcutEvent, GlobalShortcuts};
+
+use compress::{Codec, CompressError, Output, OutputFormat, Settings};
+use prefs::Prefs;
+use selection::{LogicalRect, to_pixel_rect};
+
+const ADD_DIALOG: &str = "anypic-add-images";
+const EXPORT_DIR_DIALOG: &str = "anypic-export-folder";
+/// Bundle identifier (`Info.plist` CFBundleIdentifier); the system also knows global shortcuts
+/// by it.
+const APP_ID: &str = "com.anypic.desktop";
+/// The screenshot hot key, system-wide: ⌥⌘S on macOS (`mod` is Command on Apple platforms).
+const SHOT_SHORTCUT_TEXT: &str = "mod-alt-s";
+/// How long the main window gets to leave the screen before `screencapture` runs: `hide_window`
+/// takes effect at the end of the frame, and the window server needs a moment more.
+const HIDE_SETTLE: Duration = Duration::from_millis(180);
+/// `App::paint` tag for the overlay's screenshot and selection layer.
+const PAINT_OVERLAY: u32 = 1;
+/// Opacity of the dark mask outside the selection.
+const DIM_ALPHA: f32 = 0.45;
+/// Height of one queue row: the 48 pt thumbnail plus 8 pt above and below. The list is virtual
+/// and places its rows from this one number.
+const ROW_HEIGHT: f32 = 64.0;
+
+const FORMAT_OPTIONS: &[(OutputFormat, &str)] = &[
+    (OutputFormat::Auto, "自动"),
+    (OutputFormat::Jpg, "JPG"),
+    (OutputFormat::Png, "PNG"),
+    (OutputFormat::Webp, "WebP（暂不支持）"),
+];
+const RESIZE_OPTIONS: &[(u32, &str)] = &[
+    (0, "不缩放"),
+    (3840, "长边 3840"),
+    (2560, "长边 2560"),
+    (1920, "长边 1920"),
+    (1600, "长边 1600"),
+    (1280, "长边 1280"),
+    (800, "长边 800"),
+];
+/// `0` is off; the others are KiB so `1024` means 1 MB (1,048,576 bytes).
+const TARGET_OPTIONS: &[(u64, &str)] = &[(0, "关"), (500, "500 KB"), (1024, "1 MB"), (2048, "2 MB")];
+
+#[derive(Debug)]
+enum Status {
+    Pending,
+    Working,
+    Done(Arc<Output>),
+    Failed(String),
+}
+
+#[derive(Debug)]
+enum Exported {
+    No,
+    Yes(PathBuf),
+    Failed(String),
+}
+
+/// A row's thumbnail. Made once on a worker thread and kept in the item: the UI never decodes
+/// an image while drawing.
+enum Thumb {
+    /// Decoding is queued or running: the row shows a plain tile.
+    Pending,
+    /// The finished 128 × 96 rounded bitmap of the original picture.
+    Ready(Bitmap),
+    /// The file could not be decoded as an image: the row shows a file icon.
+    Failed,
+}
+
+struct Item {
+    /// Unique for the app's lifetime, so a late thumbnail result finds its row or no row.
+    id: u64,
+    path: PathBuf,
+    name: String,
+    original_bytes: u64,
+    status: Status,
+    exported: Exported,
+    thumb: Thumb,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum DestKind {
+    Beside,
+    Folder,
+}
+
+enum Notice {
+    Info(String),
+    Warn(String),
+}
+
+struct JobDone {
+    index: usize,
+    result: Result<Output, CompressError>,
+}
+
+struct ExportDone {
+    index: usize,
+    result: Result<PathBuf, String>,
+}
+
+/// A finished background PNG encode for 「复制」.
+struct CopyDone {
+    result: Result<ClipboardImage, String>,
+    original_bytes: u64,
+    output_bytes: u64,
+}
+
+fn overlay_window() -> Window {
+    Window::named("anypic-overlay")
+}
+
+/// The display the overlay covers and the screenshot is taken from.
+#[derive(Clone, Copy)]
+struct TargetMonitor {
+    bounds: Rect,
+}
+
+impl TargetMonitor {
+    /// Main display first, matching `screencapture -D 1`; never assumes a single screen.
+    fn primary(ui: &Ui<'_>) -> Self {
+        let monitors = ui.monitors();
+        let monitor = monitors
+            .iter()
+            .find(|m| m.primary)
+            .copied()
+            // On macOS the main display owns the global origin (0, 0).
+            .or_else(|| {
+                monitors
+                    .iter()
+                    .find(|m| m.bounds.x == 0.0 && m.bounds.y == 0.0)
+                    .copied()
+            })
+            .or_else(|| ui.window_monitor());
+        match monitor {
+            Some(m) => TargetMonitor { bounds: m.bounds },
+            None => {
+                let (w, h) = ui.window_size();
+                TargetMonitor {
+                    bounds: Rect::new(0.0, 0.0, w.max(1.0), h.max(1.0)),
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Drag {
+    start: (f32, f32),
+    current: (f32, f32),
+}
+
+struct OverlayState {
+    capture: Bitmap,
+    target: TargetMonitor,
+    drag: Option<Drag>,
+    /// Set once the selection has been settled (saved, cancelled, …); any later input pass in the
+    /// same or following frames does nothing. CPUI may run several input passes per frame and
+    /// clears `pressed` / `released` between them, so settling must happen exactly once.
+    ended: bool,
+}
+
+/// Where the screenshot flow is.
+enum ShotPhase {
+    Idle,
+    /// Main window hidden, waiting for `screencapture`.
+    Capturing { target: TargetMonitor },
+    /// Full-screen overlay open with the frozen screenshot.
+    Overlay(OverlayState),
+}
+
+/// How one drag selection ended.
+enum OverlayEnd {
+    Saved(capture::SavedShot),
+    Cancelled,
+    TooSmall,
+    Failed(String),
+}
+
+enum Stage {
+    Idle,
+    Compressing {
+        rx: Receiver<JobDone>,
+        total: usize,
+        remaining: usize,
+    },
+    Done,
+    Exporting {
+        rx: Receiver<ExportDone>,
+        total: usize,
+        remaining: usize,
+        destination: String,
+    },
+    Exported,
+}
+
+/// The system side of the global screenshot hot key: CPUI Desktop's `GlobalShortcuts` in the
+/// app, a stand-in in tests so the on/off switch can be checked without the system.
+trait HotKey {
+    /// Requests a wake whenever the hot key is pressed.
+    fn wake_with(&self, waker: Waker);
+    /// What happened to the hot key since the last call, oldest first.
+    fn events(&self) -> Vec<ShortcutEvent>;
+    /// Gives the hot key back to the system.
+    fn unregister(&self, shortcut: Shortcut);
+}
+
+impl HotKey for GlobalShortcuts {
+    fn wake_with(&self, waker: Waker) {
+        GlobalShortcuts::wake_with(self, waker);
+    }
+
+    fn events(&self) -> Vec<ShortcutEvent> {
+        GlobalShortcuts::events(self).collect()
+    }
+
+    fn unregister(&self, shortcut: Shortcut) {
+        GlobalShortcuts::unregister(self, shortcut);
+    }
+}
+
+/// Asks the system for the global screenshot hot key. `Err` carries the warning to show; the
+/// switch then goes back off. On macOS this must run on the main thread (Carbon hot keys).
+fn open_shot_shortcut(shortcut: Shortcut) -> Result<Box<dyn HotKey>, Notice> {
+    let shortcuts = GlobalShortcuts::new(APP_ID).map_err(|error| {
+        eprintln!("[anypic] global shortcuts unavailable: {error}");
+        Notice::Warn(format!("全局快捷键不可用（{error}），请用「截图」按钮。"))
+    })?;
+    shortcuts.register(shortcut, "AnyPic 截图").map_err(|error| {
+        eprintln!("[anypic] register {shortcut}: {error}");
+        Notice::Warn(format!(
+            "全局快捷键 {shortcut} 注册失败（{error}），请用「截图」按钮。"
+        ))
+    })?;
+    Ok(Box::new(shortcuts))
+}
+
+struct AnyPicApp {
+    items: Vec<Item>,
+    // Settings controls' backing state (selects work on plain integers).
+    format: OutputFormat,
+    resize_edge: u32,
+    target_kib: u64,
+    /// Snapshot of `settings()` last frame; a difference means the user changed a control and
+    /// existing results are stale.
+    last_settings: Settings,
+    dest_kind: DestKind,
+    dest_folder: Option<PathBuf>,
+    stage: Stage,
+    notice: Option<Notice>,
+    /// 「启用截图快捷键」: hold the system-wide hot key (⌥⌘S). Off means nothing is registered
+    /// with the system at all.
+    shot_shortcut_enabled: bool,
+    /// 「截图后复制到剪贴板」: put every saved screenshot on the clipboard as PNG.
+    shot_copy_to_clipboard: bool,
+    /// Where the two switches are saved (`settings.json`). `None` in tests and when the
+    /// environment names no home folder: nothing is read or written then.
+    prefs_path: Option<PathBuf>,
+    /// System-wide screenshot hot key, while the switch is on and the system let us register it.
+    shortcuts: Option<Box<dyn HotKey>>,
+    /// The screenshot shortcut (⌥⌘S), for the switch, tooltips and messages.
+    shot_shortcut: Shortcut,
+    /// Set by `update` when the hot key fired; the next main-window frame starts the capture,
+    /// exactly as the 「截图」 button does.
+    hotkey_pending: bool,
+    shot: ShotPhase,
+    /// Result channel of the capture worker while `shot` is `Capturing`.
+    shot_inbox: Option<Receiver<Result<capture::Capture, String>>>,
+    /// Set when the overlay closed itself (saved / cancelled); lets `update` tell that apart
+    /// from a system close such as Cmd+W.
+    overlay_finished: bool,
+    /// Whether the overlay's NSWindow was raised above the menu bar and Dock this time.
+    overlay_raised: bool,
+    /// Background PNG transcode for 「复制」; at most one runs at a time.
+    copy_rx: Option<Receiver<CopyDone>>,
+    /// PNG ready for `ui.copy_image`, handed over on the next main-window frame.
+    pending_copy: Option<ClipboardImage>,
+    /// Next item id (see [`Item::id`]).
+    next_id: u64,
+    /// Bumped by `clear_queue`: thumbnail jobs from before are then skipped undecoded.
+    thumb_epoch: Arc<AtomicU64>,
+    /// Thumbnail jobs not yet handed to the workers (see `pump_thumbnails`).
+    thumb_queue: Vec<(u64, PathBuf)>,
+    /// Background thumbnail decoders, started by the first job.
+    thumb_workers: Option<thumb::Pool>,
+}
+
+impl AnyPicApp {
+    fn new() -> Self {
+        let initial = Settings {
+            format: OutputFormat::Auto,
+            resize_long_edge: None,
+            target_bytes: None,
+        };
+        let shot_shortcut = Shortcut::parse(SHOT_SHORTCUT_TEXT).expect("valid default shortcut");
+        Self {
+            items: Vec::new(),
+            format: initial.format,
+            resize_edge: 0,
+            target_kib: 0,
+            last_settings: initial,
+            dest_kind: DestKind::Beside,
+            dest_folder: None,
+            stage: Stage::Idle,
+            notice: None,
+            shot_shortcut_enabled: true,
+            shot_copy_to_clipboard: true,
+            prefs_path: None,
+            shortcuts: None,
+            shot_shortcut,
+            hotkey_pending: false,
+            shot: ShotPhase::Idle,
+            shot_inbox: None,
+            overlay_finished: false,
+            overlay_raised: false,
+            copy_rx: None,
+            pending_copy: None,
+            next_id: 1,
+            thumb_epoch: Arc::new(AtomicU64::new(0)),
+            thumb_queue: Vec::new(),
+            thumb_workers: None,
+        }
+    }
+
+    /// An app that reads the two switches from `path` — a missing or damaged file gives the
+    /// defaults, both on — and saves them there from now on.
+    fn with_prefs(path: PathBuf) -> Self {
+        let saved = prefs::load(&path);
+        let mut app = Self::new();
+        app.prefs_path = Some(path);
+        app.shot_shortcut_enabled = saved.shot_shortcut;
+        app.shot_copy_to_clipboard = saved.shot_copy_to_clipboard;
+        app
+    }
+
+    /// The two switches as they are on screen.
+    fn prefs(&self) -> Prefs {
+        Prefs {
+            shot_shortcut: self.shot_shortcut_enabled,
+            shot_copy_to_clipboard: self.shot_copy_to_clipboard,
+        }
+    }
+
+    /// Writes the two switches to the settings file. A failure is shown in the window; the
+    /// switches themselves keep working for this run.
+    fn save_prefs(&mut self) {
+        let Some(path) = &self.prefs_path else {
+            return;
+        };
+        if let Err(error) = prefs::save(path, &self.prefs()) {
+            eprintln!("[anypic] save settings: {error}");
+            self.notice = Some(Notice::Warn(format!("设置保存失败：{error}")));
+        }
+    }
+
+    /// Brings the global hot key in line with the 「启用截图快捷键」 switch: registers it when
+    /// the switch is on and nothing is held yet, gives it back when the switch is off. When the
+    /// system refuses, the switch goes back off and the reason becomes the notice. `open` asks
+    /// the system for the hot key: `open_shot_shortcut` in the app, a recorder in tests.
+    fn apply_shot_shortcut(
+        &mut self,
+        open: impl FnOnce(Shortcut) -> Result<Box<dyn HotKey>, Notice>,
+    ) {
+        if !self.shot_shortcut_enabled {
+            self.release_shot_shortcut();
+            return;
+        }
+        if self.shortcuts.is_some() {
+            return;
+        }
+        match open(self.shot_shortcut) {
+            Ok(hot_key) => self.shortcuts = Some(hot_key),
+            Err(notice) => {
+                self.shot_shortcut_enabled = false;
+                self.notice = Some(notice);
+            }
+        }
+    }
+
+    /// The 「启用截图快捷键」 switch was clicked: the hot key follows the switch and the switch
+    /// is saved. A hot key that was just registered is handed the waker at once — `main_ui` is a
+    /// frame, and frames do not run `App::update`, where the hot key is normally given it;
+    /// without the waker a press would sit in the hot key's inbox with nothing waking the app
+    /// to read it.
+    fn shot_shortcut_switched(
+        &mut self,
+        open: impl FnOnce(Shortcut) -> Result<Box<dyn HotKey>, Notice>,
+        waker: Waker,
+    ) {
+        self.apply_shot_shortcut(open);
+        if let Some(shortcuts) = &self.shortcuts {
+            shortcuts.wake_with(waker);
+        }
+        self.save_prefs();
+    }
+
+    /// Stops holding the global hot key: the system gets the shortcut back and a press that
+    /// was waiting to start a capture is dropped.
+    fn release_shot_shortcut(&mut self) {
+        if let Some(shortcuts) = self.shortcuts.take() {
+            shortcuts.unregister(self.shot_shortcut);
+        }
+        self.hotkey_pending = false;
+    }
+
+    /// Compressing or exporting: inputs that would change the queue are refused.
+    fn busy(&self) -> bool {
+        matches!(
+            &self.stage,
+            Stage::Compressing { .. } | Stage::Exporting { .. }
+        )
+    }
+
+    fn settings(&self) -> Settings {
+        Settings {
+            format: self.format,
+            resize_long_edge: (self.resize_edge > 0).then_some(self.resize_edge),
+            target_bytes: (self.target_kib > 0).then_some(self.target_kib * 1024),
+        }
+    }
+
+    fn pending_count(&self) -> usize {
+        self.items
+            .iter()
+            .filter(|item| matches!(item.status, Status::Pending))
+            .count()
+    }
+
+    fn can_export(&self) -> bool {
+        let has_result = self.items.iter().any(|item| matches!(item.status, Status::Done(_)));
+        let has_destination = self.dest_kind == DestKind::Beside || self.dest_folder.is_some();
+        has_result && has_destination
+    }
+
+    /// Drains the file dialog results and dropped files for this frame.
+    fn take_inputs(&mut self, ui: &mut Ui<'_>, busy: bool) {
+        let dropped: Vec<PathBuf> = ui.dropped_files().to_vec();
+        if let Some(paths) = ui.file_dialog_result(ADD_DIALOG) {
+            let paths = paths.to_vec();
+            if !busy && !paths.is_empty() {
+                self.add_paths(&paths);
+            }
+        }
+        if let Some(paths) = ui.file_dialog_result(EXPORT_DIR_DIALOG) {
+            if let Some(dir) = paths.first() {
+                self.dest_folder = Some(dir.clone());
+            }
+        }
+        if !dropped.is_empty() {
+            if busy {
+                self.notice = Some(Notice::Warn("正在压缩 / 导出，完成后再添加新的图片。".to_owned()));
+            } else {
+                self.add_paths(&dropped);
+            }
+        }
+    }
+
+    fn add_paths(&mut self, paths: &[PathBuf]) -> queue::AddReport {
+        let existing: Vec<PathBuf> = self.items.iter().map(|item| item.path.clone()).collect();
+        let report = queue::collect_paths(paths, &existing, queue::MAX_BATCH);
+
+        for path in &report.added {
+            let original_bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.display().to_string());
+            let id = self.next_id;
+            self.next_id += 1;
+            self.items.push(Item {
+                id,
+                path: path.clone(),
+                name,
+                original_bytes,
+                status: Status::Pending,
+                exported: Exported::No,
+                thumb: Thumb::Pending,
+            });
+            // Every source (drop, dialog, paste, screenshot) ends up here, so every row gets a
+            // thumbnail: decoded on a worker thread from the next `update`.
+            self.thumb_queue.push((id, path.clone()));
+        }
+        if !report.added.is_empty() && matches!(self.stage, Stage::Done | Stage::Exported) {
+            // New pending rows exist again: the main button goes back to 「压缩」.
+            self.stage = Stage::Idle;
+        }
+
+        let mut parts: Vec<String> = Vec::new();
+        if !report.added.is_empty() {
+            parts.push(format!("已添加 {} 张", report.added.len()));
+        }
+        if report.skipped_duplicates > 0 {
+            parts.push(format!("跳过 {} 张重复", report.skipped_duplicates));
+        }
+        if report.skipped_unsupported > 0 {
+            parts.push(format!(
+                "忽略 {} 个不支持的文件（只支持 JPEG / PNG）",
+                report.skipped_unsupported
+            ));
+        }
+        if report.skipped_over_limit > 0 {
+            parts.push(format!(
+                "{} 张超出单批 {} 张上限，未加入",
+                report.skipped_over_limit,
+                queue::MAX_BATCH
+            ));
+        }
+        let skipped = report.skipped_unsupported + report.skipped_over_limit;
+        self.notice = if parts.is_empty() {
+            None
+        } else if skipped > 0 {
+            Some(Notice::Warn(parts.join(" · ")))
+        } else {
+            Some(Notice::Info(parts.join(" · ")))
+        };
+        report
+    }
+
+    /// ⌘V: save the clipboard image as `~/Pictures/AnyPic/paste-<stamp>.png` and queue it; a
+    /// clipboard without an image only says so.
+    fn paste_from_clipboard(&mut self, ui: &Ui<'_>) {
+        // The clipboard is read only on the user's paste action, as CPUI asks: reading it every
+        // frame is slow and can prompt on other platforms.
+        let Some(image) = ui.clipboard_image() else {
+            self.notice = Some(Notice::Info("剪贴板里没有图片".to_owned()));
+            return;
+        };
+        let (width, height) = image.size();
+        let saved = paths::pictures_dir()
+            .and_then(|dir| clipboard::save_pasted(image.png(), &dir, &paths::timestamp()));
+        match saved {
+            Ok(path) => {
+                let report = self.add_paths(&[path.clone()]);
+                if report.added.iter().any(|added| added == &path) {
+                    self.notice = Some(Notice::Info(format!(
+                        "已粘贴剪贴板图片 · {width} × {height} px → {}",
+                        paths::tilde(&path)
+                    )));
+                }
+            }
+            Err(error) => self.notice = Some(Notice::Warn(format!("粘贴失败：{error}"))),
+        }
+    }
+
+    /// 「复制」: encode the compressed result as PNG on a worker thread (JPEG results are decoded
+    /// and re-encoded; PNG results are already done), then hand it to `ui.copy_image` on the next
+    /// frame.
+    fn start_copy(&mut self, index: usize, waker: Waker) {
+        let Status::Done(output) = &self.items[index].status else {
+            return;
+        };
+        let output = Arc::clone(output);
+        let original_bytes = self.items[index].original_bytes;
+        let output_bytes = output.bytes.len() as u64;
+        let (tx, rx) = mpsc::channel();
+        self.copy_rx = Some(rx);
+        std::thread::spawn(move || {
+            let result = clipboard::clipboard_image(&output);
+            let _ = tx.send(CopyDone {
+                result,
+                original_bytes,
+                output_bytes,
+            });
+            waker.wake();
+        });
+    }
+
+    /// Applies a finished copy job (called from `App::update`).
+    fn drain_copy(&mut self) {
+        let Some(rx) = &self.copy_rx else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(done) => {
+                self.copy_rx = None;
+                match done.result {
+                    Ok(image) => {
+                        self.pending_copy = Some(image);
+                        self.notice = Some(Notice::Info(format!(
+                            "已复制压缩结果 · 原 {} → {}",
+                            format_bytes(done.original_bytes),
+                            format_bytes(done.output_bytes)
+                        )));
+                    }
+                    Err(error) => {
+                        self.notice = Some(Notice::Warn(format!("复制失败：{error}")))
+                    }
+                }
+            }
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) => {
+                self.copy_rx = None;
+                self.notice = Some(Notice::Warn("复制失败：编码线程意外退出".to_owned()));
+            }
+        }
+    }
+
+    /// 「截图后复制到剪贴板」: hands the saved screenshot's PNG to `ui.copy_image` on the next
+    /// main-window frame, the same way 「复制」 does. `None` when the switch is off — the
+    /// clipboard is not touched at all then. `Some(Err)` means the bytes were not a PNG the
+    /// clipboard accepts.
+    fn copy_screenshot(&mut self, png: Vec<u8>) -> Option<Result<(), String>> {
+        if !self.shot_copy_to_clipboard {
+            return None;
+        }
+        match ClipboardImage::from_png(png) {
+            Some(image) => {
+                self.pending_copy = Some(image);
+                Some(Ok(()))
+            }
+            None => {
+                eprintln!("[anypic] screenshot PNG rejected for the clipboard");
+                Some(Err("PNG 数据无效".to_owned()))
+            }
+        }
+    }
+
+    /// Header line under the title. It names the screenshot hot key only while the switch is on.
+    fn header_hint(&self) -> String {
+        let paste = Shortcut::command('v');
+        if self.shot_shortcut_enabled {
+            format!(
+                "拖入、粘贴（{paste}）或截图（{}）图片，压小一点再导出。支持 JPEG / PNG。",
+                self.shot_shortcut
+            )
+        } else {
+            format!("拖入、粘贴（{paste}）或截图图片，压小一点再导出。支持 JPEG / PNG。")
+        }
+    }
+
+    /// Hover text of the 「截图」 button: mentions the global hot key only while it is enabled.
+    fn shot_button_tooltip(&self) -> String {
+        if self.shot_shortcut_enabled {
+            format!("框选截图（全局快捷键 {}）", self.shot_shortcut)
+        } else {
+            "框选截图".to_owned()
+        }
+    }
+
+    /// Second line of the empty drop zone: names the screenshot hot key only while it is on.
+    fn empty_hint(&self) -> String {
+        let paste = Shortcut::command('v');
+        if self.shot_shortcut_enabled {
+            format!(
+                "或点右上角「添加图片…」 · 粘贴 {paste} · 截图 {} · 单批最多 {} 张",
+                self.shot_shortcut,
+                queue::MAX_BATCH
+            )
+        } else {
+            format!(
+                "或点右上角「添加图片…」 · 粘贴 {paste} · 点「截图」 · 单批最多 {} 张",
+                queue::MAX_BATCH
+            )
+        }
+    }
+
+    /// Hands queued thumbnail jobs to the background workers, starting them on first use.
+    /// Called from `App::update`, which has the waker the workers wake when a bitmap is ready.
+    fn pump_thumbnails(&mut self, waker: Waker) {
+        if self.thumb_queue.is_empty() {
+            return;
+        }
+        let epoch = Arc::clone(&self.thumb_epoch);
+        let pool = self
+            .thumb_workers
+            .get_or_insert_with(|| thumb::Pool::start(waker, epoch));
+        for (id, path) in std::mem::take(&mut self.thumb_queue) {
+            if !pool.submit(id, path) {
+                // No worker is left to take it: show the file icon rather than a tile forever.
+                if let Some(item) = self.items.iter_mut().find(|item| item.id == id) {
+                    item.thumb = Thumb::Failed;
+                }
+            }
+        }
+    }
+
+    /// Applies finished thumbnail decodes (called from `App::update` whenever a worker wakes us).
+    fn drain_thumbs(&mut self) {
+        let Some(pool) = &self.thumb_workers else {
+            return;
+        };
+        let mut done = Vec::new();
+        let mut gone = false;
+        loop {
+            match pool.try_recv() {
+                Ok(result) => done.push(result),
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    gone = true;
+                    break;
+                }
+            }
+        }
+        if gone {
+            // Every worker exited (bad files give `None`, not a panic): stop waiting on them and
+            // let the rows that still had a tile show the file icon.
+            self.thumb_workers = None;
+            for item in &mut self.items {
+                if matches!(item.thumb, Thumb::Pending) {
+                    item.thumb = Thumb::Failed;
+                }
+            }
+        }
+        for result in done {
+            let Some(item) = self.items.iter_mut().find(|item| item.id == result.id) else {
+                continue; // the row was cleared while its thumbnail decoded
+            };
+            item.thumb = match result.bitmap {
+                Some(bitmap) => Thumb::Ready(bitmap),
+                None => Thumb::Failed,
+            };
+        }
+    }
+
+    /// Starts a screenshot: hides the main window, lets a worker wait for it to leave the screen
+    /// and capture the main display, then opens the overlay. Shared by the 「截图」 button and
+    /// the global hot key.
+    fn start_capture(&mut self, ui: &mut Ui<'_>) {
+        if !matches!(self.shot, ShotPhase::Idle) || self.busy() {
+            return;
+        }
+        let target = TargetMonitor::primary(ui);
+        let (sender, receiver) = mpsc::channel();
+        let waker = ui.waker();
+        self.shot_inbox = Some(receiver);
+        self.shot = ShotPhase::Capturing { target };
+        self.notice = None;
+        // The hide is applied after this frame; the worker waits HIDE_SETTLE before capturing.
+        ui.hide_window();
+        eprintln!(
+            "[anypic] capture start: target bounds=({:.0},{:.0} {:.0}x{:.0})",
+            target.bounds.x, target.bounds.y, target.bounds.w, target.bounds.h
+        );
+        std::thread::spawn(move || {
+            let result = capture::capture_primary_display(HIDE_SETTLE);
+            let _ = sender.send(result);
+            waker.wake();
+        });
+    }
+
+    /// One frame of the overlay window: input state machine plus the custom paint area.
+    fn overlay_ui(&mut self, ui: &mut Ui<'_>) {
+        // CPUI's `always_on_top` maps to the floating level (3), which is below the menu bar (24)
+        // and Dock (20). One message to the native NSWindow raises the overlay above both.
+        if !self.overlay_raised {
+            self.overlay_raised = raise_overlay_window(ui);
+            if self.overlay_raised {
+                eprintln!("[anypic] overlay raised above menu bar and Dock");
+            }
+        }
+        let (mut window_w, mut window_h) = ui.window_size();
+        if window_w <= 0.0 || window_h <= 0.0 {
+            if let ShotPhase::Overlay(overlay) = &self.shot {
+                window_w = overlay.target.bounds.w;
+                window_h = overlay.target.bounds.h;
+            }
+        }
+        let input = ui.input();
+        let pointer = input.pointer;
+        let pressed = input.pressed;
+        let released = input.released;
+        let secondary = input.secondary;
+        let input_cancelled = input.cancel;
+        let escape = ui.key_pressed(Key::Escape);
+
+        // Fills the overlay window and asks for a frame on every pointer move (for the crosshair
+        // and the live size readout).
+        ui.custom_area(PAINT_OVERLAY, Sizing::FILL, Sizing::FILL)
+            .track_pointer();
+        ui.set_cursor(CursorIcon::Crosshair);
+
+        let mut end: Option<OverlayEnd> = None;
+        if let ShotPhase::Overlay(overlay) = &mut self.shot {
+            if !overlay.ended {
+                let clamp = |p: (f32, f32)| {
+                    (
+                        p.0.clamp(0.0, window_w.max(0.0)),
+                        p.1.clamp(0.0, window_h.max(0.0)),
+                    )
+                };
+                if escape || secondary || input_cancelled {
+                    end = Some(OverlayEnd::Cancelled);
+                } else {
+                    if pressed && let Some(p) = pointer {
+                        let p = clamp(p);
+                        overlay.drag = Some(Drag {
+                            start: p,
+                            current: p,
+                        });
+                    }
+                    if let Some(drag) = &mut overlay.drag {
+                        if let Some(p) = pointer {
+                            drag.current = clamp(p);
+                        }
+                        if released {
+                            let selection = LogicalRect::from_drag(
+                                drag.start,
+                                drag.current,
+                                (window_w, window_h),
+                            );
+                            if !selection.is_drag() {
+                                end = Some(OverlayEnd::TooSmall);
+                            } else {
+                                match to_pixel_rect(
+                                    selection,
+                                    (window_w, window_h),
+                                    overlay.capture.size(),
+                                ) {
+                                    Some(rect) => {
+                                        let stamp = paths::timestamp();
+                                        let saved = paths::pictures_dir().and_then(|dir| {
+                                            capture::save_crop(&overlay.capture, rect, &dir, &stamp)
+                                        });
+                                        end = Some(match saved {
+                                            Ok(saved) => OverlayEnd::Saved(saved),
+                                            Err(error) => OverlayEnd::Failed(error),
+                                        });
+                                    }
+                                    None => end = Some(OverlayEnd::TooSmall),
+                                }
+                            }
+                        }
+                    }
+                }
+                if end.is_some() {
+                    overlay.ended = true;
+                    overlay.drag = None;
+                }
+            }
+        }
+
+        if let Some(end) = end {
+            match end {
+                OverlayEnd::Saved(saved) => {
+                    eprintln!(
+                        "[anypic] saved {} ({}x{} px, {} bytes)",
+                        saved.path.display(),
+                        saved.width,
+                        saved.height,
+                        saved.png.len()
+                    );
+                    // 「截图后复制到剪贴板」: the PNG that was just written goes on the
+                    // clipboard, through the same `pending_copy` path as 「复制」.
+                    let copied = self.copy_screenshot(saved.png.clone());
+                    let report = self.add_paths(&[saved.path.clone()]);
+                    if report.added.iter().any(|added| added == &saved.path) {
+                        let name = saved
+                            .path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_default();
+                        self.notice = Some(saved_shot_notice(
+                            saved.width,
+                            saved.height,
+                            &name,
+                            copied.as_ref(),
+                        ));
+                    }
+                }
+                OverlayEnd::Cancelled => {
+                    eprintln!("[anypic] overlay cancelled");
+                    self.notice = Some(Notice::Info("已取消截图。".to_owned()));
+                }
+                OverlayEnd::TooSmall => {
+                    eprintln!("[anypic] selection too small; cancelled");
+                    self.notice = Some(Notice::Info("选区太小，已取消截图。".to_owned()));
+                }
+                OverlayEnd::Failed(error) => {
+                    eprintln!("[anypic] save failed: {error}");
+                    self.notice = Some(Notice::Warn(format!("保存截图失败：{error}")));
+                }
+            }
+            self.overlay_finished = true;
+            ui.close_window();
+        }
+    }
+
+    /// Custom paint for the overlay: the frozen screenshot, the dim mask outside the selection,
+    /// the frame around it, the live pixel-size pill and the hint pill.
+    fn paint_overlay(&self, frame: &mut Frame<'_>, rect: Rect) {
+        let ShotPhase::Overlay(overlay) = &self.shot else {
+            return;
+        };
+        let clip = frame.bounds();
+        let (image_w, image_h) = overlay.capture.size();
+
+        // Frozen screenshot, drawn 1:1 in physical pixels when image and window agree in scale.
+        frame.pixels_scaled(rect, image_w, image_h, overlay.capture.rgba(), clip);
+
+        let dim = Color {
+            r: 0.0,
+            g: 0.0,
+            b: 0.0,
+            a: DIM_ALPHA,
+        };
+        let selection = overlay
+            .drag
+            .map(|d| LogicalRect::from_drag(d.start, d.current, (rect.w, rect.h)));
+        let Some(sel) = selection.filter(|s| s.w > 0.0 && s.h > 0.0) else {
+            frame.rect(rect, dim);
+            draw_hint(frame, rect, "拖拽框选  ·  Esc / 右键取消");
+            return;
+        };
+
+        // Everything outside the selection is dimmed; inside stays at the original brightness.
+        let (x, y) = (rect.x + sel.x, rect.y + sel.y);
+        let (w, h) = (sel.w, sel.h);
+        frame.rect(Rect::new(rect.x, rect.y, rect.w, sel.y), dim);
+        frame.rect(Rect::new(rect.x, y + h, rect.w, rect.h - sel.y - h), dim);
+        frame.rect(Rect::new(rect.x, y, sel.x, h), dim);
+        frame.rect(Rect::new(x + w, y, rect.w - sel.x - w, h), dim);
+
+        // A 1 px dark halo under a 2 px white frame, so the edge reads on light and dark content.
+        let halo = Color {
+            r: 0.0,
+            g: 0.0,
+            b: 0.0,
+            a: 0.35,
+        };
+        let white = Color::hex(0xffffff);
+        frame.rect(Rect::new(x - 2.0, y - 2.0, w + 4.0, 1.0), halo);
+        frame.rect(Rect::new(x - 2.0, y + h + 1.0, w + 4.0, 1.0), halo);
+        frame.rect(Rect::new(x - 2.0, y - 2.0, 1.0, h + 4.0), halo);
+        frame.rect(Rect::new(x + w + 1.0, y - 2.0, 1.0, h + 4.0), halo);
+        let border = 2.0;
+        frame.rect(Rect::new(x - 1.0, y - 1.0, w + 2.0, border), white);
+        frame.rect(Rect::new(x - 1.0, y + h - 1.0, w + 2.0, border), white);
+        frame.rect(Rect::new(x - 1.0, y - 1.0, border, h + 2.0), white);
+        frame.rect(Rect::new(x + w - 1.0, y - 1.0, border, h + 2.0), white);
+
+        // The size label shows the PNG's physical pixel dimensions, i.e. exactly what is saved.
+        if let Some(pixels) = to_pixel_rect(sel, (rect.w, rect.h), (image_w, image_h)) {
+            let label = format!("{} × {}", pixels.w, pixels.h);
+            let font = Font::ui(13.0);
+            let (pill_w, pill_h) = pill_size(frame, &label, font);
+            let gap = 10.0;
+            let mut lx = x + w + gap;
+            let mut ly = y + h + gap;
+            if lx + pill_w > rect.x + rect.w - 8.0 {
+                lx = x + w - pill_w;
+            }
+            if lx < rect.x + 8.0 {
+                lx = x;
+            }
+            if ly + pill_h > rect.y + rect.h - 8.0 {
+                ly = y - pill_h - gap;
+            }
+            if ly < rect.y + 8.0 {
+                ly = y + gap;
+            }
+            let max_x = (rect.x + rect.w - pill_w - 8.0).max(rect.x + 8.0);
+            let max_y = (rect.y + rect.h - pill_h - 8.0).max(rect.y + 8.0);
+            lx = lx.clamp(rect.x + 8.0, max_x);
+            ly = ly.clamp(rect.y + 8.0, max_y);
+            draw_pill(frame, lx, ly, pill_w, pill_h, &label, font, clip);
+        }
+    }
+
+    /// Settings changed: every existing result is stale, so reset rows to pending (dropping the
+    /// compressed bytes) and put the main button back to 「压缩」.
+    fn on_settings_changed(&mut self) {
+        self.last_settings = self.settings();
+        for item in &mut self.items {
+            if !matches!(item.status, Status::Pending) {
+                item.status = Status::Pending;
+                item.exported = Exported::No;
+            }
+        }
+        if matches!(self.stage, Stage::Done | Stage::Exported) {
+            self.stage = Stage::Idle;
+            self.notice = None;
+        }
+    }
+
+    fn clear_queue(&mut self) {
+        self.items.clear();
+        // Queued and in-flight thumbnail decodes belong to rows that are gone now.
+        self.thumb_queue.clear();
+        self.thumb_epoch.fetch_add(1, Ordering::Relaxed);
+        self.stage = Stage::Idle;
+        self.notice = None;
+    }
+
+    fn start_compress(&mut self, waker: Waker) {
+        let jobs: Vec<(usize, PathBuf)> = self
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| !matches!(item.status, Status::Done(_) | Status::Working))
+            .map(|(index, item)| (index, item.path.clone()))
+            .collect();
+        if jobs.is_empty() {
+            return;
+        }
+        for (index, _) in &jobs {
+            self.items[*index].status = Status::Working;
+            self.items[*index].exported = Exported::No;
+        }
+        let settings = self.settings();
+        let total = jobs.len();
+        let (tx, rx) = mpsc::channel::<JobDone>();
+        std::thread::spawn(move || {
+            for (index, path) in jobs {
+                let result = compress::compress_file(&path, &settings);
+                if tx.send(JobDone { index, result }).is_err() {
+                    return;
+                }
+                waker.wake();
+            }
+        });
+        self.stage = Stage::Compressing {
+            rx,
+            total,
+            remaining: total,
+        };
+        self.notice = None;
+    }
+
+    fn start_export(&mut self, waker: Waker) {
+        let destination = match self.dest_kind {
+            DestKind::Beside => "原图旁（后缀 -anypic）".to_owned(),
+            DestKind::Folder => match &self.dest_folder {
+                Some(dir) => dir.display().to_string(),
+                None => return,
+            },
+        };
+        let mut jobs: Vec<(usize, PathBuf, String, Arc<Output>)> = Vec::new();
+        for (index, item) in self.items.iter().enumerate() {
+            let Status::Done(output) = &item.status else {
+                continue;
+            };
+            let dir = match self.dest_kind {
+                DestKind::Beside => item
+                    .path
+                    .parent()
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| PathBuf::from(".")),
+                DestKind::Folder => self.dest_folder.clone().expect("checked above"),
+            };
+            let file_name = queue::output_file_name(&item.path, output.codec.extension());
+            jobs.push((index, dir, file_name, Arc::clone(output)));
+        }
+        if jobs.is_empty() {
+            return;
+        }
+        for (index, ..) in &jobs {
+            self.items[*index].exported = Exported::No;
+        }
+        let total = jobs.len();
+        let (tx, rx) = mpsc::channel::<ExportDone>();
+        std::thread::spawn(move || {
+            for (index, dir, file_name, output) in jobs {
+                let result = queue::write_unique(&dir, &file_name, &output.bytes)
+                    .map_err(|e| format!("{}：{e}", dir.display()));
+                if tx.send(ExportDone { index, result }).is_err() {
+                    return;
+                }
+                waker.wake();
+            }
+        });
+        self.stage = Stage::Exporting {
+            rx,
+            total,
+            remaining: total,
+            destination,
+        };
+        self.notice = None;
+    }
+
+    /// Applies finished background work (called from `App::update` whenever the worker wakes us).
+    fn drain_workers(&mut self) {
+        let stage = std::mem::replace(&mut self.stage, Stage::Idle);
+        match stage {
+            Stage::Compressing {
+                rx,
+                total,
+                mut remaining,
+            } => {
+                let mut disconnected = false;
+                loop {
+                    match rx.try_recv() {
+                        Ok(done) => {
+                            remaining = remaining.saturating_sub(1);
+                            match done.result {
+                                Ok(output) => {
+                                    self.items[done.index].status = Status::Done(Arc::new(output))
+                                }
+                                Err(error) => {
+                                    self.items[done.index].status =
+                                        Status::Failed(error.to_string())
+                                }
+                            }
+                            if remaining == 0 {
+                                break;
+                            }
+                        }
+                        Err(TryRecvError::Empty) => break,
+                        Err(TryRecvError::Disconnected) => {
+                            disconnected = true;
+                            break;
+                        }
+                    }
+                }
+                if disconnected && remaining > 0 {
+                    for item in &mut self.items {
+                        if matches!(item.status, Status::Working) {
+                            item.status = Status::Failed("压缩线程意外退出".to_owned());
+                        }
+                    }
+                    remaining = 0;
+                }
+                self.stage = if remaining == 0 {
+                    Stage::Done
+                } else {
+                    Stage::Compressing {
+                        rx,
+                        total,
+                        remaining,
+                    }
+                };
+            }
+            Stage::Exporting {
+                rx,
+                total,
+                mut remaining,
+                destination,
+            } => {
+                let mut disconnected = false;
+                loop {
+                    match rx.try_recv() {
+                        Ok(done) => {
+                            remaining = remaining.saturating_sub(1);
+                            self.items[done.index].exported = match done.result {
+                                Ok(path) => Exported::Yes(path),
+                                Err(error) => Exported::Failed(error),
+                            };
+                            if remaining == 0 {
+                                break;
+                            }
+                        }
+                        Err(TryRecvError::Empty) => break,
+                        Err(TryRecvError::Disconnected) => {
+                            disconnected = true;
+                            break;
+                        }
+                    }
+                }
+                if disconnected && remaining > 0 {
+                    for item in &mut self.items {
+                        if matches!(item.status, Status::Done(_))
+                            && matches!(item.exported, Exported::No)
+                        {
+                            item.exported = Exported::Failed("导出线程意外退出".to_owned());
+                        }
+                    }
+                    remaining = 0;
+                }
+                if remaining == 0 {
+                    self.stage = Stage::Exported;
+                    let (mut ok, mut failed) = (0usize, 0usize);
+                    for item in &self.items {
+                        match item.exported {
+                            Exported::Yes(_) => ok += 1,
+                            Exported::Failed(_) => failed += 1,
+                            Exported::No => {}
+                        }
+                    }
+                    self.notice = Some(if failed == 0 {
+                        Notice::Info(format!("已导出 {ok} 张 → {destination}"))
+                    } else {
+                        Notice::Warn(format!("已导出 {ok} 张，{failed} 张失败 → {destination}"))
+                    });
+                } else {
+                    self.stage = Stage::Exporting {
+                        rx,
+                        total,
+                        remaining,
+                        destination,
+                    };
+                }
+            }
+            other => self.stage = other,
+        }
+    }
+
+    fn footer_summary(&self) -> String {
+        let n = self.items.len();
+        if n == 0 {
+            return format!("队列为空 · 单批最多 {} 张", queue::MAX_BATCH);
+        }
+        let total_orig: u64 = self.items.iter().map(|item| item.original_bytes).sum();
+        let done_count = self
+            .items
+            .iter()
+            .filter(|item| matches!(item.status, Status::Done(_)))
+            .count();
+        let failed_count = self
+            .items
+            .iter()
+            .filter(|item| matches!(item.status, Status::Failed(_)))
+            .count();
+        match &self.stage {
+            Stage::Idle => {
+                if done_count > 0 {
+                    format!(
+                        "共 {n} 张 · 原 {} · 已完成 {done_count} 张",
+                        format_bytes(total_orig)
+                    )
+                } else {
+                    format!("共 {n} 张 · 原 {}", format_bytes(total_orig))
+                }
+            }
+            Stage::Compressing {
+                total, remaining, ..
+            } => format!("压缩中 {}/{} · 共 {n} 张", total - remaining, total),
+            Stage::Done | Stage::Exporting { .. } | Stage::Exported => {
+                let (mut orig_done, mut out_done) = (0u64, 0u64);
+                for item in &self.items {
+                    if let Status::Done(output) = &item.status {
+                        orig_done += item.original_bytes;
+                        out_done += output.bytes.len() as u64;
+                    }
+                }
+                let mut parts = vec![
+                    format!("完成 {done_count}/{n} 张"),
+                    format!("{} → {}", format_bytes(orig_done), format_bytes(out_done)),
+                    format!("省 {}%", saved_percent(orig_done, out_done)),
+                ];
+                if failed_count > 0 {
+                    parts.push(format!("{failed_count} 张失败"));
+                }
+                match &self.stage {
+                    Stage::Exporting {
+                        total, remaining, ..
+                    } => parts.push(format!("导出中 {}/{}", total - remaining, total)),
+                    Stage::Exported => {
+                        let ok = self
+                            .items
+                            .iter()
+                            .filter(|item| matches!(item.exported, Exported::Yes(_)))
+                            .count();
+                        let bad = self
+                            .items
+                            .iter()
+                            .filter(|item| matches!(item.exported, Exported::Failed(_)))
+                            .count();
+                        parts.push(if bad == 0 {
+                            format!("已导出 {ok} 张")
+                        } else {
+                            format!("已导出 {ok} 张 · 导出失败 {bad} 张")
+                        });
+                    }
+                    _ => {}
+                }
+                parts.join(" · ")
+            }
+        }
+    }
+
+    fn main_ui(&mut self, ui: &mut Ui<'_>) {
+        let busy = self.busy();
+        self.take_inputs(ui, busy);
+
+        // A finished 「复制」 job, or a screenshot with 「截图后复制到剪贴板」 on: put its PNG
+        // on the system clipboard (written after this frame).
+        if let Some(image) = self.pending_copy.take() {
+            ui.copy_image(image);
+        }
+        // The global hot key fired in `update`: same path as the 「截图」 button.
+        if std::mem::take(&mut self.hotkey_pending) {
+            self.start_capture(ui);
+        }
+        // ⌘V: paste the clipboard image into the queue.
+        if ui.shortcut_pressed(Shortcut::command('v')) {
+            if busy {
+                self.notice =
+                    Some(Notice::Warn("正在压缩 / 导出，完成后再添加新的图片。".to_owned()));
+            } else {
+                self.paste_from_clipboard(ui);
+            }
+        }
+        // Rows added by this frame's drops, dialog, paste or screenshot get their thumbnail job
+        // now: a frame does not run `App::update` after it, so waiting for the next update would
+        // leave the placeholder up until something else woke the app.
+        self.pump_thumbnails(ui.waker());
+
+        ui.column().fill().p(20).gap(12).children(|ui| {
+            // Header: title on the left, screenshot + add buttons on the right.
+            ui.row().w_fill().items_center().justify_between().gap(12).children(|ui| {
+                ui.column().gap(2).children(|ui| {
+                    ui.heading("AnyPic");
+                    ui.text(self.header_hint()).text_sm().muted();
+                });
+                ui.row().gap(8).items_center().children(|ui| {
+                    let shooting = !matches!(self.shot, ShotPhase::Idle);
+                    if ui
+                        .button("截图")
+                        .outline()
+                        .disabled(busy || shooting)
+                        .tooltip(self.shot_button_tooltip())
+                        .clicked()
+                    {
+                        self.start_capture(ui);
+                    }
+                    if ui.button("添加图片…").outline().disabled(busy).clicked() {
+                        let dialog = FileDialog::open_files()
+                            .title("添加图片")
+                            .filter("图片 (JPEG / PNG)", &["jpg", "jpeg", "png"]);
+                        ui.show_file_dialog(ADD_DIALOG, dialog);
+                    }
+                });
+            });
+
+            // Settings card.
+            let border = ui.theme().border;
+            ui.card().children(|ui| {
+                ui.column().w_fill().gap(12).children(|ui| {
+                    ui.row().w_fill().gap(20).items_start().children(|ui| {
+                        ui.column().gap(6).children(|ui| {
+                            ui.text("输出格式").text_sm().muted();
+                            ui.select(&mut self.format, FORMAT_OPTIONS)
+                                .w(150)
+                                .disabled_options(&[OutputFormat::Webp])
+                                .disabled(busy);
+                        });
+                        ui.column().gap(6).children(|ui| {
+                            ui.text("缩放").text_sm().muted();
+                            ui.select(&mut self.resize_edge, RESIZE_OPTIONS)
+                                .w(140)
+                                .disabled(busy);
+                        });
+                        ui.column().gap(6).children(|ui| {
+                            ui.text("目标体积").text_sm().muted();
+                            ui.select(&mut self.target_kib, TARGET_OPTIONS)
+                                .w(120)
+                                .disabled(busy);
+                        });
+                    });
+
+                    ui.container(cpui::Style::default().w_fill().h(1).bg(border));
+
+                    ui.row().w_fill().gap(10).items_center().children(|ui| {
+                        ui.text("导出到").text_sm().muted();
+                        ui.segmented(&mut self.dest_kind).small().children(|group| {
+                            group.item(DestKind::Beside, "原图旁（文件名加 -anypic）");
+                            group.item(DestKind::Folder, "指定文件夹");
+                        });
+                        if self.dest_kind == DestKind::Folder {
+                            if ui
+                                .button("选择文件夹…")
+                                .outline()
+                                .small()
+                                .disabled(busy)
+                                .clicked()
+                            {
+                                let dialog =
+                                    FileDialog::open_folder().title("选择导出文件夹");
+                                ui.show_file_dialog(EXPORT_DIR_DIALOG, dialog);
+                            }
+                            match &self.dest_folder {
+                                Some(dir) => {
+                                    ui.text(dir.display()).text_sm().muted();
+                                }
+                                None => {
+                                    ui.text("尚未选择").text_sm().muted();
+                                }
+                            };
+                        }
+                    });
+
+                    ui.container(cpui::Style::default().w_fill().h(1).bg(border));
+
+                    // The two switches that are saved between runs (see `prefs`).
+                    ui.row().w_fill().gap(24).items_center().children(|ui| {
+                        ui.row().gap(8).items_center().children(|ui| {
+                            let shortcut = self.shot_shortcut;
+                            let shortcut_tip = if self.shot_shortcut_enabled {
+                                format!(
+                                    "在任何窗口按 {shortcut} 都能开始截图；关闭后不再注册全局快捷键"
+                                )
+                            } else {
+                                "已关闭：不注册全局快捷键，右上角「截图」按钮照常可用".to_owned()
+                            };
+                            let changed = ui
+                                .switch(&mut self.shot_shortcut_enabled, "启用截图快捷键")
+                                .tooltip(shortcut_tip)
+                                .changed();
+                            // The key the switch is about, right next to it.
+                            ui.text(format_args!("{shortcut}")).text_sm().muted();
+                            if changed {
+                                self.shot_shortcut_switched(open_shot_shortcut, ui.waker());
+                            }
+                        });
+                        if ui
+                            .switch(&mut self.shot_copy_to_clipboard, "截图后复制到剪贴板")
+                            .tooltip(
+                                "截图保存并加入队列后，把这张 PNG 放到系统剪贴板，可以直接粘贴",
+                            )
+                            .changed()
+                        {
+                            self.save_prefs();
+                        }
+                    });
+
+                    ui.text(format_hint(self.format)).text_sm().muted();
+                });
+            });
+
+            if self.settings() != self.last_settings {
+                self.on_settings_changed();
+            }
+
+            // Queue: empty drop zone, or the virtual list of rows.
+            let hovering = ui.files_hovering();
+            if self.items.is_empty() {
+                ui.column()
+                    .fill()
+                    .w_fill()
+                    .items_center()
+                    .justify_center()
+                    .gap(6)
+                    .rounded(10)
+                    .border(1, border)
+                    .border_dashed()
+                    .children(|ui| {
+                        if hovering {
+                            ui.text("松开鼠标，把图片 / 文件夹加入队列").font_medium();
+                        } else {
+                            ui.text("把图片或文件夹拖到这里").font_medium();
+                            ui.text(self.empty_hint()).text_sm().muted();
+                        }
+                    });
+            } else {
+                ui.card().fill().w_fill().children(|ui| {
+                    if hovering {
+                        ui.text("松开鼠标，把新文件加入队列").text_sm().muted();
+                    }
+                    let mut copy_index: Option<usize> = None;
+                    {
+                        let items = &self.items;
+                        ui.list(items.len()).row_height(ROW_HEIGHT).fill().show(|ui, index| {
+                            if item_row(ui, &items[index]) {
+                                copy_index = Some(index);
+                            }
+                        });
+                    }
+                    if let Some(index) = copy_index {
+                        let waker = ui.waker();
+                        self.start_copy(index, waker);
+                    }
+                });
+            }
+
+            if let Some(notice) = &self.notice {
+                match notice {
+                    Notice::Info(message) => {
+                        ui.text(message).text_sm().muted();
+                    }
+                    Notice::Warn(message) => {
+                        ui.alert(message).warning();
+                    }
+                }
+            }
+
+            if let Stage::Compressing {
+                total, remaining, ..
+            } = &self.stage
+            {
+                let fraction = (total - remaining) as f64 / (*total).max(1) as f64;
+                ui.progress(fraction);
+            }
+
+            // Footer: summary on the left, actions on the right.
+            let summary = self.footer_summary();
+            let pending = self.pending_count();
+            let can_export = self.can_export();
+            let has_items = !self.items.is_empty();
+            let is_idle = matches!(self.stage, Stage::Idle);
+            let is_ready = matches!(self.stage, Stage::Done | Stage::Exported);
+            let loading = busy;
+            let (label, enabled) = match &self.stage {
+                Stage::Idle => ("压缩", pending > 0),
+                Stage::Compressing { .. } => ("压缩中…", false),
+                Stage::Done | Stage::Exported => ("导出", can_export),
+                Stage::Exporting { .. } => ("导出中…", false),
+            };
+            ui.row().w_fill().items_center().justify_between().gap(12).children(|ui| {
+                ui.text(summary).text_sm().muted();
+                ui.row().gap(8).items_center().children(|ui| {
+                    if has_items && !busy && ui.button("清空").ghost().small().clicked() {
+                        self.clear_queue();
+                    }
+                    if ui
+                        .button(label)
+                        .primary()
+                        .large()
+                        .w(132)
+                        .disabled(!enabled)
+                        .loading(loading)
+                        .clicked()
+                    {
+                        let waker = ui.waker();
+                        if is_idle {
+                            self.start_compress(waker);
+                        } else if is_ready {
+                            self.start_export(waker);
+                        }
+                    }
+                });
+            });
+        });
+    }
+}
+
+impl App for AnyPicApp {
+    fn ui(&mut self, ui: &mut Ui<'_>) {
+        if ui.window() == overlay_window() {
+            self.overlay_ui(ui);
+        } else {
+            self.main_ui(ui);
+        }
+    }
+
+    fn paint(&mut self, tag: u32, frame: &mut Frame<'_>, rect: Rect) {
+        if tag == PAINT_OVERLAY {
+            self.paint_overlay(frame, rect);
+        }
+    }
+
+    fn update(&mut self, app: &mut AppControl<'_>) {
+        self.pump_thumbnails(app.waker());
+        self.drain_thumbs();
+        self.drain_workers();
+        self.drain_copy();
+
+        // Global screenshot hot key: remember the press, then let the next main-window frame run
+        // the same `start_capture` as the 「截图」 button.
+        if let Some(shortcuts) = &self.shortcuts {
+            shortcuts.wake_with(app.waker());
+            for event in shortcuts.events() {
+                match event {
+                    ShortcutEvent::Pressed(shortcut) if shortcut == self.shot_shortcut => {
+                        if matches!(self.shot, ShotPhase::Idle) {
+                            if self.busy() {
+                                self.notice = Some(Notice::Warn(
+                                    "正在压缩 / 导出，完成后再截图。".to_owned(),
+                                ));
+                            } else if !self.hotkey_pending {
+                                self.hotkey_pending = true;
+                                // A minimized or hidden main window is brought back first: the
+                                // capture starts from its frame, which hides it again.
+                                app.show_window(Window::MAIN);
+                                app.focus_window(Window::MAIN);
+                            }
+                        }
+                    }
+                    ShortcutEvent::Rejected(shortcut) => {
+                        self.notice = Some(Notice::Warn(format!(
+                            "全局快捷键 {shortcut} 被系统拒绝，请用「截图」按钮。"
+                        )));
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // 1. The overlay closed (by itself after a save/cancel, or via the system close button).
+        if matches!(self.shot, ShotPhase::Overlay(_))
+            && !app.windows().contains(&overlay_window())
+        {
+            if !std::mem::take(&mut self.overlay_finished) {
+                eprintln!("[anypic] overlay closed by the system; cancelled");
+                self.notice = Some(Notice::Info("已取消截图。".to_owned()));
+            }
+            self.shot = ShotPhase::Idle;
+            app.show_window(Window::MAIN);
+            app.focus_window(Window::MAIN);
+        }
+
+        // 2. The capture worker finished. Its waker runs `update` even while the main window is
+        //    hidden.
+        let result = match &self.shot_inbox {
+            Some(receiver) => match receiver.try_recv() {
+                Ok(result) => {
+                    self.shot_inbox = None;
+                    Some(result)
+                }
+                Err(TryRecvError::Empty) => None,
+                Err(TryRecvError::Disconnected) => {
+                    self.shot_inbox = None;
+                    Some(Err("截图线程意外退出".to_owned()))
+                }
+            },
+            None => None,
+        };
+        if let Some(result) = result
+            && let ShotPhase::Capturing { target } = &self.shot
+        {
+            let target = *target;
+            match result {
+                Ok(capture) => {
+                    eprintln!(
+                        "[anypic] captured {}x{} in {} ms (png {} bytes); opening overlay at ({:.0},{:.0} {:.0}x{:.0})",
+                        capture.bitmap.size().0,
+                        capture.bitmap.size().1,
+                        capture.capture_ms,
+                        capture.png_bytes,
+                        target.bounds.x,
+                        target.bounds.y,
+                        target.bounds.w,
+                        target.bounds.h
+                    );
+                    let options = Options::new("AnyPic 截图")
+                        .size(target.bounds.w, target.bounds.h)
+                        .position(target.bounds.x, target.bounds.y)
+                        .resizable(false)
+                        .decorations(false)
+                        .always_on_top(true)
+                        .skip_taskbar(true)
+                        .focused(true);
+                    self.overlay_finished = false;
+                    self.overlay_raised = false;
+                    self.shot = ShotPhase::Overlay(OverlayState {
+                        capture: capture.bitmap,
+                        target,
+                        drag: None,
+                        ended: false,
+                    });
+                    app.open_window(overlay_window(), options);
+                    // `focused(true)` asks for the keyboard, but the application itself has to be
+                    // active for the overlay to be its key window: after ⌘H, or when the hot key
+                    // was pressed with another app in front. Focusing activates the app and makes
+                    // the overlay key, so Esc and the pointer reach it right away.
+                    app.focus_window(overlay_window());
+                }
+                Err(error) => {
+                    eprintln!("[anypic] capture failed: {error}");
+                    self.shot = ShotPhase::Idle;
+                    self.notice = Some(Notice::Warn(format!("截图失败：{error}")));
+                    app.show_window(Window::MAIN);
+                    app.focus_window(Window::MAIN);
+                }
+            }
+        }
+
+        // 3. Same lifetime rule as CPUI's default: quit when no window is left — except while a
+        //    capture is in flight, when the main window is hidden rather than closed.
+        if app.windows().is_empty()
+            && matches!(self.shot, ShotPhase::Idle)
+            && self.shot_inbox.is_none()
+        {
+            app.quit();
+        }
+    }
+}
+
+/// Draws one queue row. Returns true when its 「复制」 button was clicked.
+fn item_row(ui: &mut Ui<'_>, item: &Item) -> bool {
+    let mut copy_clicked = false;
+    let danger = ui.theme().danger;
+    ui.row().fill().w_fill().px(8).gap(12).items_center().children(|ui| {
+        item_thumb(ui, item);
+        ui.column().w_fill().gap(2).children(|ui| {
+            ui.text(truncate_middle(&item.name, 48)).font_medium();
+            ui.text(format_args!("原 {}", format_bytes(item.original_bytes)))
+                .text_sm()
+                .muted();
+        });
+        ui.row().gap(6).items_center().children(|ui| {
+            match &item.status {
+                Status::Pending => {
+                    ui.text("待压缩").text_sm().muted();
+                }
+                Status::Working => {
+                    ui.text("压缩中…").text_sm().muted();
+                }
+                Status::Failed(error) => {
+                    ui.text(format_args!("失败 · {}", truncate_middle(error, 34)))
+                        .text_sm()
+                        .text_color(danger)
+                        .tooltip(error);
+                }
+                Status::Done(output) => {
+                    if output.kept_original {
+                        ui.text(format_args!(
+                            "保留原图 · {}",
+                            format_bytes(output.bytes.len() as u64)
+                        ))
+                        .text_sm();
+                        ui.badge("未压小")
+                            .warning()
+                            .tooltip("重新编码没有更小，导出的是原图字节");
+                    } else {
+                        let saved_text = format!(
+                            "→ {} · 省 {}%",
+                            format_bytes(output.bytes.len() as u64),
+                            saved_percent(item.original_bytes, output.bytes.len() as u64)
+                        );
+                        {
+                            let saved = ui.text(saved_text).text_sm();
+                            // The chosen quality is not shown as a label; hover reveals it.
+                            if let Some(tip) = quality_tooltip(output) {
+                                saved.tooltip(tip);
+                            }
+                        }
+                        if output.alpha_to_png {
+                            ui.badge("透明 → PNG")
+                                .tooltip("选 JPG 时带透明的图片改存 PNG，不铺底色");
+                        }
+                        if output.resized {
+                            ui.badge(format_args!("{}×{}", output.width, output.height))
+                                .tooltip("已按长边缩放（Lanczos）");
+                        }
+                    }
+                    if output.target_missed {
+                        let tip = if output.codec == Codec::Png {
+                            "PNG 无损，无法按目标体积调质量"
+                        } else {
+                            "质量 30 仍超过目标体积"
+                        };
+                        ui.badge("未达目标").warning().tooltip(tip);
+                    }
+                    match &item.exported {
+                        Exported::No => {}
+                        Exported::Yes(path) => {
+                            ui.badge("已导出")
+                                .success()
+                                .tooltip(path.display().to_string());
+                        }
+                        Exported::Failed(error) => {
+                            ui.badge("导出失败").danger().tooltip(error.clone());
+                        }
+                    }
+                    // Copy the compressed result to the clipboard as PNG (⌘C equivalent for
+                    // this row; the whole row is the unit, so a button is clearer than a
+                    // window shortcut).
+                    if ui
+                        .button("复制")
+                        .outline()
+                        .small()
+                        .tooltip("把压缩结果复制到剪贴板（PNG）")
+                        .clicked()
+                    {
+                        copy_clicked = true;
+                    }
+                }
+            }
+        });
+    });
+    copy_clicked
+}
+
+/// The 64 × 48 tile at the left of a row: the thumbnail itself, a plain light tile while it
+/// decodes, or a file icon when the file could not be decoded as an image.
+fn item_thumb(ui: &mut Ui<'_>, item: &Item) {
+    match &item.thumb {
+        Thumb::Ready(bitmap) => {
+            // The corners are rounded in the bitmap's alpha channel; CPUI draws it as it is.
+            ui.image(bitmap)
+                .size(thumb::WIDTH, thumb::HEIGHT)
+                .alt(format_args!("缩略图：{}", item.name));
+        }
+        Thumb::Pending => {
+            let tile = ui.theme().muted;
+            ui.column()
+                .size(thumb::WIDTH, thumb::HEIGHT)
+                .rounded(thumb::RADIUS)
+                .bg(tile);
+        }
+        Thumb::Failed => {
+            let tile = ui.theme().muted;
+            let ink = ui.theme().muted_foreground;
+            ui.column()
+                .size(thumb::WIDTH, thumb::HEIGHT)
+                .rounded(thumb::RADIUS)
+                .bg(tile)
+                .items_center()
+                .justify_center()
+                .children(|ui| {
+                    ui.icon(IconName::FileImage).size(22).text_color(ink).tooltip(
+                        "无法生成缩略图：文件不是可解码的 JPEG / PNG 图片",
+                    );
+                });
+        }
+    }
+}
+
+/// The notice after a screenshot was saved: its size, its file name, and — when the
+/// 「截图后复制到剪贴板」 switch is on — whether it went to the clipboard too.
+fn saved_shot_notice(
+    width: u32,
+    height: u32,
+    name: &str,
+    copied: Option<&Result<(), String>>,
+) -> Notice {
+    let mut message = format!("已截图 {width} × {height} px · 已加入队列（{name}）");
+    match copied {
+        Some(Ok(())) => message.push_str(" · 已复制到剪贴板"),
+        Some(Err(error)) => {
+            message.push_str(&format!(" · 复制到剪贴板失败：{error}"));
+            return Notice::Warn(message);
+        }
+        None => {}
+    }
+    Notice::Info(message)
+}
+
+/// Hover text for a finished row: the quality that was used and the measured SSIM. It is only
+/// shown on hover — never as a label — so the list stays free of Q numbers.
+fn quality_tooltip(output: &Output) -> Option<String> {
+    let quality = output.quality?;
+    Some(match (output.auto_quality, output.ssim) {
+        (Some(auto), Some(score)) if auto != quality => format!(
+            "质量 Q{quality}（按目标体积从自动质量 Q{auto} 下调）· SSIM {score:.3}"
+        ),
+        (_, Some(score)) => format!("自动质量 Q{quality} · SSIM {score:.3}"),
+        _ => format!("自动质量 Q{quality}"),
+    })
+}
+
+fn format_hint(format: OutputFormat) -> &'static str {
+    match format {
+        OutputFormat::Auto => {
+            "自动：JPG 保持 JPG，PNG 保持 PNG；JPG 自动选质量（SSIM ≥ 0.98 的最低质量），PNG 无损。"
+        }
+        OutputFormat::Jpg => "选 JPG 时，带透明的图片自动改存 PNG（不铺底色）；JPG 自动选质量（SSIM ≥ 0.98）。",
+        OutputFormat::Png => "PNG 为无损重编码，不涉及质量；目标体积只能检查是否达标。",
+        OutputFormat::Webp => "WebP 暂不支持（只做 JPEG / PNG）。",
+    }
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    let value = bytes as f64;
+    if value < KB {
+        format!("{bytes} B")
+    } else if value < MB {
+        format!("{:.1} KB", value / KB)
+    } else {
+        format!("{:.2} MB", value / MB)
+    }
+}
+
+/// Percentage saved, rounded, never negative.
+fn saved_percent(original: u64, new_size: u64) -> u32 {
+    if original == 0 || new_size >= original {
+        return 0;
+    }
+    (((original - new_size) as f64 / original as f64) * 100.0).round() as u32
+}
+
+/// Shortens a long name/text to `max_chars` characters, keeping both ends around an ellipsis.
+fn truncate_middle(text: &str, max_chars: usize) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= max_chars {
+        return text.to_owned();
+    }
+    if max_chars <= 1 {
+        return "…".to_owned();
+    }
+    let keep = max_chars - 1;
+    let head = keep.div_ceil(2);
+    let tail = keep - head;
+    let mut out: String = chars[..head].iter().collect();
+    out.push('…');
+    out.extend(&chars[chars.len() - tail..]);
+    out
+}
+
+/// Raises the current window above the menu bar and Dock.
+///
+/// `Options::always_on_top(true)` uses winit's floating window level, which still sits under
+/// system UI. Screenshot overlays need `NSScreenSaverWindowLevel` (1000). The NSWindow comes from
+/// CPUI's `raw-window-handle` support; this is the only platform-specific line in the app.
+#[cfg(target_os = "macos")]
+fn raise_overlay_window(ui: &Ui<'_>) -> bool {
+    use cpui::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    let Ok(handle) = ui.window_handle() else {
+        return false;
+    };
+    let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
+        return false;
+    };
+    let view = handle.ns_view.as_ptr().cast::<objc2::runtime::AnyObject>();
+    // SAFETY: `view` is the live NSView of this CPUI window while `ui` is being built; `window`
+    // is its owning NSWindow, and `setLevel:` takes an NSInteger (NSScreenSaverWindowLevel = 1000).
+    unsafe {
+        let window: *mut objc2::runtime::AnyObject = objc2::msg_send![view, window];
+        if window.is_null() {
+            return false;
+        }
+        let _: () = objc2::msg_send![window, setLevel: 1000isize];
+    }
+    true
+}
+
+#[cfg(not(target_os = "macos"))]
+fn raise_overlay_window(_ui: &Ui<'_>) -> bool {
+    false
+}
+
+fn pill_size(frame: &mut Frame<'_>, text: &str, font: Font) -> (f32, f32) {
+    let text_w = frame.measure(font, text);
+    (text_w + 20.0, 28.0)
+}
+
+fn draw_pill(
+    frame: &mut Frame<'_>,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    text: &str,
+    font: Font,
+    clip: Rect,
+) {
+    frame.rounded(
+        Rect::new(x, y, w, h),
+        8.0,
+        Color {
+            r: 0.055,
+            g: 0.075,
+            b: 0.11,
+            a: 0.92,
+        },
+    );
+    let metrics = frame.metrics(font);
+    let baseline = y + (h - (metrics.ascent + metrics.descent)) / 2.0 + metrics.ascent;
+    frame.text(font, (x + 10.0, baseline), text, Color::hex(0xffffff), clip);
+}
+
+/// The hint pill centered near the top of the overlay ("drag to select · Esc / right click").
+fn draw_hint(frame: &mut Frame<'_>, rect: Rect, text: &str) {
+    let font = Font::ui(13.0);
+    let (w, h) = pill_size(frame, text, font);
+    let x = (rect.x + (rect.w - w) / 2.0).max(rect.x + 8.0);
+    let y = rect.y + 24.0;
+    draw_pill(frame, x, y, w, h, text, font, frame.bounds());
+}
+
+fn main() -> Result<(), cpui::Error> {
+    let options = Options::new("AnyPic")
+        .app_id(APP_ID)
+        .size(860, 680)
+        .min_size(640, 520)
+        .centered();
+    // The two switches of the settings card from the last run; without a settings file (or
+    // with a damaged one) both start on.
+    let mut app = match prefs::default_path() {
+        Some(path) => AnyPicApp::with_prefs(path),
+        None => AnyPicApp::new(),
+    };
+    // Paths passed on the command line (or by a file manager once file associations
+    // exist) join the queue at start-up. Folders expand the same way as a drop.
+    let args: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
+    if !args.is_empty() {
+        app.add_paths(&args);
+    }
+    // The screenshot hot key works whichever application has the keyboard, unless the switch
+    // is off — then the system is not asked for it at all. On macOS it is a Carbon hot key: no
+    // accessibility permission, but it must be registered on the main thread, as `main` and
+    // `cpui::run` are. Without it the 「截图」 button still works, so a failure is shown in the
+    // window instead of stopping the app; the switch goes back off for this run and the saved
+    // setting is left as it was, so the next start tries again.
+    app.apply_shot_shortcut(open_shot_shortcut);
+    cpui::run(options, app)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_screenshot_shortcut_is_option_command_s() {
+        let parsed = Shortcut::parse(SHOT_SHORTCUT_TEXT).unwrap();
+        assert_eq!(parsed, Shortcut::command('s').alt());
+        #[cfg(target_os = "macos")]
+        assert_eq!(parsed.to_string(), "⌥⌘S");
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("anypic-main-test-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// A solid 64 × 48 PNG file.
+    fn write_png(path: &Path, color: [u8; 4]) {
+        let img = image::RgbaImage::from_pixel(64, 48, image::Rgba(color));
+        let mut out = Vec::new();
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+            .unwrap();
+        std::fs::write(path, out).unwrap();
+    }
+
+    #[test]
+    fn new_app_starts_idle_without_shortcuts_until_main_registers_them() {
+        let app = AnyPicApp::new();
+        assert!(matches!(app.shot, ShotPhase::Idle));
+        assert!(!app.busy());
+        assert!(app.shortcuts.is_none());
+        assert!(!app.hotkey_pending);
+        assert!(app.pending_copy.is_none());
+        assert!(app.copy_rx.is_none());
+        assert!(app.thumb_workers.is_none());
+        assert!(app.thumb_queue.is_empty());
+        // Fresh switches: both on, and nothing is read or written without a settings path.
+        assert!(app.shot_shortcut_enabled);
+        assert!(app.shot_copy_to_clipboard);
+        assert!(app.prefs_path.is_none());
+        assert_eq!(app.prefs(), Prefs::default());
+    }
+
+    /// A stand-in for `GlobalShortcuts`: records what the app asks of it.
+    struct FakeHotKey {
+        log: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    impl HotKey for FakeHotKey {
+        fn wake_with(&self, _waker: Waker) {
+            self.log.lock().unwrap().push("wake".to_owned());
+        }
+
+        fn events(&self) -> Vec<ShortcutEvent> {
+            Vec::new()
+        }
+
+        fn unregister(&self, shortcut: Shortcut) {
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("unregister {shortcut}"));
+        }
+    }
+
+    #[test]
+    fn switches_are_read_from_the_settings_file_or_default_when_missing_or_damaged() {
+        let dir = temp_dir("prefs-load");
+        let path = dir.join("AnyPic").join("settings.json");
+
+        // No file yet: both switches on.
+        let app = AnyPicApp::with_prefs(path.clone());
+        assert!(app.shot_shortcut_enabled && app.shot_copy_to_clipboard);
+        assert_eq!(app.prefs(), Prefs::default());
+        assert_eq!(app.prefs_path.as_deref(), Some(path.as_path()));
+
+        // Saved off: both come back off.
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            "{\"shot_shortcut\": false, \"shot_copy_to_clipboard\": false}",
+        )
+        .unwrap();
+        let app = AnyPicApp::with_prefs(path.clone());
+        assert!(!app.shot_shortcut_enabled && !app.shot_copy_to_clipboard);
+
+        // One switch only: the other keeps its default.
+        std::fs::write(&path, "{\"shot_copy_to_clipboard\": false}").unwrap();
+        let app = AnyPicApp::with_prefs(path.clone());
+        assert!(app.shot_shortcut_enabled && !app.shot_copy_to_clipboard);
+
+        // Damaged JSON: the defaults, not an error.
+        std::fs::write(&path, "{ not json").unwrap();
+        let app = AnyPicApp::with_prefs(path.clone());
+        assert!(app.shot_shortcut_enabled && app.shot_copy_to_clipboard);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn flipping_a_switch_saves_it_and_the_next_run_reads_it_back() {
+        let dir = temp_dir("prefs-save");
+        let path = dir.join("settings.json");
+        let mut app = AnyPicApp::with_prefs(path.clone());
+        assert!(app.notice.is_none());
+
+        app.shot_copy_to_clipboard = false;
+        app.save_prefs();
+        assert!(app.notice.is_none());
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "{\n  \"shot_shortcut\": true,\n  \"shot_copy_to_clipboard\": false\n}\n"
+        );
+
+        let mut next = AnyPicApp::with_prefs(path.clone());
+        assert!(next.shot_shortcut_enabled && !next.shot_copy_to_clipboard);
+        next.shot_shortcut_enabled = false;
+        next.save_prefs();
+        let again = AnyPicApp::with_prefs(path.clone());
+        assert!(!again.shot_shortcut_enabled && !again.shot_copy_to_clipboard);
+        assert_eq!(
+            prefs::load(&path),
+            Prefs {
+                shot_shortcut: false,
+                shot_copy_to_clipboard: false
+            }
+        );
+
+        // A settings file that cannot be written is reported, not swallowed.
+        let blocked = dir.join("blocked");
+        std::fs::create_dir_all(blocked.join("settings.json")).unwrap();
+        let mut app = AnyPicApp::with_prefs(blocked.join("settings.json"));
+        app.shot_copy_to_clipboard = false;
+        app.save_prefs();
+        assert!(
+            matches!(&app.notice, Some(Notice::Warn(m)) if m.contains("设置保存失败")),
+            "a failed save must be shown as a warning"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shortcut_switch_off_never_asks_the_system_and_on_again_registers() {
+        let shortcut = Shortcut::command('s').alt();
+
+        // Saved off: startup asks nothing of the system.
+        let dir = temp_dir("prefs-hotkey");
+        let path = dir.join("settings.json");
+        prefs::save(
+            &path,
+            &Prefs {
+                shot_shortcut: false,
+                shot_copy_to_clipboard: true,
+            },
+        )
+        .unwrap();
+        let mut app = AnyPicApp::with_prefs(path);
+        let mut asked = 0;
+        app.apply_shot_shortcut(|_| {
+            asked += 1;
+            Err(Notice::Warn("must not be asked".to_owned()))
+        });
+        assert_eq!(asked, 0);
+        assert!(app.shortcuts.is_none());
+        assert!(app.notice.is_none());
+
+        // Saved on (the default): the app asks once and holds what the system returns.
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut app = AnyPicApp::new();
+        assert!(app.shot_shortcut_enabled);
+        app.apply_shot_shortcut(|got| {
+            asked += 1;
+            assert_eq!(got, shortcut);
+            Ok(Box::new(FakeHotKey {
+                log: Arc::clone(&log),
+            }) as Box<dyn HotKey>)
+        });
+        assert_eq!(asked, 1);
+        assert!(app.shortcuts.is_some());
+        // While held, nothing more is asked.
+        app.apply_shot_shortcut(|_| {
+            asked += 1;
+            Err(Notice::Warn("already held".to_owned()))
+        });
+        assert_eq!(asked, 1);
+
+        // Switch off: the system gets the shortcut back and nothing new is asked.
+        app.shot_shortcut_enabled = false;
+        app.apply_shot_shortcut(|_| {
+            asked += 1;
+            Err(Notice::Warn("off".to_owned()))
+        });
+        assert_eq!(asked, 1);
+        assert!(app.shortcuts.is_none());
+        assert_eq!(*log.lock().unwrap(), vec![format!("unregister {shortcut}")]);
+
+        // Switch on again but the system refuses: notice, switch back off, nothing held.
+        app.shot_shortcut_enabled = true;
+        app.apply_shot_shortcut(|_| {
+            asked += 1;
+            Err(Notice::Warn(format!(
+                "全局快捷键 {shortcut} 注册失败（taken），请用「截图」按钮。"
+            )))
+        });
+        assert_eq!(asked, 2);
+        assert!(!app.shot_shortcut_enabled);
+        assert!(app.shortcuts.is_none());
+        assert!(matches!(&app.notice, Some(Notice::Warn(m)) if m.contains("注册失败")));
+
+        // A press waiting to start a capture is dropped when the switch goes off.
+        app.shot_shortcut_enabled = true;
+        app.hotkey_pending = true;
+        app.apply_shot_shortcut(|_| {
+            Ok(Box::new(FakeHotKey {
+                log: Arc::clone(&log),
+            }) as Box<dyn HotKey>)
+        });
+        app.shot_shortcut_enabled = false;
+        app.apply_shot_shortcut(|_| unreachable!("the switch is off"));
+        assert!(!app.hotkey_pending);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn turning_the_shortcut_switch_on_hands_the_new_hot_key_the_waker_at_once() {
+        // A frame does not run `App::update`, where the hot key normally gets the waker: the
+        // registration made from the switch must be given it right away, or the first press
+        // would sit unread until something else woke the app.
+        let shortcut = Shortcut::command('s').alt();
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let dir = temp_dir("prefs-hotkey-waker");
+        let path = dir.join("settings.json");
+        let mut app = AnyPicApp::with_prefs(path.clone());
+        app.shot_shortcut_enabled = false;
+        app.apply_shot_shortcut(|_| unreachable!("the switch is off"));
+        assert!(app.shortcuts.is_none());
+
+        // On: the hot key is registered, handed the waker, and the switch is saved.
+        app.shot_shortcut_enabled = true;
+        app.shot_shortcut_switched(
+            |got| {
+                assert_eq!(got, shortcut);
+                Ok(Box::new(FakeHotKey {
+                    log: Arc::clone(&log),
+                }) as Box<dyn HotKey>)
+            },
+            Waker::new(|| {}),
+        );
+        assert!(app.shortcuts.is_some());
+        assert_eq!(*log.lock().unwrap(), vec!["wake".to_owned()]);
+        assert!(prefs::load(&path).shot_shortcut);
+
+        // Off: unregistered and saved off; no waker is handed to a hot key that is gone.
+        app.shot_shortcut_enabled = false;
+        app.shot_shortcut_switched(|_| unreachable!("the switch is off"), Waker::new(|| {}));
+        assert!(app.shortcuts.is_none());
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec!["wake".to_owned(), format!("unregister {shortcut}")]
+        );
+        assert!(!prefs::load(&path).shot_shortcut);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_real_hot_key_reports_a_refusal_off_the_main_thread() {
+        // Carbon hot keys must be registered on the main thread; a test thread is not it, so
+        // the real opener turns the refusal into a warning instead of panicking.
+        let refusal = open_shot_shortcut(Shortcut::command('s').alt())
+            .err()
+            .expect("must not register off the main thread");
+        assert!(
+            matches!(&refusal, Notice::Warn(m) if m.contains("全局快捷键不可用") && m.contains("截图")),
+            "expected the unavailable warning"
+        );
+    }
+
+    #[test]
+    fn screenshot_copy_switch_hands_the_png_to_the_clipboard_or_not_at_all() {
+        // A tiny valid PNG, the kind `capture::save_crop` hands back.
+        let img = image::RgbaImage::from_pixel(6, 4, image::Rgba([10, 20, 30, 255]));
+        let mut png = Vec::new();
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+
+        // Default: on. The PNG is queued for `ui.copy_image` and the notice says so.
+        let mut app = AnyPicApp::new();
+        assert!(app.shot_copy_to_clipboard);
+        let copied = app.copy_screenshot(png.clone());
+        assert!(matches!(copied, Some(Ok(()))));
+        let image = app.pending_copy.take().expect("pending clipboard image");
+        assert_eq!(image.size(), (6, 4));
+        assert_eq!(image.png(), png.as_slice());
+        let notice = saved_shot_notice(6, 4, "shot-20261229-120000.png", copied.as_ref());
+        assert!(matches!(
+            &notice,
+            Notice::Info(m) if m == "已截图 6 × 4 px · 已加入队列（shot-20261229-120000.png） · 已复制到剪贴板"
+        ));
+
+        // Off: nothing pending, nothing said about the clipboard.
+        let mut app = AnyPicApp::new();
+        app.shot_copy_to_clipboard = false;
+        let copied = app.copy_screenshot(png.clone());
+        assert!(copied.is_none());
+        assert!(app.pending_copy.is_none());
+        let notice = saved_shot_notice(6, 4, "shot-20261229-120000.png", copied.as_ref());
+        assert!(matches!(
+            &notice,
+            Notice::Info(m) if m == "已截图 6 × 4 px · 已加入队列（shot-20261229-120000.png）"
+        ));
+
+        // Bytes that are not a PNG: reported, nothing pending.
+        let mut app = AnyPicApp::new();
+        let copied = app.copy_screenshot(b"not a png".to_vec());
+        assert!(matches!(copied, Some(Err(_))));
+        assert!(app.pending_copy.is_none());
+        let notice = saved_shot_notice(6, 4, "shot-x.png", copied.as_ref());
+        assert!(
+            matches!(&notice, Notice::Warn(m) if m.contains("已截图 6 × 4 px") && m.contains("复制到剪贴板失败"))
+        );
+    }
+
+    #[test]
+    fn hints_name_the_hot_key_only_while_the_shortcut_is_enabled() {
+        let mut app = AnyPicApp::new();
+        let key = Shortcut::command('s').alt().to_string();
+        assert!(app.header_hint().contains(&key));
+        assert!(app.shot_button_tooltip().contains(&key));
+        assert!(app.empty_hint().contains(&key));
+
+        app.shot_shortcut_enabled = false;
+        for text in [app.header_hint(), app.shot_button_tooltip(), app.empty_hint()] {
+            assert!(!text.contains(&key), "still names the hot key: {text}");
+            assert!(!text.contains("快捷键"), "still mentions a shortcut: {text}");
+        }
+        // The button keeps working and still says what it does.
+        assert!(app.shot_button_tooltip().contains("截图"));
+        assert!(app.header_hint().contains("截图"));
+        assert!(app.empty_hint().contains("「截图」"));
+    }
+
+    #[test]
+    fn row_height_leaves_room_around_the_thumbnail() {
+        // 48 pt thumbnail, 8 pt above and below; the virtual list places rows by ROW_HEIGHT.
+        assert_eq!(ROW_HEIGHT, thumb::HEIGHT + 16.0);
+        assert!(thumb::WIDTH <= 64.0 && thumb::HEIGHT <= 48.0);
+        assert!(thumb::BITMAP_W <= 128 && thumb::BITMAP_H <= 96);
+    }
+
+    #[test]
+    fn add_paths_queues_a_thumbnail_job_per_new_item() {
+        let dir = temp_dir("thumbs-add");
+        let good = dir.join("good.png");
+        let bad = dir.join("bad.jpg");
+        write_png(&good, [200, 40, 40, 255]);
+        std::fs::write(&bad, b"not an image").unwrap();
+        std::fs::write(dir.join("notes.txt"), b"ignored").unwrap();
+
+        let mut app = AnyPicApp::new();
+        let report = app.add_paths(&[good.clone(), bad.clone(), good.clone(), dir.join("notes.txt")]);
+        assert_eq!(report.added, vec![good.clone(), bad.clone()]);
+        assert_eq!(app.items.len(), 2);
+        assert!(app.items.iter().all(|item| matches!(item.thumb, Thumb::Pending)));
+        // One job per new row, in row order, with the row's id.
+        let ids: Vec<u64> = app.items.iter().map(|item| item.id).collect();
+        assert_eq!(ids, vec![1, 2]);
+        assert_eq!(
+            app.thumb_queue,
+            vec![(ids[0], good.clone()), (ids[1], bad.clone())]
+        );
+
+        // Adding the same file again is a duplicate: no new row, no new job.
+        let again = app.add_paths(&[good]);
+        assert!(again.added.is_empty());
+        assert_eq!(app.thumb_queue.len(), 2);
+
+        // 清空 drops the queued jobs and makes the ones already handed out stale.
+        app.clear_queue();
+        assert!(app.items.is_empty());
+        assert!(app.thumb_queue.is_empty());
+        assert_eq!(app.thumb_epoch.load(Ordering::Relaxed), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn thumbnails_load_on_workers_and_survive_compression() {
+        let dir = temp_dir("thumbs-load");
+        let good = dir.join("good.png");
+        let bad = dir.join("bad.jpg");
+        write_png(&good, [200, 40, 40, 255]);
+        std::fs::write(&bad, b"definitely not a jpeg").unwrap();
+
+        let mut app = AnyPicApp::new();
+        app.add_paths(&[good, bad]);
+        assert!(matches!(app.items[0].thumb, Thumb::Pending));
+        app.pump_thumbnails(Waker::new(|| {}));
+        assert!(app.thumb_workers.is_some());
+        assert!(app.thumb_queue.is_empty());
+
+        // The workers decode off the UI thread; `drain_thumbs` applies what they sent back.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            app.drain_thumbs();
+            if !app.items.iter().any(|item| matches!(item.thumb, Thumb::Pending)) {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "thumbnails did not arrive");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let Thumb::Ready(bitmap) = &app.items[0].thumb else {
+            panic!("good.png has no thumbnail");
+        };
+        assert_eq!(bitmap.size(), (128, 96));
+        assert!(matches!(app.items[1].thumb, Thumb::Failed), "bad.jpg shows the file icon");
+
+        // Compressing changes statuses only: the thumbnails stay as they are.
+        app.start_compress(Waker::new(|| {}));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            app.drain_workers();
+            if matches!(app.stage, Stage::Done) {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "compression did not finish");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(matches!(app.items[0].status, Status::Done(_)));
+        assert!(matches!(app.items[1].status, Status::Failed(_)));
+        assert!(matches!(app.items[0].thumb, Thumb::Ready(_)));
+        assert!(matches!(app.items[1].thumb, Thumb::Failed));
+
+        // A settings change resets the results but not the thumbnails either.
+        app.resize_edge = 1920;
+        app.on_settings_changed();
+        assert!(matches!(app.items[0].status, Status::Pending));
+        assert!(matches!(app.items[0].thumb, Thumb::Ready(_)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_frame_hands_new_rows_to_the_thumbnail_workers() {
+        // The paste / drop / dialog path: rows added inside a frame (not in `App::update`) must
+        // get their thumbnail jobs from that frame, not wait for some later update to wake.
+        let dir = temp_dir("thumbs-frame");
+        let good = dir.join("good.png");
+        write_png(&good, [20, 120, 220, 255]);
+        let mut app = AnyPicApp::new();
+        app.add_paths(&[good]);
+        assert_eq!(app.thumb_queue.len(), 1);
+
+        // One offscreen frame of the real main window, with no `update` before it.
+        let Ok(mut target) = cpui::Offscreen::new(860.0, 680.0, 1.0) else {
+            return; // no renderer here: nothing to draw
+        };
+        let mut ctx = cpui::Context::new(cpui::Theme::light());
+        ctx.frame(&mut target, &mut app);
+        assert!(app.thumb_queue.is_empty(), "the frame did not hand the job to the workers");
+        assert!(app.thumb_workers.is_some());
+
+        // The worker decodes; `drain_thumbs` is what `update` does when woken.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            app.drain_thumbs();
+            if !matches!(app.items[0].thumb, Thumb::Pending) {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "thumbnail did not arrive");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(matches!(app.items[0].thumb, Thumb::Ready(_)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn format_bytes_units() {
+        assert_eq!(format_bytes(0), "0 B");
+        assert_eq!(format_bytes(1023), "1023 B");
+        assert_eq!(format_bytes(1024), "1.0 KB");
+        assert_eq!(format_bytes(165_333), "161.5 KB");
+        assert_eq!(format_bytes(1024 * 1024), "1.00 MB");
+        assert_eq!(format_bytes(5 * 1024 * 1024 + 512 * 1024), "5.50 MB");
+    }
+
+    #[test]
+    fn saved_percent_rounds_and_never_goes_negative() {
+        assert_eq!(saved_percent(1000, 250), 75);
+        assert_eq!(saved_percent(1000, 999), 0); // 0.1% rounds to 0
+        assert_eq!(saved_percent(1000, 500), 50);
+        assert_eq!(saved_percent(0, 10), 0);
+        assert_eq!(saved_percent(300, 500), 0);
+    }
+
+    #[test]
+    fn truncate_middle_keeps_both_ends_and_char_count() {
+        assert_eq!(truncate_middle("short.jpg", 20), "short.jpg");
+        let long = "a-very-long-file-name-that-does-not-fit-in-a-row.jpg";
+        let cut = truncate_middle(long, 20);
+        assert_eq!(cut.chars().count(), 20);
+        assert!(cut.starts_with("a-very-lon"), "{cut}");
+        assert!(cut.ends_with(".jpg"), "{cut}");
+        assert!(cut.contains('…'));
+
+        let chinese = "很长的中文文件名很长的中文文件名.png";
+        let cut = truncate_middle(chinese, 10);
+        assert_eq!(cut.chars().count(), 10);
+        assert!(cut.contains('…'));
+        assert!(cut.ends_with(".png"));
+
+        assert_eq!(truncate_middle("abc", 0), "…");
+        assert_eq!(truncate_middle("abc", 1), "…");
+    }
+
+    #[test]
+    fn default_settings_and_diffing() {
+        let app = AnyPicApp::new();
+        assert_eq!(app.settings().format, OutputFormat::Auto);
+        assert_eq!(app.settings().resize_long_edge, None);
+        assert_eq!(app.settings().target_bytes, None);
+        assert!(app.settings() == app.last_settings);
+        assert_eq!(app.footer_summary(), "队列为空 · 单批最多 500 张");
+        assert!(!app.can_export());
+    }
+
+    #[test]
+    fn format_hints_do_not_mention_a_quality_slider() {
+        for format in [OutputFormat::Auto, OutputFormat::Jpg, OutputFormat::Png, OutputFormat::Webp] {
+            let hint = format_hint(format);
+            assert!(!hint.contains("滑杆"), "{hint}");
+        }
+        assert!(format_hint(OutputFormat::Auto).contains("SSIM"));
+    }
+
+    #[test]
+    fn settings_map_controls_to_semantics() {
+        let mut app = AnyPicApp::new();
+        app.resize_edge = 1920;
+        app.target_kib = 500;
+        let s = app.settings();
+        assert_eq!(s.resize_long_edge, Some(1920));
+        assert_eq!(s.target_bytes, Some(500 * 1024));
+        assert!(s != app.last_settings);
+    }
+
+    #[test]
+    fn quality_tooltip_is_hover_only_and_names_the_target_override() {
+        let base = Output {
+            bytes: vec![1],
+            codec: Codec::Jpeg,
+            width: 10,
+            height: 10,
+            quality: Some(82),
+            auto_quality: Some(82),
+            ssim: Some(0.9816),
+            kept_original: false,
+            target_missed: false,
+            alpha_to_png: false,
+            resized: false,
+        };
+        assert_eq!(quality_tooltip(&base).as_deref(), Some("自动质量 Q82 · SSIM 0.982"));
+
+        let lowered = Output {
+            quality: Some(42),
+            auto_quality: Some(44),
+            ssim: Some(0.9788),
+            ..base.clone()
+        };
+        let tip = quality_tooltip(&lowered).unwrap();
+        assert!(tip.contains("Q42") && tip.contains("Q44") && tip.contains("目标体积"), "{tip}");
+
+        let png = Output { quality: None, auto_quality: None, ssim: None, codec: Codec::Png, ..base };
+        assert_eq!(quality_tooltip(&png), None);
+    }
+}

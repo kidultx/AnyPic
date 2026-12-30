@@ -1,0 +1,30 @@
+[package]
+name = "anypic"
+version = "0.5.0"
+edition = "2024"
+description = "AnyPic v2 (M4): a minimal batch image compressor with clipboard, screenshot, queue thumbnails and two saved switches, on Rust + CPUI"
+license = "Apache-2.0"
+
+[dependencies]
+cpui = "0.4.3"
+# Pure-Rust desktop integration: system-wide hot key for the screenshot overlay (Carbon hot key
+# on macOS, no accessibility permission needed).
+cpui-desktop = "0.4.3"
+# PNG encoder for cropped screenshots (RGBA straight to PNG, no intermediate image types).
+cpui-render = "0.4.3"
+# Pure-Rust JPEG/PNG decode + Lanczos resize + PNG encode. default-features = false keeps the
+# C/native codecs (webp via libwebp, tiff, etc.) out of the dependency tree.
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+# Pure-Rust JPEG encoder (no dependencies of its own): optimized Huffman tables + 4:2:0
+# subsampling produce noticeably smaller files than `image`'s built-in encoder.
+jpeg-encoder = "0.7"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# Raises the screenshot overlay's NSWindow above the menu bar and Dock: CPUI's always_on_top
+# stops at the floating window level, one `setLevel:` message reaches NSScreenSaverWindowLevel.
+objc2 = "0.6"
+
+[profile.release]
+strip = true
+lto = "thin"
+codegen-units = 1
