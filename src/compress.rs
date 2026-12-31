@@ -204,14 +204,18 @@ pub fn compress_bytes(original: &[u8], settings: &Settings) -> Result<Output, Co
         }
         Codec::Png => {
             let bytes = encode_png(&decoded)?;
-            let missed = settings.target_bytes.is_some_and(|t| bytes.len() as u64 > t);
+            let missed = settings
+                .target_bytes
+                .is_some_and(|t| bytes.len() as u64 > t);
             (bytes, None, None, None, missed)
         }
     };
 
     // Honest handling: if re-encoding did not get smaller, keep the original file untouched.
     if bytes.len() >= original.len() {
-        let target_missed = settings.target_bytes.is_some_and(|t| original.len() as u64 > t);
+        let target_missed = settings
+            .target_bytes
+            .is_some_and(|t| original.len() as u64 > t);
         return Ok(Output {
             bytes: original.to_vec(),
             codec: kind.codec(),
@@ -265,7 +269,10 @@ struct JpegResult {
 /// used whenever it fits. Only when it exceeds the cap does a second, SSIM-independent binary
 /// search look for the highest quality in `[MIN_QUALITY, auto]` that fits. If even Q30 does not
 /// fit, the Q30 result is returned with `target_missed = true`.
-fn encode_jpeg_auto(img: &DynamicImage, target_bytes: Option<u64>) -> Result<JpegResult, CompressError> {
+fn encode_jpeg_auto(
+    img: &DynamicImage,
+    target_bytes: Option<u64>,
+) -> Result<JpegResult, CompressError> {
     // Borrow the RGB pixels when the decoded image already is RGB8 (JPEG and opaque PNG always
     // are); converting would clone the whole bitmap, which matters for 6+ MP photos.
     let converted;
@@ -491,7 +498,6 @@ pub fn is_apng(bytes: &[u8]) -> bool {
 mod tests {
     use super::*;
 
-
     fn settings(format: OutputFormat) -> Settings {
         Settings {
             format,
@@ -535,9 +541,12 @@ mod tests {
             let n = (next() % span) as i32 - amp as i32;
             let fx = x as f32 / w as f32;
             let fy = y as f32 / h as f32;
-            let r = (127.0 + 100.0 * (fx * 6.283 + 1.0).sin() + n as f32).clamp(0.0, 255.0) as u8;
-            let g = (127.0 + 90.0 * (fy * 6.283 + 0.5).sin() + n as f32).clamp(0.0, 255.0) as u8;
-            let b = (127.0 + 80.0 * ((fx + fy) * 6.283).sin() + n as f32).clamp(0.0, 255.0) as u8;
+            let r = (127.0 + 100.0 * (fx * std::f32::consts::TAU + 1.0).sin() + n as f32)
+                .clamp(0.0, 255.0) as u8;
+            let g = (127.0 + 90.0 * (fy * std::f32::consts::TAU + 0.5).sin() + n as f32)
+                .clamp(0.0, 255.0) as u8;
+            let b = (127.0 + 80.0 * ((fx + fy) * std::f32::consts::TAU).sin() + n as f32)
+                .clamp(0.0, 255.0) as u8;
             *px = image::Rgb([r, g, b]);
         }
         DynamicImage::ImageRgb8(img)
@@ -565,10 +574,16 @@ mod tests {
     /// lossless re-encode is guaranteed to be smaller.
     fn fat_png_bytes(img: &DynamicImage) -> Vec<u8> {
         let mut out = Vec::new();
-        let encoder = PngEncoder::new_with_quality(&mut out, CompressionType::Fast, PngFilter::NoFilter);
+        let encoder =
+            PngEncoder::new_with_quality(&mut out, CompressionType::Fast, PngFilter::NoFilter);
         let rgba = img.to_rgba8();
         encoder
-            .write_image(rgba.as_raw(), rgba.width(), rgba.height(), ExtendedColorType::Rgba8)
+            .write_image(
+                rgba.as_raw(),
+                rgba.width(),
+                rgba.height(),
+                ExtendedColorType::Rgba8,
+            )
             .unwrap();
         out
     }
@@ -601,7 +616,10 @@ mod tests {
 
     #[test]
     fn sniff_uses_magic_bytes() {
-        assert_eq!(sniff(&[0xFF, 0xD8, 0xFF, 0xE0, 0x00]), Some(InputKind::Jpeg));
+        assert_eq!(
+            sniff(&[0xFF, 0xD8, 0xFF, 0xE0, 0x00]),
+            Some(InputKind::Jpeg)
+        );
         assert_eq!(sniff(&PNG_SIGNATURE), Some(InputKind::Png));
         assert_eq!(sniff(b"GIF89a......"), None);
         assert_eq!(sniff(b"RIFF\x00\x00\x00\x00WEBPVP8 "), None);
@@ -655,10 +673,23 @@ mod tests {
         assert!(out.bytes.len() < source.len());
 
         let q = out.quality.expect("JPEG result reports its quality");
-        assert_eq!(out.auto_quality, Some(q), "no target size: effective quality is the auto one");
-        assert!((MIN_QUALITY..=MAX_QUALITY).contains(&q), "quality {q} out of range");
-        assert!(q > MIN_QUALITY, "Q30 should not be enough for this image, got {q}");
-        assert!(q < MAX_QUALITY, "Q92 should be enough for this image, got {q}");
+        assert_eq!(
+            out.auto_quality,
+            Some(q),
+            "no target size: effective quality is the auto one"
+        );
+        assert!(
+            (MIN_QUALITY..=MAX_QUALITY).contains(&q),
+            "quality {q} out of range"
+        );
+        assert!(
+            q > MIN_QUALITY,
+            "Q30 should not be enough for this image, got {q}"
+        );
+        assert!(
+            q < MAX_QUALITY,
+            "Q92 should be enough for this image, got {q}"
+        );
         assert!(!out.target_missed);
 
         // Measure independently: the decoded source is what the encoder was fed (no resize here),
@@ -673,7 +704,11 @@ mod tests {
         let lower = encode_jpeg(&input, q - 1).unwrap();
         let lower_decoded = image::load_from_memory(&lower).unwrap().to_rgb8();
         let lower_score = crate::ssim::ssim(&input, &lower_decoded).unwrap();
-        assert!(lower_score < TARGET_SSIM, "Q{} already scores {lower_score}", q - 1);
+        assert!(
+            lower_score < TARGET_SSIM,
+            "Q{} already scores {lower_score}",
+            q - 1
+        );
     }
 
     #[test]
@@ -696,12 +731,19 @@ mod tests {
         let at92 = encode_jpeg(&input, MAX_QUALITY).unwrap();
         let at92_score =
             crate::ssim::ssim(&input, &image::load_from_memory(&at92).unwrap().to_rgb8()).unwrap();
-        assert!(at92_score < TARGET_SSIM, "premise: Q{MAX_QUALITY} scores {at92_score}");
+        assert!(
+            at92_score < TARGET_SSIM,
+            "premise: Q{MAX_QUALITY} scores {at92_score}"
+        );
 
         let out = compress_bytes(&source, &settings(OutputFormat::Jpg)).unwrap();
         assert!(!out.kept_original);
         assert_eq!(out.quality, Some(MAX_QUALITY));
-        assert!(out.ssim.unwrap() < TARGET_SSIM, "SSIM {}", out.ssim.unwrap());
+        assert!(
+            out.ssim.unwrap() < TARGET_SSIM,
+            "SSIM {}",
+            out.ssim.unwrap()
+        );
         assert!((out.ssim.unwrap() - at92_score).abs() < 1e-9);
     }
 
@@ -748,7 +790,11 @@ mod tests {
         assert!(!has_transparency(&opaque_image(64, 48)));
         assert!(has_transparency(&transparent_image(64, 48)));
         let out = compress_bytes(&source, &settings(OutputFormat::Jpg)).unwrap();
-        assert_eq!(out.codec, Codec::Jpeg, "all-opaque RGBA can safely become JPG");
+        assert_eq!(
+            out.codec,
+            Codec::Jpeg,
+            "all-opaque RGBA can safely become JPG"
+        );
         assert!(!out.alpha_to_png);
     }
 
@@ -827,7 +873,10 @@ mod tests {
             target_bytes: None,
         };
         let out = compress_bytes(&source, &s).unwrap();
-        assert!(out.kept_original, "32x24 is still bigger than this q5 source");
+        assert!(
+            out.kept_original,
+            "32x24 is still bigger than this q5 source"
+        );
         assert_eq!(out.bytes, source);
         assert_eq!((out.width, out.height), (64, 48));
         assert!(!out.resized);
@@ -840,7 +889,10 @@ mod tests {
         let q_auto = auto.quality.unwrap();
         let input = image::load_from_memory(&source).unwrap().to_rgb8();
         let at30 = encode_jpeg(&input, MIN_QUALITY).unwrap();
-        assert!(q_auto > MIN_QUALITY, "need room below auto quality, auto picked {q_auto}");
+        assert!(
+            q_auto > MIN_QUALITY,
+            "need room below auto quality, auto picked {q_auto}"
+        );
         assert!(at30.len() < auto.bytes.len());
         let target = ((at30.len() + auto.bytes.len()) / 2) as u64;
 
@@ -853,14 +905,32 @@ mod tests {
         assert!(!out.kept_original);
         assert!(!out.target_missed);
         assert!(out.bytes.len() as u64 <= target);
-        let q = out.quality.expect("JPEG result reports its effective quality");
-        assert!((MIN_QUALITY..q_auto).contains(&q), "quality {q} (auto {q_auto}) out of range");
-        assert_eq!(out.auto_quality, Some(q_auto), "the auto pick is still reported separately");
+        let q = out
+            .quality
+            .expect("JPEG result reports its effective quality");
+        assert!(
+            (MIN_QUALITY..q_auto).contains(&q),
+            "quality {q} (auto {q_auto}) out of range"
+        );
+        assert_eq!(
+            out.auto_quality,
+            Some(q_auto),
+            "the auto pick is still reported separately"
+        );
         // Highest that fits: one step up exceeds the target again.
         let higher = encode_jpeg(&input, q + 1).unwrap();
-        assert!(higher.len() as u64 > target, "Q{} ({}) also fits {target}", q + 1, higher.len());
+        assert!(
+            higher.len() as u64 > target,
+            "Q{} ({}) also fits {target}",
+            q + 1,
+            higher.len()
+        );
         // The target search ignores SSIM: below auto quality the score is under the threshold.
-        assert!(out.ssim.unwrap() < TARGET_SSIM, "SSIM {}", out.ssim.unwrap());
+        assert!(
+            out.ssim.unwrap() < TARGET_SSIM,
+            "SSIM {}",
+            out.ssim.unwrap()
+        );
     }
 
     #[test]
@@ -873,7 +943,10 @@ mod tests {
             target_bytes: Some(auto.bytes.len() as u64),
         };
         let out = compress_bytes(&source, &s).unwrap();
-        assert_eq!(out.quality, auto.quality, "a cap that already fits must not change auto quality");
+        assert_eq!(
+            out.quality, auto.quality,
+            "a cap that already fits must not change auto quality"
+        );
         assert_eq!(out.auto_quality, auto.quality);
         assert_eq!(out.bytes, auto.bytes);
         assert_eq!(out.ssim, auto.ssim);
@@ -891,7 +964,10 @@ mod tests {
         let out = compress_bytes(&source, &s).unwrap();
         assert!(out.target_missed);
         assert_eq!(out.quality, Some(MIN_QUALITY));
-        assert!(!out.kept_original, "quality-30 result is still smaller than the source");
+        assert!(
+            !out.kept_original,
+            "quality-30 result is still smaller than the source"
+        );
 
         // Same when auto quality itself is already at the floor (block pattern -> Q30).
         let at_floor = jpeg_bytes(&block_pattern(320, 240), 97);
@@ -914,7 +990,10 @@ mod tests {
         assert!(out.target_missed);
         assert_eq!(out.quality, None, "PNG is lossless: quality does not apply");
 
-        let s = Settings { target_bytes: None, ..s };
+        let s = Settings {
+            target_bytes: None,
+            ..s
+        };
         let out = compress_bytes(&source, &s).unwrap();
         assert!(!out.target_missed);
     }
@@ -977,7 +1056,7 @@ mod tests {
         while i + 4 <= jpeg.len() && jpeg[i] == 0xFF {
             let marker = jpeg[i + 1];
             let len = usize::from(u16::from_be_bytes([jpeg[i + 2], jpeg[i + 3]]));
-            if matches!(marker, 0xC0 | 0xC1 | 0xC2) {
+            if matches!(marker, 0xC0..=0xC2) {
                 let n = usize::from(jpeg[i + 9]);
                 return (0..n).map(|c| jpeg[i + 10 + 3 * c + 1]).collect();
             }
@@ -1001,7 +1080,12 @@ mod tests {
         let source = fat_png_bytes(&image);
         let out = compress_bytes(&source, &settings(OutputFormat::Png)).unwrap();
         assert_eq!(out.codec, Codec::Png);
-        assert!(out.bytes.len() < source.len(), "{} vs {}", out.bytes.len(), source.len());
+        assert!(
+            out.bytes.len() < source.len(),
+            "{} vs {}",
+            out.bytes.len(),
+            source.len()
+        );
 
         let decoded = image::load_from_memory_with_format(&out.bytes, ImageFormat::Png).unwrap();
         assert_eq!(decoded.to_rgba8().into_raw(), image.to_rgba8().into_raw());

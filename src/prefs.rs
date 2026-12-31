@@ -1,54 +1,53 @@
-//! Preferences that outlive a run: the two switches in the settings card.
+//! Preferences that outlive a run: screenshot switches, encoding parameters and export location.
 //!
-//! `settings.json` lives in the per-user application data folder:
+//! `settings.json` lives in the per-user application data folder: Application Support/AnyPic
+//! on macOS, APPDATA/AnyPic on Windows, and XDG_CONFIG_HOME/anypic (or ~/.config/anypic) elsewhere.
+//! Missing or damaged files give safe defaults; reading never writes the file.
 //!
-//! - macOS: `~/Library/Application Support/AnyPic/settings.json`
-//! - Windows: `%APPDATA%\AnyPic\settings.json`
-//! - other (Linux, BSD, …): `$XDG_CONFIG_HOME/anypic/settings.json`, or
-//!   `~/.config/anypic/settings.json` when `XDG_CONFIG_HOME` is not set
-//!
-//! The file is a flat JSON object with two booleans:
-//!
-//! ```json
-//! {
-//!   "shot_shortcut": true,
-//!   "shot_copy_to_clipboard": true
-//! }
-//! ```
-//!
-//! It is written and read by hand on `std` alone. A missing file, an unreadable one or one that
-//! is not this shape gives the defaults — both switches on — so a damaged file never keeps the
-//! app from starting or from registering the screenshot hot key.
-//!
-//! **The v1 AnyPic app keeps its own settings in this same file** (`format`, `quality`,
-//! `presets`, …). So [`save`] never writes a bare two-field object over a file that has other
-//! members: the members v2 does not know are kept as they were written and only the two
-//! switches are set ([`merged`]). v1 reads its struct with Go's `encoding/json`, which ignores
-//! the two extra keys, so both apps can use the file. (When v1 itself saves its settings it
-//! rewrites the file from its struct and the two keys are gone; v2 then starts from the
-//! defaults again until a switch is flipped.)
+//! The v1 app shares this file. New settings use `v2_` keys rather than its `format`, `presets`,
+//! etc. [`merged`] keeps every unmanaged member's original JSON text. The two M4 screenshot
+//! keys retain their names and defaults. If v1 rewrites the file it can still drop our keys.
+//! JSON parsing and writing use `std` only; saves use a temporary file followed by rename.
 
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::compress::OutputFormat;
+
 const FILE_NAME: &str = "settings.json";
 
-/// The two switches of the settings card, as saved.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DestKind {
+    Beside,
+    Folder,
+}
+
+/// Stable values, not widget indices or unsubmitted input drafts.
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Prefs {
-    /// 「启用截图快捷键」: hold the system-wide screenshot hot key (⌥⌘S).
+    /// The user's saved intent, not a temporary hot-key registration failure.
     pub shot_shortcut: bool,
-    /// 「截图后复制到剪贴板」: put every saved screenshot on the clipboard as PNG.
     pub shot_copy_to_clipboard: bool,
+    pub format: OutputFormat,
+    /// Zero means no resize; otherwise one of the supported long-edge sizes.
+    pub resize_edge: u32,
+    /// Zero means off. Positive values are whole KiB, stored as bytes.
+    pub target_bytes: u64,
+    pub dest_kind: DestKind,
+    pub dest_folder: Option<PathBuf>,
 }
 
 impl Default for Prefs {
-    /// Both switches on, as on a fresh install.
     fn default() -> Self {
         Prefs {
             shot_shortcut: true,
             shot_copy_to_clipboard: true,
+            format: OutputFormat::Auto,
+            resize_edge: 0,
+            target_bytes: 0,
+            dest_kind: DestKind::Beside,
+            dest_folder: None,
         }
     }
 }
@@ -94,11 +93,16 @@ pub fn load(path: &Path) -> Prefs {
         .unwrap_or_default()
 }
 
-/// Writes `prefs` to `path`, creating the folder on the first save. Members of an existing
-/// file that are not the two switches are kept (see [`merged`]). The text goes to a temporary
-/// file next to the target first and is renamed over it, so an interrupted write leaves the
-/// old settings in place.
+/// Writes preferences on an explicit change, preserving unmanaged members (see [`merged`]).
+/// A temporary file followed by rename keeps the old file intact if a write fails.
 pub fn save(path: &Path, prefs: &Prefs) -> Result<(), String> {
+    if prefs
+        .dest_folder
+        .as_ref()
+        .is_some_and(|folder| folder.to_str().is_none())
+    {
+        return Err("导出目录不是有效的 UTF-8 路径，无法保存设置".to_owned());
+    }
     if let Some(dir) = path.parent()
         && !dir.as_os_str().is_empty()
     {
@@ -118,25 +122,54 @@ pub fn save(path: &Path, prefs: &Prefs) -> Result<(), String> {
     Ok(())
 }
 
-/// The file's text for a file of our own: one JSON object with the two switches.
+/// The managed members of a fresh settings file, in a stable order.
 pub fn to_json(prefs: &Prefs) -> String {
+    let format = match prefs.format {
+        OutputFormat::Auto | OutputFormat::Webp => "auto",
+        OutputFormat::Jpg => "jpg",
+        OutputFormat::Png => "png",
+    };
+    let dest = match prefs.dest_kind {
+        DestKind::Beside => "beside",
+        DestKind::Folder => "folder",
+    };
+    let folder = prefs
+        .dest_folder
+        .as_ref()
+        .map(|path| json_string(&path.to_string_lossy()))
+        .unwrap_or_else(|| "null".to_owned());
     format!(
-        "{{\n  \"shot_shortcut\": {},\n  \"shot_copy_to_clipboard\": {}\n}}\n",
-        prefs.shot_shortcut, prefs.shot_copy_to_clipboard
+        "{{\n  \"shot_shortcut\": {},\n  \"shot_copy_to_clipboard\": {},\n  \"v2_output_format\": \"{format}\",\n  \"v2_resize_long_edge\": {},\n  \"v2_target_bytes\": {},\n  \"v2_export_mode\": \"{dest}\",\n  \"v2_export_folder\": {folder}\n}}\n",
+        prefs.shot_shortcut, prefs.shot_copy_to_clipboard, prefs.resize_edge, prefs.target_bytes
     )
 }
 
-/// The text [`save`] writes. Without a usable existing file that is [`to_json`]. When
-/// `existing` is a JSON object with other members — the v1 AnyPic app keeps its settings in the
-/// same file — those members are written back exactly as they were and the two switches are
-/// set, so saving here never erases the other app's settings.
+fn json_string(value: &str) -> String {
+    let mut out = String::from("\"");
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            ch if ch <= '\u{1f}' => out.push_str(&format!("\\u{:04x}", ch as u32)),
+            ch => out.push(ch),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// The text [`save`] writes. Unmanaged keys and values retain their original JSON slices;
+/// only our seven managed fields are replaced. Explicit saves repair an unusable file.
 pub fn merged(existing: &str, prefs: &Prefs) -> String {
     let Some(members) = members(existing) else {
         return to_json(prefs);
     };
     let others: Vec<&Member<'_>> = members
         .iter()
-        .filter(|member| !is_switch(&member.key))
+        .filter(|member| !is_managed(&member.key))
         .collect();
     if others.is_empty() {
         return to_json(prefs);
@@ -149,17 +182,22 @@ pub fn merged(existing: &str, prefs: &Prefs) -> String {
         out.push_str(member.raw_value);
         out.push_str(",\n");
     }
-    out.push_str(&format!("  \"shot_shortcut\": {},\n", prefs.shot_shortcut));
-    out.push_str(&format!(
-        "  \"shot_copy_to_clipboard\": {}\n",
-        prefs.shot_copy_to_clipboard
-    ));
-    out.push_str("}\n");
+    let managed = to_json(prefs);
+    out.push_str(managed.strip_prefix("{\n").expect("our JSON object prefix"));
     out
 }
 
-fn is_switch(key: &str) -> bool {
-    matches!(key, "shot_shortcut" | "shot_copy_to_clipboard")
+fn is_managed(key: &str) -> bool {
+    matches!(
+        key,
+        "shot_shortcut"
+            | "shot_copy_to_clipboard"
+            | "v2_output_format"
+            | "v2_resize_long_edge"
+            | "v2_target_bytes"
+            | "v2_export_mode"
+            | "v2_export_folder"
+    )
 }
 
 /// Reads the text [`save`] writes (with or without the members of other apps). `None` when the
@@ -174,10 +212,54 @@ pub fn parse(text: &str) -> Option<Prefs> {
             "shot_copy_to_clipboard" => {
                 prefs.shot_copy_to_clipboard = switch_value(member.raw_value)?
             }
+            "v2_output_format" => {
+                prefs.format = match string_value(member.raw_value).as_deref() {
+                    Some("jpg") => OutputFormat::Jpg,
+                    Some("png") => OutputFormat::Png,
+                    _ => OutputFormat::Auto,
+                };
+            }
+            "v2_resize_long_edge" => {
+                prefs.resize_edge = member
+                    .raw_value
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|edge| matches!(edge, 0 | 800 | 1280 | 1600 | 1920 | 2560 | 3840))
+                    .unwrap_or(0);
+            }
+            "v2_target_bytes" => {
+                prefs.target_bytes = member
+                    .raw_value
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|bytes| bytes % 1024 == 0)
+                    .unwrap_or(0);
+            }
+            "v2_export_mode" => {
+                prefs.dest_kind = if string_value(member.raw_value).as_deref() == Some("folder") {
+                    DestKind::Folder
+                } else {
+                    DestKind::Beside
+                };
+            }
+            "v2_export_folder" => {
+                prefs.dest_folder = string_value(member.raw_value)
+                    .map(PathBuf::from)
+                    .filter(|path| path.is_absolute());
+            }
             _ => {}
         }
     }
     Some(prefs)
+}
+
+fn string_value(raw: &str) -> Option<String> {
+    let mut json = Json {
+        bytes: raw.as_bytes(),
+        at: 0,
+    };
+    let value = json.string()?;
+    (json.at == json.bytes.len()).then_some(value)
 }
 
 /// A switch is stored as the JSON literal `true` or `false` and nothing else.
@@ -427,7 +509,8 @@ mod tests {
     use super::*;
 
     fn temp_dir(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("anypic-prefs-test-{tag}-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("anypic-prefs-test-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         dir
     }
@@ -438,7 +521,8 @@ mod tests {
             Prefs::default(),
             Prefs {
                 shot_shortcut: true,
-                shot_copy_to_clipboard: true
+                shot_copy_to_clipboard: true,
+                ..Prefs::default()
             }
         );
     }
@@ -451,17 +535,19 @@ mod tests {
             let prefs = Prefs {
                 shot_shortcut,
                 shot_copy_to_clipboard,
+                ..Prefs::default()
             };
             let text = to_json(&prefs);
-            assert_eq!(parse(&text), Some(prefs), "{text}");
+            assert_eq!(parse(&text), Some(prefs.clone()), "{text}");
         }
         let text = to_json(&Prefs {
             shot_shortcut: false,
             shot_copy_to_clipboard: true,
+            ..Prefs::default()
         });
         assert_eq!(
             text,
-            "{\n  \"shot_shortcut\": false,\n  \"shot_copy_to_clipboard\": true\n}\n"
+            "{\n  \"shot_shortcut\": false,\n  \"shot_copy_to_clipboard\": true,\n  \"v2_output_format\": \"auto\",\n  \"v2_resize_long_edge\": 0,\n  \"v2_target_bytes\": 0,\n  \"v2_export_mode\": \"beside\",\n  \"v2_export_folder\": null\n}\n"
         );
     }
 
@@ -473,6 +559,7 @@ mod tests {
         let prefs = Prefs {
             shot_shortcut: false,
             shot_copy_to_clipboard: false,
+            ..Prefs::default()
         };
         save(&path, &prefs).unwrap();
         assert_eq!(load(&path), prefs);
@@ -482,6 +569,7 @@ mod tests {
         let again = Prefs {
             shot_shortcut: true,
             shot_copy_to_clipboard: false,
+            ..Prefs::default()
         };
         save(&path, &again).unwrap();
         assert_eq!(load(&path), again);
@@ -550,14 +638,16 @@ mod tests {
             parse("{\"shot_shortcut\": false}"),
             Some(Prefs {
                 shot_shortcut: false,
-                shot_copy_to_clipboard: true
+                shot_copy_to_clipboard: true,
+                ..Prefs::default()
             })
         );
         assert_eq!(
             parse(" { \"shot_copy_to_clipboard\" : false } "),
             Some(Prefs {
                 shot_shortcut: true,
-                shot_copy_to_clipboard: false
+                shot_copy_to_clipboard: false,
+                ..Prefs::default()
             })
         );
         assert_eq!(parse("{}"), Some(Prefs::default()));
@@ -575,7 +665,8 @@ mod tests {
             parse(text),
             Some(Prefs {
                 shot_shortcut: false,
-                shot_copy_to_clipboard: false
+                shot_copy_to_clipboard: false,
+                ..Prefs::default()
             })
         );
         // A byte-order mark in front is tolerated.
@@ -583,7 +674,8 @@ mod tests {
             parse("\u{feff}{\"shot_shortcut\": false}"),
             Some(Prefs {
                 shot_shortcut: false,
-                shot_copy_to_clipboard: true
+                shot_copy_to_clipboard: true,
+                ..Prefs::default()
             })
         );
         // The last of two equal keys wins, as in most JSON readers.
@@ -601,7 +693,8 @@ mod tests {
             parse(text),
             Some(Prefs {
                 shot_shortcut: false,
-                shot_copy_to_clipboard: true
+                shot_copy_to_clipboard: true,
+                ..Prefs::default()
             })
         );
     }
@@ -634,30 +727,28 @@ mod tests {
         let prefs = Prefs {
             shot_shortcut: false,
             shot_copy_to_clipboard: false,
+            ..Prefs::default()
         };
         let text = merged(V1_FILE, &prefs);
-        assert_eq!(parse(&text), Some(prefs));
+        assert_eq!(parse(&text), Some(prefs.clone()));
 
         // Every v1 member is still there with the exact text it had, and nothing else changed
         // except a comma and the two switch lines before the closing brace.
         let before = pairs(V1_FILE);
         let after = pairs(&text);
-        assert_eq!(after.len(), before.len() + 2);
+        assert_eq!(after.len(), before.len() + 7);
         for (key, raw) in &before {
             assert!(
                 after.contains(&(key.clone(), raw.clone())),
                 "{key} changed:\n{text}"
             );
         }
-        assert_eq!(after[after.len() - 2].0, "shot_shortcut");
-        assert_eq!(after[after.len() - 1].0, "shot_copy_to_clipboard");
-        assert_eq!(
-            text,
-            V1_FILE.replace(
-                "\"activePreset\": \"\"\n}\n",
-                "\"activePreset\": \"\",\n  \"shot_shortcut\": false,\n  \"shot_copy_to_clipboard\": false\n}\n"
-            )
-        );
+        assert_eq!(after[before.len()].0, "shot_shortcut");
+        assert_eq!(after[before.len() + 1].0, "shot_copy_to_clipboard");
+        for (key, _) in &after[before.len()..] {
+            assert!(is_managed(key));
+            assert_eq!(after.iter().filter(|(other, _)| other == key).count(), 1);
+        }
     }
 
     #[test]
@@ -670,6 +761,7 @@ mod tests {
         let prefs = Prefs {
             shot_shortcut: true,
             shot_copy_to_clipboard: false,
+            ..Prefs::default()
         };
         save(&path, &prefs).unwrap();
         assert_eq!(load(&path), prefs);
@@ -682,6 +774,7 @@ mod tests {
         let again = Prefs {
             shot_shortcut: false,
             shot_copy_to_clipboard: true,
+            ..Prefs::default()
         };
         save(&path, &again).unwrap();
         assert_eq!(load(&path), again);
@@ -698,12 +791,102 @@ mod tests {
         let prefs = Prefs {
             shot_shortcut: false,
             shot_copy_to_clipboard: false,
+            ..Prefs::default()
         };
         assert_eq!(merged("", &prefs), to_json(&prefs));
         assert_eq!(merged("not json", &prefs), to_json(&prefs));
         assert_eq!(merged("[1, 2]", &prefs), to_json(&prefs));
         assert_eq!(merged(&to_json(&Prefs::default()), &prefs), to_json(&prefs));
         assert_eq!(merged("{\"shot_shortcut\": true}", &prefs), to_json(&prefs));
+    }
+
+    #[test]
+    fn encoding_and_export_preferences_round_trip_with_escaped_paths() {
+        for format in [OutputFormat::Auto, OutputFormat::Jpg, OutputFormat::Png] {
+            for target_bytes in [0, 500 * 1024, 731 * 1024, u64::MAX / 1024 * 1024] {
+                let prefs = Prefs {
+                    format,
+                    resize_edge: 1280,
+                    target_bytes,
+                    dest_kind: DestKind::Folder,
+                    dest_folder: Some(PathBuf::from(
+                        "/tmp/图片 😀/quote\"-slash\\-tab\t-newline\n",
+                    )),
+                    ..Prefs::default()
+                };
+                let text = to_json(&prefs);
+                assert_eq!(parse(&text), Some(prefs.clone()), "{text}");
+                assert_eq!(parse(&merged(V1_FILE, &prefs)), Some(prefs));
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_new_fields_fall_back_without_discarding_valid_switches() {
+        let text = r#"{
+            "shot_shortcut": false,
+            "v2_output_format": "webp",
+            "v2_resize_long_edge": 999,
+            "v2_target_bytes": 123,
+            "v2_export_mode": "unknown",
+            "v2_export_folder": "relative/path"
+        }"#;
+        assert_eq!(
+            parse(text),
+            Some(Prefs {
+                shot_shortcut: false,
+                ..Prefs::default()
+            })
+        );
+        for raw in [
+            "-1",
+            "1.5",
+            "\"500\"",
+            "18446744073709551616",
+            "null",
+            "true",
+        ] {
+            let text = format!("{{\"shot_copy_to_clipboard\": false, \"v2_target_bytes\": {raw}}}");
+            assert_eq!(
+                parse(&text),
+                Some(Prefs {
+                    shot_copy_to_clipboard: false,
+                    ..Prefs::default()
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn managed_fields_replace_duplicates_and_leave_other_v2_keys_untouched() {
+        let existing = r#"{"v2_output_format":"jpg","v2_output_format":"png",
+            "v2_future": { "arr": [1, 2] }, "v2_export_folder":"/old"}"#;
+        let prefs = Prefs {
+            format: OutputFormat::Jpg,
+            target_bytes: 731 * 1024,
+            ..Prefs::default()
+        };
+        let text = merged(existing, &prefs);
+        assert_eq!(parse(&text), Some(prefs));
+        assert_eq!(text.matches("\"v2_output_format\"").count(), 1);
+        assert!(text.contains("\"v2_future\": { \"arr\": [1, 2] }"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_non_utf8_folder_is_not_lossily_saved_over_the_settings_file() {
+        use std::os::unix::ffi::OsStringExt;
+        let dir = temp_dir("non-utf8");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        fs::write(&path, V1_FILE).unwrap();
+        let prefs = Prefs {
+            dest_folder: Some(PathBuf::from(OsString::from_vec(b"/tmp/\xff".to_vec()))),
+            ..Prefs::default()
+        };
+        assert!(save(&path, &prefs).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), V1_FILE);
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[cfg(target_os = "macos")]

@@ -115,6 +115,16 @@ pub fn output_file_name(input: &Path, extension: &str) -> String {
 /// - Same bytes already there (re-exporting the same result): reused, returns that path.
 /// - Different file there: tries `-anypic-2.ext`, `-anypic-3.ext`, …
 pub fn write_unique(dir: &Path, file_name: &str, bytes: &[u8]) -> io::Result<PathBuf> {
+    write_unique_with(dir, file_name, bytes, |file, bytes| file.write_all(bytes))
+}
+
+/// The writer is passed in so tests can fail a partial write without filling a real disk.
+fn write_unique_with(
+    dir: &Path,
+    file_name: &str,
+    bytes: &[u8],
+    mut write: impl FnMut(&mut fs::File, &[u8]) -> io::Result<()>,
+) -> io::Result<PathBuf> {
     let (stem, extension) = match file_name.rsplit_once('.') {
         Some((stem, ext)) => (stem, ext),
         None => (file_name, ""),
@@ -128,9 +138,27 @@ pub fn write_unique(dir: &Path, file_name: &str, bytes: &[u8]) -> io::Result<Pat
             format!("{stem}-{n}.{extension}")
         };
         let path = dir.join(name);
-        match fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
             Ok(mut file) => {
-                file.write_all(bytes)?;
+                if let Err(error) = write(&mut file, bytes) {
+                    // Only this create_new branch owns the file. Never remove an existing or
+                    // reused output, and close our handle before removing it (also on Windows).
+                    drop(file);
+                    if let Err(cleanup) = fs::remove_file(&path) {
+                        return Err(io::Error::new(
+                            error.kind(),
+                            format!(
+                                "写入失败：{error}；清理未完成的文件 {} 失败：{cleanup}",
+                                path.display()
+                            ),
+                        ));
+                    }
+                    return Err(error);
+                }
                 return Ok(path);
             }
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
@@ -152,7 +180,8 @@ mod tests {
     use super::*;
 
     fn temp_dir(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("anypic-queue-test-{tag}-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("anypic-queue-test-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
@@ -160,10 +189,14 @@ mod tests {
 
     #[test]
     fn supported_extensions() {
-        for name in ["a.jpg", "a.JPG", "a.jpeg", "a.JPEG", "a.png", "a.PNG", "a.JpEg"] {
+        for name in [
+            "a.jpg", "a.JPG", "a.jpeg", "a.JPEG", "a.png", "a.PNG", "a.JpEg",
+        ] {
             assert!(is_supported_file(Path::new(name)), "{name}");
         }
-        for name in ["a.webp", "a.gif", "a.heic", "a.bmp", "a.tiff", "a.txt", "noext", "jpg"] {
+        for name in [
+            "a.webp", "a.gif", "a.heic", "a.bmp", "a.tiff", "a.txt", "noext", "jpg",
+        ] {
             assert!(!is_supported_file(Path::new(name)), "{name}");
         }
     }
@@ -179,7 +212,7 @@ mod tests {
         fs::write(dir.join("sub/e.txt"), b"x").unwrap();
         fs::write(dir.join("sub/deeper/f.png"), b"x").unwrap();
 
-        let first = collect_paths(&[dir.clone()], &[], MAX_BATCH);
+        let first = collect_paths(std::slice::from_ref(&dir), &[], MAX_BATCH);
         let names: Vec<String> = first
             .added
             .iter()
@@ -212,7 +245,11 @@ mod tests {
     fn collect_dedupes_same_file_given_twice_in_one_batch() {
         let dir = temp_dir("twice");
         fs::write(dir.join("one.jpg"), b"x").unwrap();
-        let report = collect_paths(&[dir.join("one.jpg"), dir.join(".").join("one.jpg")], &[], MAX_BATCH);
+        let report = collect_paths(
+            &[dir.join("one.jpg"), dir.join(".").join("one.jpg")],
+            &[],
+            MAX_BATCH,
+        );
         assert_eq!(report.added.len(), 1);
         assert_eq!(report.skipped_duplicates, 1);
         let _ = fs::remove_dir_all(&dir);
@@ -224,13 +261,13 @@ mod tests {
         for i in 0..5 {
             fs::write(dir.join(format!("{i}.png")), b"x").unwrap();
         }
-        let report = collect_paths(&[dir.clone()], &[], 3);
+        let report = collect_paths(std::slice::from_ref(&dir), &[], 3);
         assert_eq!(report.added.len(), 3);
         assert_eq!(report.skipped_over_limit, 2);
 
         // The queue already holds 2 items: only 1 more fits under a limit of 3.
         let existing = report.added[..2].to_vec();
-        let second = collect_paths(&[dir.clone()], &existing, 3);
+        let second = collect_paths(std::slice::from_ref(&dir), &existing, 3);
         assert_eq!(second.added.len(), 1);
         assert_eq!(second.added[0], dir.join("2.png"));
         assert_eq!(second.skipped_duplicates, 2);
@@ -240,7 +277,7 @@ mod tests {
         let mut queued = existing;
         queued.extend(second.added.clone());
         assert_eq!(queued.len(), 3);
-        let third = collect_paths(&[dir.clone()], &queued, 3);
+        let third = collect_paths(std::slice::from_ref(&dir), &queued, 3);
         assert!(third.added.is_empty());
         assert_eq!(third.skipped_duplicates, 3);
         assert_eq!(third.skipped_over_limit, 2);
@@ -250,10 +287,43 @@ mod tests {
 
     #[test]
     fn output_names_use_suffix_and_output_extension() {
-        assert_eq!(output_file_name(Path::new("/a/b/photo.JPG"), "jpg"), "photo-anypic.jpg");
-        assert_eq!(output_file_name(Path::new("my.photo.png"), "png"), "my.photo-anypic.png");
-        assert_eq!(output_file_name(Path::new("/x/旅行 2026.jpeg"), "png"), "旅行 2026-anypic.png");
+        assert_eq!(
+            output_file_name(Path::new("/a/b/photo.JPG"), "jpg"),
+            "photo-anypic.jpg"
+        );
+        assert_eq!(
+            output_file_name(Path::new("my.photo.png"), "png"),
+            "my.photo-anypic.png"
+        );
+        assert_eq!(
+            output_file_name(Path::new("/x/旅行 2026.jpeg"), "png"),
+            "旅行 2026-anypic.png"
+        );
         assert_eq!(output_file_name(Path::new("/"), "jpg"), "image-anypic.jpg");
+    }
+
+    #[test]
+    fn a_partial_export_is_removed_without_touching_an_existing_file() {
+        let dir = temp_dir("partial-write");
+        let existing = dir.join("photo-anypic.jpg");
+        fs::write(&existing, b"user file").unwrap();
+        let error = write_unique_with(&dir, "photo-anypic.jpg", b"our output", |file, bytes| {
+            file.write_all(&bytes[..3])?;
+            Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "injected write failure",
+            ))
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WriteZero);
+        assert_eq!(error.to_string(), "injected write failure");
+        assert_eq!(fs::read(&existing).unwrap(), b"user file");
+        assert!(!dir.join("photo-anypic-2.jpg").exists());
+        // A retry claims the same free name, rather than leaving a broken output behind.
+        let retry = write_unique(&dir, "photo-anypic.jpg", b"our output").unwrap();
+        assert_eq!(retry, dir.join("photo-anypic-2.jpg"));
+        assert_eq!(fs::read(retry).unwrap(), b"our output");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -279,7 +349,10 @@ mod tests {
         fs::write(dir.join("other-anypic.png"), b"user file").unwrap();
         let p5 = write_unique(&dir, "other-anypic.png", b"ours").unwrap();
         assert_eq!(p5, dir.join("other-anypic-2.png"));
-        assert_eq!(fs::read(dir.join("other-anypic.png")).unwrap(), b"user file");
+        assert_eq!(
+            fs::read(dir.join("other-anypic.png")).unwrap(),
+            b"user file"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

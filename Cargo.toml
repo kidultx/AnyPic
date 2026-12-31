@@ -1,8 +1,8 @@
 [package]
 name = "anypic"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2024"
-description = "AnyPic v2 (M4): a minimal batch image compressor with clipboard, screenshot, queue thumbnails and two saved switches, on Rust + CPUI"
+description = "AnyPic v2 (M5): screenshot compression with remembered settings, custom size targets and recoverable queues, on Rust + CPUI"
 license = "MIT"
 
 [dependencies]

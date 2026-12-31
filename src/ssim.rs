@@ -66,7 +66,12 @@ impl Prepared {
         let plane_b = gray_at(other, self.w, self.h);
         let mean_b = blur_plane(&plane_b, wu, hu);
         let squares_b: Vec<f64> = plane_b.iter().map(|v| v * v).collect();
-        let products: Vec<f64> = self.plane.iter().zip(&plane_b).map(|(a, b)| a * b).collect();
+        let products: Vec<f64> = self
+            .plane
+            .iter()
+            .zip(&plane_b)
+            .map(|(a, b)| a * b)
+            .collect();
         let mean_sq_b = blur_plane(&squares_b, wu, hu);
         let mean_ab = blur_plane(&products, wu, hu);
 
@@ -133,8 +138,10 @@ fn gray_row(img: &RgbImage, y: u32) -> Vec<f64> {
     let w = img.width() as usize;
     let start = y as usize * w * 3;
     img.as_raw()[start..start + w * 3]
-        .chunks_exact(3)
-        .map(|c| luma([c[0], c[1], c[2]]))
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .map(|c| luma(*c))
         .collect()
 }
 
@@ -430,7 +437,10 @@ mod tests {
         let prepared = Prepared::new(&a).unwrap();
         let direct = ssim(&a, &b).unwrap();
         let via_prepared = prepared.compare(&b).unwrap();
-        assert!((direct - via_prepared).abs() < 1e-12, "{direct} vs {via_prepared}");
+        assert!(
+            (direct - via_prepared).abs() < 1e-12,
+            "{direct} vs {via_prepared}"
+        );
     }
 
     #[test]
@@ -446,10 +456,20 @@ mod tests {
     #[test]
     fn streamed_luma_resample_matches_the_full_plane_reference() {
         // Downscale and upscale, so both branches of the tap weights are exercised.
-        for (sw, sh, dw, dh) in [(200u32, 150, 100, 75), (64, 48, 96, 72), (1600, 1200, 1024, 768)] {
+        for (sw, sh, dw, dh) in [
+            (200u32, 150, 100, 75),
+            (64, 48, 96, 72),
+            (1600, 1200, 1024, 768),
+        ] {
             let img = textured(sw, sh);
             let streamed = gray_at(&img, dw, dh);
-            let reference = resample_lanczos(&gray_plane(&img), sw as usize, sh as usize, dw as usize, dh as usize);
+            let reference = resample_lanczos(
+                &gray_plane(&img),
+                sw as usize,
+                sh as usize,
+                dw as usize,
+                dh as usize,
+            );
             assert_eq!(streamed.len(), reference.len());
             let worst = streamed
                 .iter()
@@ -464,7 +484,12 @@ mod tests {
     fn empty_image_has_no_score() {
         assert_eq!(ssim(&RgbImage::new(0, 0), &RgbImage::new(4, 4)), None);
         assert!(Prepared::new(&RgbImage::new(0, 0)).is_none());
-        assert!(Prepared::new(&RgbImage::new(4, 4)).unwrap().compare(&RgbImage::new(0, 4)).is_none());
+        assert!(
+            Prepared::new(&RgbImage::new(4, 4))
+                .unwrap()
+                .compare(&RgbImage::new(0, 4))
+                .is_none()
+        );
     }
 
     #[test]

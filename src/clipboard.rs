@@ -97,7 +97,12 @@ mod tests {
     fn transparent_png_input() -> Vec<u8> {
         let mut img = RgbaImage::new(40, 30);
         for (x, y, px) in img.enumerate_pixels_mut() {
-            *px = Rgba([(x * 6) as u8, (y * 8) as u8, 128, if x < 20 { 255 } else { 0 }]);
+            *px = Rgba([
+                (x * 6) as u8,
+                (y * 8) as u8,
+                128,
+                if x < 20 { 255 } else { 0 },
+            ]);
         }
         let mut out = Vec::new();
         DynamicImage::ImageRgba8(img)
@@ -107,7 +112,10 @@ mod tests {
     }
 
     fn temp_dir(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("anypic-clipboard-test-{tag}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "anypic-clipboard-test-{tag}-{}",
+            std::process::id()
+        ));
         let _ = fs::remove_dir_all(&dir);
         dir
     }
@@ -116,7 +124,10 @@ mod tests {
     fn jpeg_result_is_reencoded_as_png_with_the_same_pixels() {
         let output = compress_bytes(&jpeg_input(), &auto()).unwrap();
         assert_eq!(output.codec, Codec::Jpeg);
-        assert!(output.bytes.starts_with(&[0xff, 0xd8]), "expected a JPEG result");
+        assert!(
+            output.bytes.starts_with(&[0xff, 0xd8]),
+            "expected a JPEG result"
+        );
 
         let png = copy_png(&output).unwrap();
         assert!(png.starts_with(PNG_SIGNATURE));
@@ -145,7 +156,10 @@ mod tests {
         assert_eq!(copied.size(), (jpeg.width, jpeg.height));
         assert!(copied.png().starts_with(PNG_SIGNATURE));
         assert_eq!(copied.png(), copy_png(&jpeg).unwrap().as_slice());
-        assert_eq!(image::load_from_memory(copied.png()).unwrap().width(), jpeg.width);
+        assert_eq!(
+            image::load_from_memory(copied.png()).unwrap().width(),
+            jpeg.width
+        );
 
         let png = compress_bytes(&transparent_png_input(), &auto()).unwrap();
         let copied = clipboard_image(&png).unwrap();

@@ -1,4 +1,4 @@
-//! AnyPic v2 (M3): the smallest useful batch image compressor on Rust + CPUI.
+//! AnyPic v2 (M5): screenshot compression with remembered settings and recoverable queues.
 //!
 //! - Queue: add via the file dialog, by dropping files / folders onto the window, by pasting an
 //!   image from the clipboard (⌘V), or by taking a screenshot (「截图」 button or the global hot
@@ -53,7 +53,7 @@ use cpui::{
 use cpui_desktop::{Event as ShortcutEvent, GlobalShortcuts};
 
 use compress::{Codec, CompressError, Output, OutputFormat, Settings};
-use prefs::Prefs;
+use prefs::{DestKind, Prefs};
 use selection::{LogicalRect, to_pixel_rect};
 
 const ADD_DIALOG: &str = "anypic-add-images";
@@ -90,7 +90,46 @@ const RESIZE_OPTIONS: &[(u32, &str)] = &[
     (800, "长边 800"),
 ];
 /// `0` is off; the others are KiB so `1024` means 1 MB (1,048,576 bytes).
-const TARGET_OPTIONS: &[(u64, &str)] = &[(0, "关"), (500, "500 KB"), (1024, "1 MB"), (2048, "2 MB")];
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TargetChoice {
+    Off,
+    Preset(u64),
+    Custom,
+}
+
+impl TargetChoice {
+    fn from_kib(kib: u64) -> Self {
+        match kib {
+            0 => Self::Off,
+            500 | 1024 | 2048 => Self::Preset(kib),
+            _ => Self::Custom,
+        }
+    }
+}
+
+const TARGET_OPTIONS: &[(TargetChoice, &str)] = &[
+    (TargetChoice::Off, "关"),
+    (TargetChoice::Preset(500), "500 KB"),
+    (TargetChoice::Preset(1024), "1 MB"),
+    (TargetChoice::Preset(2048), "2 MB"),
+    (TargetChoice::Custom, "自定义（KB）"),
+];
+
+/// A normal batch preserves M4's unfinished-item behavior; explicit retries never include pending
+/// rows. Both paths share the same worker and result channel.
+#[derive(Clone, Copy)]
+enum CompressScope {
+    Unfinished,
+    Failed,
+    FailedItem(u64),
+}
+
+#[derive(Clone, Copy)]
+enum RowAction {
+    Copy(u64),
+    Retry(u64),
+    Remove(u64),
+}
 
 #[derive(Debug)]
 enum Status {
@@ -129,12 +168,6 @@ struct Item {
     thumb: Thumb,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum DestKind {
-    Beside,
-    Folder,
-}
-
 enum Notice {
     Info(String),
     Warn(String),
@@ -155,6 +188,31 @@ struct CopyDone {
     result: Result<ClipboardImage, String>,
     original_bytes: u64,
     output_bytes: u64,
+}
+
+struct CopyTask {
+    rx: Receiver<CopyDone>,
+    item_id: u64,
+    intent: u64,
+}
+
+struct PendingCopy {
+    image: ClipboardImage,
+    item_id: Option<u64>,
+    intent: u64,
+    /// Announced only when this intent is actually handed to the clipboard at frame end.
+    notice: Option<Notice>,
+}
+
+struct CopyFrame {
+    at: Duration,
+    had_input: bool,
+}
+
+struct FolderCheck {
+    folder: PathBuf,
+    rx: Receiver<bool>,
+    stale: bool,
 }
 
 fn overlay_window() -> Window {
@@ -215,7 +273,9 @@ struct OverlayState {
 enum ShotPhase {
     Idle,
     /// Main window hidden, waiting for `screencapture`.
-    Capturing { target: TargetMonitor },
+    Capturing {
+        target: TargetMonitor,
+    },
     /// Full-screen overlay open with the frozen screenshot.
     Overlay(OverlayState),
 }
@@ -277,12 +337,14 @@ fn open_shot_shortcut(shortcut: Shortcut) -> Result<Box<dyn HotKey>, Notice> {
         eprintln!("[anypic] global shortcuts unavailable: {error}");
         Notice::Warn(format!("全局快捷键不可用（{error}），请用「截图」按钮。"))
     })?;
-    shortcuts.register(shortcut, "AnyPic 截图").map_err(|error| {
-        eprintln!("[anypic] register {shortcut}: {error}");
-        Notice::Warn(format!(
-            "全局快捷键 {shortcut} 注册失败（{error}），请用「截图」按钮。"
-        ))
-    })?;
+    shortcuts
+        .register(shortcut, "AnyPic 截图")
+        .map_err(|error| {
+            eprintln!("[anypic] register {shortcut}: {error}");
+            Notice::Warn(format!(
+                "全局快捷键 {shortcut} 注册失败（{error}），请用「截图」按钮。"
+            ))
+        })?;
     Ok(Box::new(shortcuts))
 }
 
@@ -291,22 +353,32 @@ struct AnyPicApp {
     // Settings controls' backing state (selects work on plain integers).
     format: OutputFormat,
     resize_edge: u32,
+    /// Effective target; typing into the custom field never changes it until Apply / Enter.
     target_kib: u64,
+    target_choice: TargetChoice,
+    custom_target_input: String,
+    custom_target_error: Option<String>,
     /// Snapshot of `settings()` last frame; a difference means the user changed a control and
     /// existing results are stale.
     last_settings: Settings,
     dest_kind: DestKind,
     dest_folder: Option<PathBuf>,
+    /// Metadata can block on a disconnected network mount. Never query it from a UI pass.
+    folder_check: Option<FolderCheck>,
+    checked_folder: Option<(PathBuf, bool)>,
     stage: Stage,
     notice: Option<Notice>,
     /// 「启用截图快捷键」: hold the system-wide hot key (⌥⌘S). Off means nothing is registered
     /// with the system at all.
     shot_shortcut_enabled: bool,
+    /// Saved user intent, kept even if startup registration is temporarily refused.
+    shot_shortcut_requested: bool,
     /// 「截图后复制到剪贴板」: put every saved screenshot on the clipboard as PNG.
     shot_copy_to_clipboard: bool,
-    /// Where the two switches are saved (`settings.json`). `None` in tests and when the
-    /// environment names no home folder: nothing is read or written then.
+    /// No path in tests or when the environment names no home folder.
     prefs_path: Option<PathBuf>,
+    /// Last submitted snapshot, including failed saves, so drawing never repeats disk writes.
+    last_prefs: Prefs,
     /// System-wide screenshot hot key, while the switch is on and the system let us register it.
     shortcuts: Option<Box<dyn HotKey>>,
     /// The screenshot shortcut (⌥⌘S), for the switch, tooltips and messages.
@@ -322,10 +394,14 @@ struct AnyPicApp {
     overlay_finished: bool,
     /// Whether the overlay's NSWindow was raised above the menu bar and Dock this time.
     overlay_raised: bool,
-    /// Background PNG transcode for 「复制」; at most one runs at a time.
-    copy_rx: Option<Receiver<CopyDone>>,
-    /// PNG ready for `ui.copy_image`, handed over on the next main-window frame.
-    pending_copy: Option<ClipboardImage>,
+    /// Kept until the worker finishes, even after its intent becomes stale: truly single-flight.
+    copy_task: Option<CopyTask>,
+    /// Latest accepted clipboard intent. Older workers and pending images cannot commit.
+    copy_intent: u64,
+    /// Checked and handed to `ui.copy_image` in a separate input-free main-window frame.
+    pending_copy: Option<PendingCopy>,
+    /// A frame can contain multiple UI passes; an input-bearing frame stays blocked in all of them.
+    copy_frame: Option<CopyFrame>,
     /// Next item id (see [`Item::id`]).
     next_id: u64,
     /// Bumped by `clear_queue`: thumbnail jobs from before are then skipped undecoded.
@@ -349,14 +425,21 @@ impl AnyPicApp {
             format: initial.format,
             resize_edge: 0,
             target_kib: 0,
+            target_choice: TargetChoice::Off,
+            custom_target_input: "500".to_owned(),
+            custom_target_error: None,
             last_settings: initial,
             dest_kind: DestKind::Beside,
             dest_folder: None,
+            folder_check: None,
+            checked_folder: None,
             stage: Stage::Idle,
             notice: None,
             shot_shortcut_enabled: true,
+            shot_shortcut_requested: true,
             shot_copy_to_clipboard: true,
             prefs_path: None,
+            last_prefs: Prefs::default(),
             shortcuts: None,
             shot_shortcut,
             hotkey_pending: false,
@@ -364,8 +447,10 @@ impl AnyPicApp {
             shot_inbox: None,
             overlay_finished: false,
             overlay_raised: false,
-            copy_rx: None,
+            copy_task: None,
+            copy_intent: 0,
             pending_copy: None,
+            copy_frame: None,
             next_id: 1,
             thumb_epoch: Arc::new(AtomicU64::new(0)),
             thumb_queue: Vec::new(),
@@ -373,34 +458,63 @@ impl AnyPicApp {
         }
     }
 
-    /// An app that reads the two switches from `path` — a missing or damaged file gives the
-    /// defaults, both on — and saves them there from now on.
+    /// Loads without writing. Initial snapshots already match the restored values, so the
+    /// first frame cannot invalidate results or rewrite a shared / damaged settings file.
     fn with_prefs(path: PathBuf) -> Self {
         let saved = prefs::load(&path);
         let mut app = Self::new();
         app.prefs_path = Some(path);
         app.shot_shortcut_enabled = saved.shot_shortcut;
+        app.shot_shortcut_requested = saved.shot_shortcut;
         app.shot_copy_to_clipboard = saved.shot_copy_to_clipboard;
+        app.format = saved.format;
+        app.resize_edge = saved.resize_edge;
+        app.target_kib = saved.target_bytes / 1024;
+        app.target_choice = TargetChoice::from_kib(app.target_kib);
+        if app.target_kib > 0 {
+            app.custom_target_input = app.target_kib.to_string();
+        }
+        app.dest_kind = saved.dest_kind;
+        app.dest_folder = saved.dest_folder;
+        app.last_settings = app.settings();
+        app.last_prefs = app.prefs();
+        if app.dest_kind == DestKind::Folder && app.dest_folder.is_none() {
+            app.notice = Some(Notice::Warn(
+                "保存的导出目录不可用，请重新选择文件夹。".to_owned(),
+            ));
+        }
         app
     }
 
-    /// The two switches as they are on screen.
     fn prefs(&self) -> Prefs {
         Prefs {
-            shot_shortcut: self.shot_shortcut_enabled,
+            shot_shortcut: self.shot_shortcut_requested,
             shot_copy_to_clipboard: self.shot_copy_to_clipboard,
+            format: self.format,
+            resize_edge: self.resize_edge,
+            target_bytes: self.settings().target_bytes.unwrap_or(0),
+            dest_kind: self.dest_kind,
+            dest_folder: self.dest_folder.clone(),
         }
     }
 
-    /// Writes the two switches to the settings file. A failure is shown in the window; the
-    /// switches themselves keep working for this run.
+    /// One attempt per explicit change, including failed attempts. Drawing a frame never retries
+    /// a failed save indefinitely; another user change can try again.
     fn save_prefs(&mut self) {
+        let prefs = self.prefs();
+        self.last_prefs = prefs.clone();
         let Some(path) = &self.prefs_path else {
             return;
         };
-        if let Err(error) = prefs::save(path, &self.prefs()) {
+        if let Err(error) = prefs::save(path, &prefs) {
             eprintln!("[anypic] save settings: {error}");
             self.notice = Some(Notice::Warn(format!("设置保存失败：{error}")));
+        }
+    }
+
+    fn sync_prefs(&mut self) {
+        if self.prefs() != self.last_prefs {
+            self.save_prefs();
         }
     }
 
@@ -438,7 +552,11 @@ impl AnyPicApp {
         open: impl FnOnce(Shortcut) -> Result<Box<dyn HotKey>, Notice>,
         waker: Waker,
     ) {
+        self.shot_shortcut_requested = self.shot_shortcut_enabled;
         self.apply_shot_shortcut(open);
+        // An explicit failed toggle retains M4's off-on-refusal behavior. A startup refusal,
+        // which calls apply_shot_shortcut directly, must not alter the saved user's intent.
+        self.shot_shortcut_requested = self.shot_shortcut_enabled;
         if let Some(shortcuts) = &self.shortcuts {
             shortcuts.wake_with(waker);
         }
@@ -466,8 +584,49 @@ impl AnyPicApp {
         Settings {
             format: self.format,
             resize_long_edge: (self.resize_edge > 0).then_some(self.resize_edge),
-            target_bytes: (self.target_kib > 0).then_some(self.target_kib * 1024),
+            target_bytes: self.target_kib.checked_mul(1024).filter(|bytes| *bytes > 0),
         }
+    }
+
+    fn select_target(&mut self, choice: TargetChoice) {
+        if self.busy() {
+            return;
+        }
+        self.target_choice = choice;
+        self.custom_target_error = None;
+        match choice {
+            TargetChoice::Off => self.target_kib = 0,
+            TargetChoice::Preset(kib) => self.target_kib = kib,
+            TargetChoice::Custom => {
+                if self.target_kib > 0 {
+                    self.custom_target_input = self.target_kib.to_string();
+                }
+            }
+        }
+    }
+
+    fn apply_custom_target(&mut self) -> bool {
+        if self.busy() {
+            return false;
+        }
+        match parse_target_kib(&self.custom_target_input) {
+            Ok(kib) => {
+                self.target_kib = kib;
+                self.custom_target_error = None;
+                true
+            }
+            Err(error) => {
+                self.custom_target_error = Some(error);
+                false
+            }
+        }
+    }
+
+    fn failed_count(&self) -> usize {
+        self.items
+            .iter()
+            .filter(|item| matches!(item.status, Status::Failed(_)))
+            .count()
     }
 
     fn pending_count(&self) -> usize {
@@ -478,9 +637,82 @@ impl AnyPicApp {
     }
 
     fn can_export(&self) -> bool {
-        let has_result = self.items.iter().any(|item| matches!(item.status, Status::Done(_)));
-        let has_destination = self.dest_kind == DestKind::Beside || self.dest_folder.is_some();
+        let has_result = self
+            .items
+            .iter()
+            .any(|item| matches!(item.status, Status::Done(_)));
+        let has_destination = self.dest_kind == DestKind::Beside
+            || self.dest_folder.as_ref().is_some_and(|folder| {
+                !matches!(&self.checked_folder, Some((checked, false)) if checked == folder)
+            });
         has_result && has_destination
+    }
+
+    fn set_export_folder(&mut self, folder: PathBuf) {
+        if self.busy() {
+            return;
+        }
+        self.dest_folder = Some(folder);
+        self.checked_folder = None;
+        if let Some(check) = &mut self.folder_check {
+            check.stale = true;
+        }
+    }
+
+    /// One metadata worker at a time, once per selected path; redraws never query the filesystem.
+    /// While an old mount is slow, a newly selected folder can still export through its worker.
+    fn request_folder_check(&mut self, waker: Waker) {
+        if self.dest_kind != DestKind::Folder || self.folder_check.is_some() {
+            return;
+        }
+        let Some(folder) = &self.dest_folder else {
+            return;
+        };
+        if self
+            .checked_folder
+            .as_ref()
+            .is_some_and(|(checked, _)| checked == folder)
+        {
+            return;
+        }
+        let folder = folder.clone();
+        let path = folder.clone();
+        let (tx, rx) = mpsc::channel();
+        self.folder_check = Some(FolderCheck {
+            folder,
+            rx,
+            stale: false,
+        });
+        std::thread::spawn(move || {
+            let available = path.is_dir();
+            let _ = tx.send(available);
+            waker.wake();
+        });
+    }
+
+    fn drain_folder_check(&mut self) {
+        let Some(check) = &self.folder_check else {
+            return;
+        };
+        let available = match check.rx.try_recv() {
+            Ok(available) => available,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => false,
+        };
+        let folder = check.folder.clone();
+        let stale = check.stale;
+        self.folder_check = None;
+        if !stale
+            && self.dest_kind == DestKind::Folder
+            && self.dest_folder.as_ref() == Some(&folder)
+        {
+            self.checked_folder = Some((folder, available));
+            if !available {
+                self.notice = Some(Notice::Warn(
+                    "保存的导出目录不可用，请重新选择文件夹。".to_owned(),
+                ));
+            }
+        }
     }
 
     /// Drains the file dialog results and dropped files for this frame.
@@ -492,14 +724,17 @@ impl AnyPicApp {
                 self.add_paths(&paths);
             }
         }
-        if let Some(paths) = ui.file_dialog_result(EXPORT_DIR_DIALOG) {
-            if let Some(dir) = paths.first() {
-                self.dest_folder = Some(dir.clone());
-            }
+        if let Some(paths) = ui.file_dialog_result(EXPORT_DIR_DIALOG)
+            && !busy
+            && let Some(dir) = paths.first()
+        {
+            self.set_export_folder(dir.clone());
         }
         if !dropped.is_empty() {
             if busy {
-                self.notice = Some(Notice::Warn("正在压缩 / 导出，完成后再添加新的图片。".to_owned()));
+                self.notice = Some(Notice::Warn(
+                    "正在压缩 / 导出，完成后再添加新的图片。".to_owned(),
+                ));
             } else {
                 self.add_paths(&dropped);
             }
@@ -507,6 +742,12 @@ impl AnyPicApp {
     }
 
     fn add_paths(&mut self, paths: &[PathBuf]) -> queue::AddReport {
+        if self.busy() {
+            self.notice = Some(Notice::Warn(
+                "正在压缩 / 导出，完成后再添加新的图片。".to_owned(),
+            ));
+            return queue::AddReport::default();
+        }
         let existing: Vec<PathBuf> = self.items.iter().map(|item| item.path.clone()).collect();
         let report = queue::collect_paths(paths, &existing, queue::MAX_BATCH);
 
@@ -581,7 +822,7 @@ impl AnyPicApp {
             .and_then(|dir| clipboard::save_pasted(image.png(), &dir, &paths::timestamp()));
         match saved {
             Ok(path) => {
-                let report = self.add_paths(&[path.clone()]);
+                let report = self.add_paths(std::slice::from_ref(&path));
                 if report.added.iter().any(|added| added == &path) {
                     self.notice = Some(Notice::Info(format!(
                         "已粘贴剪贴板图片 · {width} × {height} px → {}",
@@ -596,15 +837,26 @@ impl AnyPicApp {
     /// 「复制」: encode the compressed result as PNG on a worker thread (JPEG results are decoded
     /// and re-encoded; PNG results are already done), then hand it to `ui.copy_image` on the next
     /// frame.
-    fn start_copy(&mut self, index: usize, waker: Waker) {
-        let Status::Done(output) = &self.items[index].status else {
-            return;
+    fn start_copy(&mut self, id: u64, waker: Waker) -> bool {
+        if self.copy_task.is_some() {
+            return false;
+        }
+        let Some(item) = self.items.iter().find(|item| item.id == id) else {
+            return false;
+        };
+        let Status::Done(output) = &item.status else {
+            return false;
         };
         let output = Arc::clone(output);
-        let original_bytes = self.items[index].original_bytes;
+        let original_bytes = item.original_bytes;
         let output_bytes = output.bytes.len() as u64;
+        self.invalidate_copy();
         let (tx, rx) = mpsc::channel();
-        self.copy_rx = Some(rx);
+        self.copy_task = Some(CopyTask {
+            rx,
+            item_id: id,
+            intent: self.copy_intent,
+        });
         std::thread::spawn(move || {
             let result = clipboard::clipboard_image(&output);
             let _ = tx.send(CopyDone {
@@ -614,49 +866,130 @@ impl AnyPicApp {
             });
             waker.wake();
         });
+        true
     }
 
-    /// Applies a finished copy job (called from `App::update`).
+    /// Cancel the intent, not the worker. Its receiver remains until it completes, preventing
+    /// an invalidation followed by another click from creating parallel PNG transcodes.
+    fn invalidate_copy(&mut self) {
+        self.copy_intent = self.copy_intent.wrapping_add(1);
+        self.pending_copy = None;
+        if let Some(frame) = &mut self.copy_frame {
+            frame.had_input = true;
+        }
+    }
+
+    fn copy_is_current(&self, item_id: u64, intent: u64) -> bool {
+        self.copy_intent == intent && self.items.iter().any(|item| item.id == item_id)
+    }
+
     fn drain_copy(&mut self) {
-        let Some(rx) = &self.copy_rx else {
+        let Some(task) = &self.copy_task else {
             return;
         };
-        match rx.try_recv() {
+        let (id, intent) = (task.item_id, task.intent);
+        match task.rx.try_recv() {
             Ok(done) => {
-                self.copy_rx = None;
+                self.copy_task = None;
+                if !self.copy_is_current(id, intent) {
+                    return;
+                }
                 match done.result {
                     Ok(image) => {
-                        self.pending_copy = Some(image);
-                        self.notice = Some(Notice::Info(format!(
-                            "已复制压缩结果 · 原 {} → {}",
-                            format_bytes(done.original_bytes),
-                            format_bytes(done.output_bytes)
-                        )));
+                        self.pending_copy = Some(PendingCopy {
+                            image,
+                            item_id: Some(id),
+                            intent,
+                            notice: Some(Notice::Info(format!(
+                                "已复制压缩结果 · 原 {} → {}",
+                                format_bytes(done.original_bytes),
+                                format_bytes(done.output_bytes)
+                            ))),
+                        });
                     }
-                    Err(error) => {
-                        self.notice = Some(Notice::Warn(format!("复制失败：{error}")))
-                    }
+                    Err(error) => self.notice = Some(Notice::Warn(format!("复制失败：{error}"))),
                 }
             }
             Err(TryRecvError::Empty) => {}
             Err(TryRecvError::Disconnected) => {
-                self.copy_rx = None;
-                self.notice = Some(Notice::Warn("复制失败：编码线程意外退出".to_owned()));
+                self.copy_task = None;
+                if self.copy_is_current(id, intent) {
+                    self.notice = Some(Notice::Warn("复制失败：编码线程意外退出".to_owned()));
+                }
             }
         }
     }
 
-    /// 「截图后复制到剪贴板」: hands the saved screenshot's PNG to `ui.copy_image` on the next
-    /// main-window frame, the same way 「复制」 does. `None` when the switch is off — the
-    /// clipboard is not touched at all then. `Some(Err)` means the bytes were not a PNG the
-    /// clipboard accepts.
+    /// Returns only the latest still-valid image. Kept separate from UI submission for tests.
+    fn take_pending_copy(&mut self) -> Option<PendingCopy> {
+        self.pending_copy.take().filter(|pending| {
+            pending.intent == self.copy_intent
+                && pending
+                    .item_id
+                    .is_none_or(|id| self.items.iter().any(|item| item.id == id))
+        })
+    }
+
+    /// CPUI can hold Enter for a later pass after Tab. Remember input for the whole frame,
+    /// rather than committing in an early pass before that later action can invalidate it.
+    fn begin_copy_frame(&mut self, ui: &Ui<'_>) {
+        let at = ui.elapsed();
+        let input = ui.input();
+        let had_input = input.pressed
+            || input.released
+            || input.down
+            || input.secondary
+            || input.middle_pressed
+            || input.middle_released
+            || input.cancel
+            || !input.keys.is_empty()
+            || !input.shortcuts.is_empty()
+            || !input.text.is_empty()
+            || !input.dropped.is_empty()
+            || input.file_dialog.is_some()
+            || input.scroll != 0.0
+            || input.scroll_x != 0.0;
+        match &mut self.copy_frame {
+            Some(frame) if frame.at == at => frame.had_input |= had_input,
+            frame => *frame = Some(CopyFrame { at, had_input }),
+        }
+    }
+
+    fn commit_copy(&mut self, ui: &mut Ui<'_>) {
+        if self.pending_copy.is_some()
+            && self
+                .copy_frame
+                .as_ref()
+                .is_some_and(|frame| frame.had_input)
+        {
+            ui.request_repaint();
+            return;
+        }
+        if let Some(pending) = self.take_pending_copy() {
+            ui.copy_image(pending.image);
+            if let Some(notice) = pending.notice {
+                self.notice = Some(notice);
+                // The notice is drawn before this final commit, so show it on the next frame.
+                ui.waker().wake();
+            }
+        }
+    }
+
+    /// Off means no clipboard intent at all. A successful screenshot supersedes an older row
+    /// copy, without dropping that worker's receiver or launching another worker.
     fn copy_screenshot(&mut self, png: Vec<u8>) -> Option<Result<(), String>> {
         if !self.shot_copy_to_clipboard {
             return None;
         }
+        self.invalidate_copy();
         match ClipboardImage::from_png(png) {
             Some(image) => {
-                self.pending_copy = Some(image);
+                self.pending_copy = Some(PendingCopy {
+                    image,
+                    item_id: None,
+                    intent: self.copy_intent,
+                    notice: None,
+                });
                 Some(Ok(()))
             }
             None => {
@@ -800,11 +1133,11 @@ impl AnyPicApp {
             }
         }
         let (mut window_w, mut window_h) = ui.window_size();
-        if window_w <= 0.0 || window_h <= 0.0 {
-            if let ShotPhase::Overlay(overlay) = &self.shot {
-                window_w = overlay.target.bounds.w;
-                window_h = overlay.target.bounds.h;
-            }
+        if (window_w <= 0.0 || window_h <= 0.0)
+            && let ShotPhase::Overlay(overlay) = &self.shot
+        {
+            window_w = overlay.target.bounds.w;
+            window_h = overlay.target.bounds.h;
         }
         let input = ui.input();
         let pointer = input.pointer;
@@ -821,62 +1154,59 @@ impl AnyPicApp {
         ui.set_cursor(CursorIcon::Crosshair);
 
         let mut end: Option<OverlayEnd> = None;
-        if let ShotPhase::Overlay(overlay) = &mut self.shot {
-            if !overlay.ended {
-                let clamp = |p: (f32, f32)| {
-                    (
-                        p.0.clamp(0.0, window_w.max(0.0)),
-                        p.1.clamp(0.0, window_h.max(0.0)),
-                    )
-                };
-                if escape || secondary || input_cancelled {
-                    end = Some(OverlayEnd::Cancelled);
-                } else {
-                    if pressed && let Some(p) = pointer {
-                        let p = clamp(p);
-                        overlay.drag = Some(Drag {
-                            start: p,
-                            current: p,
-                        });
+        if let ShotPhase::Overlay(overlay) = &mut self.shot
+            && !overlay.ended
+        {
+            let clamp = |p: (f32, f32)| {
+                (
+                    p.0.clamp(0.0, window_w.max(0.0)),
+                    p.1.clamp(0.0, window_h.max(0.0)),
+                )
+            };
+            if escape || secondary || input_cancelled {
+                end = Some(OverlayEnd::Cancelled);
+            } else {
+                if pressed && let Some(p) = pointer {
+                    let p = clamp(p);
+                    overlay.drag = Some(Drag {
+                        start: p,
+                        current: p,
+                    });
+                }
+                if let Some(drag) = &mut overlay.drag {
+                    if let Some(p) = pointer {
+                        drag.current = clamp(p);
                     }
-                    if let Some(drag) = &mut overlay.drag {
-                        if let Some(p) = pointer {
-                            drag.current = clamp(p);
-                        }
-                        if released {
-                            let selection = LogicalRect::from_drag(
-                                drag.start,
-                                drag.current,
+                    if released {
+                        let selection =
+                            LogicalRect::from_drag(drag.start, drag.current, (window_w, window_h));
+                        if !selection.is_drag() {
+                            end = Some(OverlayEnd::TooSmall);
+                        } else {
+                            match to_pixel_rect(
+                                selection,
                                 (window_w, window_h),
-                            );
-                            if !selection.is_drag() {
-                                end = Some(OverlayEnd::TooSmall);
-                            } else {
-                                match to_pixel_rect(
-                                    selection,
-                                    (window_w, window_h),
-                                    overlay.capture.size(),
-                                ) {
-                                    Some(rect) => {
-                                        let stamp = paths::timestamp();
-                                        let saved = paths::pictures_dir().and_then(|dir| {
-                                            capture::save_crop(&overlay.capture, rect, &dir, &stamp)
-                                        });
-                                        end = Some(match saved {
-                                            Ok(saved) => OverlayEnd::Saved(saved),
-                                            Err(error) => OverlayEnd::Failed(error),
-                                        });
-                                    }
-                                    None => end = Some(OverlayEnd::TooSmall),
+                                overlay.capture.size(),
+                            ) {
+                                Some(rect) => {
+                                    let stamp = paths::timestamp();
+                                    let saved = paths::pictures_dir().and_then(|dir| {
+                                        capture::save_crop(&overlay.capture, rect, &dir, &stamp)
+                                    });
+                                    end = Some(match saved {
+                                        Ok(saved) => OverlayEnd::Saved(saved),
+                                        Err(error) => OverlayEnd::Failed(error),
+                                    });
                                 }
+                                None => end = Some(OverlayEnd::TooSmall),
                             }
                         }
                     }
                 }
-                if end.is_some() {
-                    overlay.ended = true;
-                    overlay.drag = None;
-                }
+            }
+            if end.is_some() {
+                overlay.ended = true;
+                overlay.drag = None;
             }
         }
 
@@ -892,20 +1222,26 @@ impl AnyPicApp {
                     );
                     // 「截图后复制到剪贴板」: the PNG that was just written goes on the
                     // clipboard, through the same `pending_copy` path as 「复制」.
-                    let copied = self.copy_screenshot(saved.png.clone());
-                    let report = self.add_paths(&[saved.path.clone()]);
+                    let report = self.add_paths(std::slice::from_ref(&saved.path));
                     if report.added.iter().any(|added| added == &saved.path) {
+                        let copied = self.copy_screenshot(saved.png);
                         let name = saved
                             .path
                             .file_name()
                             .map(|n| n.to_string_lossy().into_owned())
                             .unwrap_or_default();
-                        self.notice = Some(saved_shot_notice(
-                            saved.width,
-                            saved.height,
-                            &name,
-                            copied.as_ref(),
-                        ));
+                        let notice =
+                            saved_shot_notice(saved.width, saved.height, &name, copied.as_ref());
+                        if matches!(copied, Some(Ok(()))) {
+                            if let Some(pending) = &mut self.pending_copy {
+                                pending.notice = Some(notice);
+                            }
+                            // Do not claim the clipboard write before the main-window commit.
+                            self.notice =
+                                Some(saved_shot_notice(saved.width, saved.height, &name, None));
+                        } else {
+                            self.notice = Some(notice);
+                        }
                     }
                 }
                 OverlayEnd::Cancelled => {
@@ -1003,13 +1339,17 @@ impl AnyPicApp {
             let max_y = (rect.y + rect.h - pill_h - 8.0).max(rect.y + 8.0);
             lx = lx.clamp(rect.x + 8.0, max_x);
             ly = ly.clamp(rect.y + 8.0, max_y);
-            draw_pill(frame, lx, ly, pill_w, pill_h, &label, font, clip);
+            draw_pill(frame, Rect::new(lx, ly, pill_w, pill_h), &label, font, clip);
         }
     }
 
     /// Settings changed: every existing result is stale, so reset rows to pending (dropping the
     /// compressed bytes) and put the main button back to 「压缩」.
     fn on_settings_changed(&mut self) {
+        if self.busy() {
+            return;
+        }
+        self.invalidate_copy();
         self.last_settings = self.settings();
         for item in &mut self.items {
             if !matches!(item.status, Status::Pending) {
@@ -1024,6 +1364,10 @@ impl AnyPicApp {
     }
 
     fn clear_queue(&mut self) {
+        if self.busy() {
+            return;
+        }
+        self.invalidate_copy();
         self.items.clear();
         // Queued and in-flight thumbnail decodes belong to rows that are gone now.
         self.thumb_queue.clear();
@@ -1032,16 +1376,73 @@ impl AnyPicApp {
         self.notice = None;
     }
 
+    fn remove_item(&mut self, id: u64) -> bool {
+        if self.busy() {
+            return false;
+        }
+        let Some(index) = self.items.iter().position(|item| item.id == id) else {
+            return false;
+        };
+        if self
+            .copy_task
+            .as_ref()
+            .is_some_and(|task| task.item_id == id)
+            || self
+                .pending_copy
+                .as_ref()
+                .is_some_and(|pending| pending.item_id == Some(id))
+        {
+            self.invalidate_copy();
+        }
+        let item = self.items.remove(index);
+        self.thumb_queue.retain(|(job_id, _)| *job_id != id);
+        // In-flight thumbnails use IDs, so they can finish safely without cancelling other rows.
+        self.reconcile_queue_stage();
+        self.notice = Some(Notice::Info(format!(
+            "已移出队列 · {}（文件未删除）",
+            item.name
+        )));
+        true
+    }
+
+    fn reconcile_queue_stage(&mut self) {
+        if self.busy() {
+            return;
+        }
+        self.stage = if self.items.is_empty() || self.pending_count() > 0 {
+            Stage::Idle
+        } else if matches!(self.stage, Stage::Exported) {
+            Stage::Exported
+        } else {
+            Stage::Done
+        };
+    }
+
     fn start_compress(&mut self, waker: Waker) {
+        self.start_compress_scope(CompressScope::Unfinished, waker);
+    }
+
+    fn start_compress_scope(&mut self, scope: CompressScope, waker: Waker) -> bool {
+        if self.busy() || !matches!(self.shot, ShotPhase::Idle) {
+            return false;
+        }
         let jobs: Vec<(usize, PathBuf)> = self
             .items
             .iter()
             .enumerate()
-            .filter(|(_, item)| !matches!(item.status, Status::Done(_) | Status::Working))
+            .filter(|(_, item)| match scope {
+                CompressScope::Unfinished => {
+                    matches!(item.status, Status::Pending | Status::Failed(_))
+                }
+                CompressScope::Failed => matches!(item.status, Status::Failed(_)),
+                CompressScope::FailedItem(id) => {
+                    item.id == id && matches!(item.status, Status::Failed(_))
+                }
+            })
             .map(|(index, item)| (index, item.path.clone()))
             .collect();
         if jobs.is_empty() {
-            return;
+            return false;
         }
         for (index, _) in &jobs {
             self.items[*index].status = Status::Working;
@@ -1065,9 +1466,13 @@ impl AnyPicApp {
             remaining: total,
         };
         self.notice = None;
+        true
     }
 
     fn start_export(&mut self, waker: Waker) {
+        if self.busy() || !self.can_export() {
+            return;
+        }
         let destination = match self.dest_kind {
             DestKind::Beside => "原图旁（后缀 -anypic）".to_owned(),
             DestKind::Folder => match &self.dest_folder {
@@ -1161,7 +1566,7 @@ impl AnyPicApp {
                     remaining = 0;
                 }
                 self.stage = if remaining == 0 {
-                    Stage::Done
+                    Stage::Idle
                 } else {
                     Stage::Compressing {
                         rx,
@@ -1169,6 +1574,9 @@ impl AnyPicApp {
                         remaining,
                     }
                 };
+                if remaining == 0 {
+                    self.reconcile_queue_stage();
+                }
             }
             Stage::Exporting {
                 rx,
@@ -1252,14 +1660,18 @@ impl AnyPicApp {
             .count();
         match &self.stage {
             Stage::Idle => {
-                if done_count > 0 {
+                let mut text = if done_count > 0 {
                     format!(
                         "共 {n} 张 · 原 {} · 已完成 {done_count} 张",
                         format_bytes(total_orig)
                     )
                 } else {
                     format!("共 {n} 张 · 原 {}", format_bytes(total_orig))
+                };
+                if failed_count > 0 {
+                    text.push_str(&format!(" · {failed_count} 张失败"));
                 }
+                text
             }
             Stage::Compressing {
                 total, remaining, ..
@@ -1309,14 +1721,10 @@ impl AnyPicApp {
     }
 
     fn main_ui(&mut self, ui: &mut Ui<'_>) {
+        self.begin_copy_frame(ui);
         let busy = self.busy();
         self.take_inputs(ui, busy);
 
-        // A finished 「复制」 job, or a screenshot with 「截图后复制到剪贴板」 on: put its PNG
-        // on the system clipboard (written after this frame).
-        if let Some(image) = self.pending_copy.take() {
-            ui.copy_image(image);
-        }
         // The global hot key fired in `update`: same path as the 「截图」 button.
         if std::mem::take(&mut self.hotkey_pending) {
             self.start_capture(ui);
@@ -1324,8 +1732,9 @@ impl AnyPicApp {
         // ⌘V: paste the clipboard image into the queue.
         if ui.shortcut_pressed(Shortcut::command('v')) {
             if busy {
-                self.notice =
-                    Some(Notice::Warn("正在压缩 / 导出，完成后再添加新的图片。".to_owned()));
+                self.notice = Some(Notice::Warn(
+                    "正在压缩 / 导出，完成后再添加新的图片。".to_owned(),
+                ));
             } else {
                 self.paste_from_clipboard(ui);
             }
@@ -1337,30 +1746,35 @@ impl AnyPicApp {
 
         ui.column().fill().p(20).gap(12).children(|ui| {
             // Header: title on the left, screenshot + add buttons on the right.
-            ui.row().w_fill().items_center().justify_between().gap(12).children(|ui| {
-                ui.column().gap(2).children(|ui| {
-                    ui.heading("AnyPic");
-                    ui.text(self.header_hint()).text_sm().muted();
+            ui.row()
+                .w_fill()
+                .items_center()
+                .justify_between()
+                .gap(12)
+                .children(|ui| {
+                    ui.column().gap(2).children(|ui| {
+                        ui.heading("AnyPic");
+                        ui.text(self.header_hint()).text_sm().muted();
+                    });
+                    ui.row().gap(8).items_center().children(|ui| {
+                        let shooting = !matches!(self.shot, ShotPhase::Idle);
+                        if ui
+                            .button("截图")
+                            .outline()
+                            .disabled(busy || shooting)
+                            .tooltip(self.shot_button_tooltip())
+                            .clicked()
+                        {
+                            self.start_capture(ui);
+                        }
+                        if ui.button("添加图片…").outline().disabled(busy).clicked() {
+                            let dialog = FileDialog::open_files()
+                                .title("添加图片")
+                                .filter("图片 (JPEG / PNG)", &["jpg", "jpeg", "png"]);
+                            ui.show_file_dialog(ADD_DIALOG, dialog);
+                        }
+                    });
                 });
-                ui.row().gap(8).items_center().children(|ui| {
-                    let shooting = !matches!(self.shot, ShotPhase::Idle);
-                    if ui
-                        .button("截图")
-                        .outline()
-                        .disabled(busy || shooting)
-                        .tooltip(self.shot_button_tooltip())
-                        .clicked()
-                    {
-                        self.start_capture(ui);
-                    }
-                    if ui.button("添加图片…").outline().disabled(busy).clicked() {
-                        let dialog = FileDialog::open_files()
-                            .title("添加图片")
-                            .filter("图片 (JPEG / PNG)", &["jpg", "jpeg", "png"]);
-                        ui.show_file_dialog(ADD_DIALOG, dialog);
-                    }
-                });
-            });
 
             // Settings card.
             let border = ui.theme().border;
@@ -1382,42 +1796,85 @@ impl AnyPicApp {
                         });
                         ui.column().gap(6).children(|ui| {
                             ui.text("目标体积").text_sm().muted();
-                            ui.select(&mut self.target_kib, TARGET_OPTIONS)
-                                .w(120)
+                            let before = self.target_choice;
+                            ui.select(&mut self.target_choice, TARGET_OPTIONS)
+                                .w(130)
                                 .disabled(busy);
+                            if before != self.target_choice {
+                                self.select_target(self.target_choice);
+                            }
                         });
                     });
+
+                    if self.target_choice == TargetChoice::Custom {
+                        ui.row().w_fill().gap(8).items_center().children(|ui| {
+                            ui.text("自定义目标").text_sm().muted();
+                            let submitted = ui
+                                .text_input(&mut self.custom_target_input)
+                                .placeholder("正整数")
+                                .w(110)
+                                .disabled(busy)
+                                .submitted();
+                            ui.text("KB").text_sm().muted();
+                            let apply =
+                                ui.button("应用").outline().small().disabled(busy).clicked();
+                            if submitted || apply {
+                                self.apply_custom_target();
+                            }
+                            let current = if self.target_kib == 0 {
+                                "当前：关闭".to_owned()
+                            } else {
+                                format!("当前：{} KB", self.target_kib)
+                            };
+                            ui.text(current)
+                                .text_sm()
+                                .muted()
+                                .tooltip("应用或按 Enter 后生效；1 KB = 1024 字节");
+                        });
+                        if let Some(error) = &self.custom_target_error {
+                            let danger = ui.theme().danger;
+                            ui.text(error).text_sm().text_color(danger);
+                        }
+                    }
 
                     ui.container(cpui::Style::default().w_fill().h(1).bg(border));
 
-                    ui.row().w_fill().gap(10).items_center().children(|ui| {
-                        ui.text("导出到").text_sm().muted();
-                        ui.segmented(&mut self.dest_kind).small().children(|group| {
-                            group.item(DestKind::Beside, "原图旁（文件名加 -anypic）");
-                            group.item(DestKind::Folder, "指定文件夹");
-                        });
-                        if self.dest_kind == DestKind::Folder {
-                            if ui
-                                .button("选择文件夹…")
-                                .outline()
-                                .small()
-                                .disabled(busy)
-                                .clicked()
-                            {
-                                let dialog =
-                                    FileDialog::open_folder().title("选择导出文件夹");
-                                ui.show_file_dialog(EXPORT_DIR_DIALOG, dialog);
+                    ui.row()
+                        .w_fill()
+                        .gap(10)
+                        .items_center()
+                        .disabled(busy)
+                        .children(|ui| {
+                            ui.text("导出到").text_sm().muted();
+                            ui.segmented(&mut self.dest_kind).small().children(|group| {
+                                group.item(DestKind::Beside, "原图旁（文件名加 -anypic）");
+                                group.item(DestKind::Folder, "指定文件夹");
+                            });
+                            if self.dest_kind == DestKind::Folder {
+                                if ui
+                                    .button("选择文件夹…")
+                                    .outline()
+                                    .small()
+                                    .disabled(busy)
+                                    .clicked()
+                                {
+                                    let dialog = FileDialog::open_folder().title("选择导出文件夹");
+                                    ui.show_file_dialog(EXPORT_DIR_DIALOG, dialog);
+                                }
+                                match &self.dest_folder {
+                                    Some(dir) => {
+                                        ui.text(dir.display())
+                                            .text_sm()
+                                            .muted()
+                                            .truncate()
+                                            .tooltip(dir.display().to_string());
+                                    }
+                                    None => {
+                                        ui.text("尚未选择").text_sm().muted();
+                                    }
+                                };
                             }
-                            match &self.dest_folder {
-                                Some(dir) => {
-                                    ui.text(dir.display()).text_sm().muted();
-                                }
-                                None => {
-                                    ui.text("尚未选择").text_sm().muted();
-                                }
-                            };
-                        }
-                    });
+                        });
 
                     ui.container(cpui::Style::default().w_fill().h(1).bg(border));
 
@@ -1486,18 +1943,37 @@ impl AnyPicApp {
                     if hovering {
                         ui.text("松开鼠标，把新文件加入队列").text_sm().muted();
                     }
-                    let mut copy_index: Option<usize> = None;
+                    let mut actions = Vec::new();
                     {
                         let items = &self.items;
-                        ui.list(items.len()).row_height(ROW_HEIGHT).fill().show(|ui, index| {
-                            if item_row(ui, &items[index]) {
-                                copy_index = Some(index);
-                            }
-                        });
+                        let copying = self.copy_task.as_ref().map(|task| task.item_id);
+                        ui.list(items.len())
+                            .row_height(ROW_HEIGHT)
+                            .fill()
+                            .row_key(|index| items[index].id)
+                            .show(|ui, index| {
+                                if let Some(action) = item_row(ui, &items[index], busy, copying) {
+                                    actions.push(action);
+                                }
+                            });
                     }
-                    if let Some(index) = copy_index {
-                        let waker = ui.waker();
-                        self.start_copy(index, waker);
+                    // Never mutate the virtual list while it is borrowing its rows. Actions
+                    // carry stable IDs, and handlers re-check busy state and row existence.
+                    for action in actions {
+                        match action {
+                            RowAction::Copy(id) => {
+                                self.start_copy(id, ui.waker());
+                            }
+                            RowAction::Retry(id) => {
+                                self.start_compress_scope(
+                                    CompressScope::FailedItem(id),
+                                    ui.waker(),
+                                );
+                            }
+                            RowAction::Remove(id) => {
+                                self.remove_item(id);
+                            }
+                        }
                     }
                 });
             }
@@ -1521,9 +1997,11 @@ impl AnyPicApp {
                 ui.progress(fraction);
             }
 
-            // Footer: summary on the left, actions on the right.
+            // Footer: row actions above may just have started a retry.
+            let busy = self.busy();
             let summary = self.footer_summary();
             let pending = self.pending_count();
+            let failed = self.failed_count();
             let can_export = self.can_export();
             let has_items = !self.items.is_empty();
             let is_idle = matches!(self.stage, Stage::Idle);
@@ -1535,31 +2013,61 @@ impl AnyPicApp {
                 Stage::Done | Stage::Exported => ("导出", can_export),
                 Stage::Exporting { .. } => ("导出中…", false),
             };
-            ui.row().w_fill().items_center().justify_between().gap(12).children(|ui| {
-                ui.text(summary).text_sm().muted();
-                ui.row().gap(8).items_center().children(|ui| {
-                    if has_items && !busy && ui.button("清空").ghost().small().clicked() {
-                        self.clear_queue();
-                    }
-                    if ui
-                        .button(label)
-                        .primary()
-                        .large()
-                        .w(132)
-                        .disabled(!enabled)
-                        .loading(loading)
-                        .clicked()
-                    {
-                        let waker = ui.waker();
-                        if is_idle {
-                            self.start_compress(waker);
-                        } else if is_ready {
-                            self.start_export(waker);
+            ui.row()
+                .w_fill()
+                .items_center()
+                .justify_between()
+                .gap(12)
+                .children(|ui| {
+                    ui.text(summary)
+                        .text_sm()
+                        .muted()
+                        .truncate()
+                        .tooltip(self.footer_summary());
+                    ui.row().gap(8).items_center().children(|ui| {
+                        if failed > 0
+                            && ui.key("retry-failed", |ui| {
+                                ui.button(format!("重试失败（{failed}）"))
+                                    .outline()
+                                    .small()
+                                    .disabled(busy)
+                                    .clicked()
+                            })
+                        {
+                            self.start_compress_scope(CompressScope::Failed, ui.waker());
                         }
-                    }
+                        if has_items
+                            && !busy
+                            && ui.key("clear-queue", |ui| {
+                                ui.button("清空").ghost().small().clicked()
+                            })
+                        {
+                            self.clear_queue();
+                        }
+                        if ui.key("primary-action", |ui| {
+                            ui.button(label)
+                                .primary()
+                                .large()
+                                .w(132)
+                                .disabled(!enabled)
+                                .loading(loading)
+                                .clicked()
+                        }) {
+                            let waker = ui.waker();
+                            if is_idle {
+                                self.start_compress(waker);
+                            } else if is_ready {
+                                self.start_export(waker);
+                            }
+                        }
+                    });
                 });
-            });
         });
+        self.sync_prefs();
+        self.request_folder_check(ui.waker());
+        // Input-bearing frames defer submission entirely, including their later UI passes.
+        // A subsequent input-free frame rechecks the source and latest intent before copying.
+        self.commit_copy(ui);
     }
 }
 
@@ -1583,6 +2091,7 @@ impl App for AnyPicApp {
         self.drain_thumbs();
         self.drain_workers();
         self.drain_copy();
+        self.drain_folder_check();
 
         // Global screenshot hot key: remember the press, then let the next main-window frame run
         // the same `start_capture` as the 「截图」 button.
@@ -1616,8 +2125,7 @@ impl App for AnyPicApp {
         }
 
         // 1. The overlay closed (by itself after a save/cancel, or via the system close button).
-        if matches!(self.shot, ShotPhase::Overlay(_))
-            && !app.windows().contains(&overlay_window())
+        if matches!(self.shot, ShotPhase::Overlay(_)) && !app.windows().contains(&overlay_window())
         {
             if !std::mem::take(&mut self.overlay_finished) {
                 eprintln!("[anypic] overlay closed by the system; cancelled");
@@ -1706,99 +2214,145 @@ impl App for AnyPicApp {
 }
 
 /// Draws one queue row. Returns true when its 「复制」 button was clicked.
-fn item_row(ui: &mut Ui<'_>, item: &Item) -> bool {
-    let mut copy_clicked = false;
+fn parse_target_kib(text: &str) -> Result<u64, String> {
+    let text = text.trim();
+    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err("请输入正整数 KB（1 KB = 1024 字节）".to_owned());
+    }
+    let kib = text.parse::<u64>().map_err(|_| "目标体积太大".to_owned())?;
+    if kib == 0 {
+        return Err("目标体积必须大于 0 KB".to_owned());
+    }
+    kib.checked_mul(1024)
+        .ok_or_else(|| "目标体积太大".to_owned())?;
+    Ok(kib)
+}
+
+fn item_detail(item: &Item) -> String {
+    let original = format_bytes(item.original_bytes);
+    match &item.status {
+        Status::Pending => format!("原 {original} · 待压缩"),
+        Status::Working => format!("原 {original} · 压缩中…"),
+        Status::Failed(error) => format!("原 {original} · 失败：{error}"),
+        Status::Done(output) => {
+            let mut text = if output.kept_original {
+                format!("原 {original} · 保留原图 · 未压小")
+            } else {
+                format!(
+                    "原 {original} → {} · 省 {}%",
+                    format_bytes(output.bytes.len() as u64),
+                    saved_percent(item.original_bytes, output.bytes.len() as u64)
+                )
+            };
+            if output.resized {
+                text.push_str(&format!(" · {}×{}", output.width, output.height));
+            }
+            if output.alpha_to_png {
+                text.push_str(" · 透明 → PNG");
+            }
+            if output.target_missed {
+                text.push_str(" · 未达目标");
+            }
+            match &item.exported {
+                Exported::No => {}
+                Exported::Yes(_) => text.push_str(" · 已导出"),
+                Exported::Failed(_) => text.push_str(" · 导出失败"),
+            }
+            text
+        }
+    }
+}
+
+fn item_row(ui: &mut Ui<'_>, item: &Item, busy: bool, copying: Option<u64>) -> Option<RowAction> {
     let danger = ui.theme().danger;
-    ui.row().fill().w_fill().px(8).gap(12).items_center().children(|ui| {
-        item_thumb(ui, item);
-        ui.column().w_fill().gap(2).children(|ui| {
-            ui.text(truncate_middle(&item.name, 48)).font_medium();
-            ui.text(format_args!("原 {}", format_bytes(item.original_bytes)))
-                .text_sm()
-                .muted();
-        });
-        ui.row().gap(6).items_center().children(|ui| {
-            match &item.status {
-                Status::Pending => {
-                    ui.text("待压缩").text_sm().muted();
+    let mut action = None;
+    let detail = item_detail(item);
+    let mut tooltip = detail.clone();
+    if let Status::Done(output) = &item.status {
+        if let Some(quality) = quality_tooltip(output) {
+            tooltip.push_str(&format!("\n{quality}"));
+        }
+        if output.target_missed {
+            tooltip.push_str(if output.codec == Codec::Png {
+                "\nPNG 无损，无法按目标体积调质量"
+            } else {
+                "\n质量 30 仍超过目标体积"
+            });
+        }
+    }
+    match &item.exported {
+        Exported::Yes(path) => tooltip.push_str(&format!("\n{}", path.display())),
+        Exported::Failed(error) => tooltip.push_str(&format!("\n{error}")),
+        Exported::No => {}
+    }
+    ui.row()
+        .fill()
+        .w_fill()
+        .pl(12)
+        .pr(20)
+        .gap(12)
+        .items_center()
+        .children(|ui| {
+            item_thumb(ui, item);
+            // One flexible text column: long names and results truncate instead of pushing the
+            // fixed-size actions under the scrollbar. Full details and quality remain in tooltips.
+            ui.column().w_fill().gap(3).children(|ui| {
+                ui.text(truncate_middle(&item.name, 80))
+                    .font_medium()
+                    .w_fill()
+                    .truncate()
+                    .tooltip(item.path.display().to_string());
+                let text = ui
+                    .text(&detail)
+                    .text_sm()
+                    .w_fill()
+                    .truncate()
+                    .tooltip(&tooltip);
+                if matches!(item.status, Status::Failed(_))
+                    || matches!(item.exported, Exported::Failed(_))
+                {
+                    text.text_color(danger);
+                } else {
+                    text.muted();
                 }
-                Status::Working => {
-                    ui.text("压缩中…").text_sm().muted();
-                }
-                Status::Failed(error) => {
-                    ui.text(format_args!("失败 · {}", truncate_middle(error, 34)))
-                        .text_sm()
-                        .text_color(danger)
-                        .tooltip(error);
-                }
-                Status::Done(output) => {
-                    if output.kept_original {
-                        ui.text(format_args!(
-                            "保留原图 · {}",
-                            format_bytes(output.bytes.len() as u64)
-                        ))
-                        .text_sm();
-                        ui.badge("未压小")
-                            .warning()
-                            .tooltip("重新编码没有更小，导出的是原图字节");
-                    } else {
-                        let saved_text = format!(
-                            "→ {} · 省 {}%",
-                            format_bytes(output.bytes.len() as u64),
-                            saved_percent(item.original_bytes, output.bytes.len() as u64)
-                        );
-                        {
-                            let saved = ui.text(saved_text).text_sm();
-                            // The chosen quality is not shown as a label; hover reveals it.
-                            if let Some(tip) = quality_tooltip(output) {
-                                saved.tooltip(tip);
-                            }
-                        }
-                        if output.alpha_to_png {
-                            ui.badge("透明 → PNG")
-                                .tooltip("选 JPG 时带透明的图片改存 PNG，不铺底色");
-                        }
-                        if output.resized {
-                            ui.badge(format_args!("{}×{}", output.width, output.height))
-                                .tooltip("已按长边缩放（Lanczos）");
-                        }
-                    }
-                    if output.target_missed {
-                        let tip = if output.codec == Codec::Png {
-                            "PNG 无损，无法按目标体积调质量"
+            });
+            ui.row().gap(6).items_center().children(|ui| {
+                if matches!(item.status, Status::Done(_))
+                    && ui.key("copy-result", |ui| {
+                        ui.button(if copying == Some(item.id) {
+                            "复制中…"
                         } else {
-                            "质量 30 仍超过目标体积"
-                        };
-                        ui.badge("未达目标").warning().tooltip(tip);
-                    }
-                    match &item.exported {
-                        Exported::No => {}
-                        Exported::Yes(path) => {
-                            ui.badge("已导出")
-                                .success()
-                                .tooltip(path.display().to_string());
-                        }
-                        Exported::Failed(error) => {
-                            ui.badge("导出失败").danger().tooltip(error.clone());
-                        }
-                    }
-                    // Copy the compressed result to the clipboard as PNG (⌘C equivalent for
-                    // this row; the whole row is the unit, so a button is clearer than a
-                    // window shortcut).
-                    if ui
-                        .button("复制")
+                            "复制"
+                        })
                         .outline()
                         .small()
-                        .tooltip("把压缩结果复制到剪贴板（PNG）")
+                        .disabled(copying.is_some())
+                        .tooltip("把压缩结果复制到剪贴板（PNG）；一次只准备一张")
                         .clicked()
-                    {
-                        copy_clicked = true;
-                    }
+                    })
+                {
+                    action = Some(RowAction::Copy(item.id));
                 }
-            }
+                if matches!(item.status, Status::Failed(_))
+                    && ui.key("retry-item", |ui| {
+                        ui.button("重试").outline().small().disabled(busy).clicked()
+                    })
+                {
+                    action = Some(RowAction::Retry(item.id));
+                }
+                if ui.key("remove-item", |ui| {
+                    ui.button("移出")
+                        .ghost()
+                        .small()
+                        .disabled(busy)
+                        .tooltip("移出队列，不删除原图或已导出的文件")
+                        .clicked()
+                }) {
+                    action = Some(RowAction::Remove(item.id));
+                }
+            });
         });
-    });
-    copy_clicked
+    action
 }
 
 /// The 64 × 48 tile at the left of a row: the thumbnail itself, a plain light tile while it
@@ -1828,9 +2382,10 @@ fn item_thumb(ui: &mut Ui<'_>, item: &Item) {
                 .items_center()
                 .justify_center()
                 .children(|ui| {
-                    ui.icon(IconName::FileImage).size(22).text_color(ink).tooltip(
-                        "无法生成缩略图：文件不是可解码的 JPEG / PNG 图片",
-                    );
+                    ui.icon(IconName::FileImage)
+                        .size(22)
+                        .text_color(ink)
+                        .tooltip("无法生成缩略图：文件不是可解码的 JPEG / PNG 图片");
                 });
         }
     }
@@ -1861,9 +2416,9 @@ fn saved_shot_notice(
 fn quality_tooltip(output: &Output) -> Option<String> {
     let quality = output.quality?;
     Some(match (output.auto_quality, output.ssim) {
-        (Some(auto), Some(score)) if auto != quality => format!(
-            "质量 Q{quality}（按目标体积从自动质量 Q{auto} 下调）· SSIM {score:.3}"
-        ),
+        (Some(auto), Some(score)) if auto != quality => {
+            format!("质量 Q{quality}（按目标体积从自动质量 Q{auto} 下调）· SSIM {score:.3}")
+        }
         (_, Some(score)) => format!("自动质量 Q{quality} · SSIM {score:.3}"),
         _ => format!("自动质量 Q{quality}"),
     })
@@ -1874,7 +2429,9 @@ fn format_hint(format: OutputFormat) -> &'static str {
         OutputFormat::Auto => {
             "自动：JPG 保持 JPG，PNG 保持 PNG；JPG 自动选质量（SSIM ≥ 0.98 的最低质量），PNG 无损。"
         }
-        OutputFormat::Jpg => "选 JPG 时，带透明的图片自动改存 PNG（不铺底色）；JPG 自动选质量（SSIM ≥ 0.98）。",
+        OutputFormat::Jpg => {
+            "选 JPG 时，带透明的图片自动改存 PNG（不铺底色）；JPG 自动选质量（SSIM ≥ 0.98）。"
+        }
         OutputFormat::Png => "PNG 为无损重编码，不涉及质量；目标体积只能检查是否达标。",
         OutputFormat::Webp => "WebP 暂不支持（只做 JPEG / PNG）。",
     }
@@ -1957,18 +2514,9 @@ fn pill_size(frame: &mut Frame<'_>, text: &str, font: Font) -> (f32, f32) {
     (text_w + 20.0, 28.0)
 }
 
-fn draw_pill(
-    frame: &mut Frame<'_>,
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
-    text: &str,
-    font: Font,
-    clip: Rect,
-) {
+fn draw_pill(frame: &mut Frame<'_>, rect: Rect, text: &str, font: Font, clip: Rect) {
     frame.rounded(
-        Rect::new(x, y, w, h),
+        rect,
         8.0,
         Color {
             r: 0.055,
@@ -1978,8 +2526,14 @@ fn draw_pill(
         },
     );
     let metrics = frame.metrics(font);
-    let baseline = y + (h - (metrics.ascent + metrics.descent)) / 2.0 + metrics.ascent;
-    frame.text(font, (x + 10.0, baseline), text, Color::hex(0xffffff), clip);
+    let baseline = rect.y + (rect.h - (metrics.ascent + metrics.descent)) / 2.0 + metrics.ascent;
+    frame.text(
+        font,
+        (rect.x + 10.0, baseline),
+        text,
+        Color::hex(0xffffff),
+        clip,
+    );
 }
 
 /// The hint pill centered near the top of the overlay ("drag to select · Esc / right click").
@@ -1988,7 +2542,7 @@ fn draw_hint(frame: &mut Frame<'_>, rect: Rect, text: &str) {
     let (w, h) = pill_size(frame, text, font);
     let x = (rect.x + (rect.w - w) / 2.0).max(rect.x + 8.0);
     let y = rect.y + 24.0;
-    draw_pill(frame, x, y, w, h, text, font, frame.bounds());
+    draw_pill(frame, Rect::new(x, y, w, h), text, font, frame.bounds());
 }
 
 fn main() -> Result<(), cpui::Error> {
@@ -2057,7 +2611,7 @@ mod tests {
         assert!(app.shortcuts.is_none());
         assert!(!app.hotkey_pending);
         assert!(app.pending_copy.is_none());
-        assert!(app.copy_rx.is_none());
+        assert!(app.copy_task.is_none());
         assert!(app.thumb_workers.is_none());
         assert!(app.thumb_queue.is_empty());
         // Fresh switches: both on, and nothing is read or written without a settings path.
@@ -2134,12 +2688,13 @@ mod tests {
         assert!(app.notice.is_none());
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
-            "{\n  \"shot_shortcut\": true,\n  \"shot_copy_to_clipboard\": false\n}\n"
+            prefs::to_json(&app.prefs())
         );
 
         let mut next = AnyPicApp::with_prefs(path.clone());
         assert!(next.shot_shortcut_enabled && !next.shot_copy_to_clipboard);
         next.shot_shortcut_enabled = false;
+        next.shot_shortcut_requested = false;
         next.save_prefs();
         let again = AnyPicApp::with_prefs(path.clone());
         assert!(!again.shot_shortcut_enabled && !again.shot_copy_to_clipboard);
@@ -2147,7 +2702,8 @@ mod tests {
             prefs::load(&path),
             Prefs {
                 shot_shortcut: false,
-                shot_copy_to_clipboard: false
+                shot_copy_to_clipboard: false,
+                ..Prefs::default()
             }
         );
 
@@ -2176,6 +2732,7 @@ mod tests {
             &Prefs {
                 shot_shortcut: false,
                 shot_copy_to_clipboard: true,
+                ..Prefs::default()
             },
         )
         .unwrap();
@@ -2315,7 +2872,10 @@ mod tests {
         assert!(app.shot_copy_to_clipboard);
         let copied = app.copy_screenshot(png.clone());
         assert!(matches!(copied, Some(Ok(()))));
-        let image = app.pending_copy.take().expect("pending clipboard image");
+        let image = app
+            .take_pending_copy()
+            .expect("pending clipboard image")
+            .image;
         assert_eq!(image.size(), (6, 4));
         assert_eq!(image.png(), png.as_slice());
         let notice = saved_shot_notice(6, 4, "shot-20261229-120000.png", copied.as_ref());
@@ -2356,9 +2916,16 @@ mod tests {
         assert!(app.empty_hint().contains(&key));
 
         app.shot_shortcut_enabled = false;
-        for text in [app.header_hint(), app.shot_button_tooltip(), app.empty_hint()] {
+        for text in [
+            app.header_hint(),
+            app.shot_button_tooltip(),
+            app.empty_hint(),
+        ] {
             assert!(!text.contains(&key), "still names the hot key: {text}");
-            assert!(!text.contains("快捷键"), "still mentions a shortcut: {text}");
+            assert!(
+                !text.contains("快捷键"),
+                "still mentions a shortcut: {text}"
+            );
         }
         // The button keeps working and still says what it does.
         assert!(app.shot_button_tooltip().contains("截图"));
@@ -2370,8 +2937,10 @@ mod tests {
     fn row_height_leaves_room_around_the_thumbnail() {
         // 48 pt thumbnail, 8 pt above and below; the virtual list places rows by ROW_HEIGHT.
         assert_eq!(ROW_HEIGHT, thumb::HEIGHT + 16.0);
-        assert!(thumb::WIDTH <= 64.0 && thumb::HEIGHT <= 48.0);
-        assert!(thumb::BITMAP_W <= 128 && thumb::BITMAP_H <= 96);
+        const {
+            assert!(thumb::WIDTH <= 64.0 && thumb::HEIGHT <= 48.0);
+            assert!(thumb::BITMAP_W <= 128 && thumb::BITMAP_H <= 96);
+        }
     }
 
     #[test]
@@ -2384,10 +2953,19 @@ mod tests {
         std::fs::write(dir.join("notes.txt"), b"ignored").unwrap();
 
         let mut app = AnyPicApp::new();
-        let report = app.add_paths(&[good.clone(), bad.clone(), good.clone(), dir.join("notes.txt")]);
+        let report = app.add_paths(&[
+            good.clone(),
+            bad.clone(),
+            good.clone(),
+            dir.join("notes.txt"),
+        ]);
         assert_eq!(report.added, vec![good.clone(), bad.clone()]);
         assert_eq!(app.items.len(), 2);
-        assert!(app.items.iter().all(|item| matches!(item.thumb, Thumb::Pending)));
+        assert!(
+            app.items
+                .iter()
+                .all(|item| matches!(item.thumb, Thumb::Pending))
+        );
         // One job per new row, in row order, with the row's id.
         let ids: Vec<u64> = app.items.iter().map(|item| item.id).collect();
         assert_eq!(ids, vec![1, 2]);
@@ -2428,17 +3006,27 @@ mod tests {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
             app.drain_thumbs();
-            if !app.items.iter().any(|item| matches!(item.thumb, Thumb::Pending)) {
+            if !app
+                .items
+                .iter()
+                .any(|item| matches!(item.thumb, Thumb::Pending))
+            {
                 break;
             }
-            assert!(std::time::Instant::now() < deadline, "thumbnails did not arrive");
+            assert!(
+                std::time::Instant::now() < deadline,
+                "thumbnails did not arrive"
+            );
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         let Thumb::Ready(bitmap) = &app.items[0].thumb else {
             panic!("good.png has no thumbnail");
         };
         assert_eq!(bitmap.size(), (128, 96));
-        assert!(matches!(app.items[1].thumb, Thumb::Failed), "bad.jpg shows the file icon");
+        assert!(
+            matches!(app.items[1].thumb, Thumb::Failed),
+            "bad.jpg shows the file icon"
+        );
 
         // Compressing changes statuses only: the thumbnails stay as they are.
         app.start_compress(Waker::new(|| {}));
@@ -2448,7 +3036,10 @@ mod tests {
             if matches!(app.stage, Stage::Done) {
                 break;
             }
-            assert!(std::time::Instant::now() < deadline, "compression did not finish");
+            assert!(
+                std::time::Instant::now() < deadline,
+                "compression did not finish"
+            );
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         assert!(matches!(app.items[0].status, Status::Done(_)));
@@ -2481,7 +3072,10 @@ mod tests {
         };
         let mut ctx = cpui::Context::new(cpui::Theme::light());
         ctx.frame(&mut target, &mut app);
-        assert!(app.thumb_queue.is_empty(), "the frame did not hand the job to the workers");
+        assert!(
+            app.thumb_queue.is_empty(),
+            "the frame did not hand the job to the workers"
+        );
         assert!(app.thumb_workers.is_some());
 
         // The worker decodes; `drain_thumbs` is what `update` does when woken.
@@ -2491,11 +3085,752 @@ mod tests {
             if !matches!(app.items[0].thumb, Thumb::Pending) {
                 break;
             }
-            assert!(std::time::Instant::now() < deadline, "thumbnail did not arrive");
+            assert!(
+                std::time::Instant::now() < deadline,
+                "thumbnail did not arrive"
+            );
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         assert!(matches!(app.items[0].thumb, Thumb::Ready(_)));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn finish_workers(app: &mut AnyPicApp) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while app.busy() {
+            app.drain_workers();
+            assert!(
+                std::time::Instant::now() < deadline,
+                "worker did not finish"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn tiny_png(color: [u8; 4]) -> Vec<u8> {
+        let image = image::RgbaImage::from_pixel(6, 4, image::Rgba(color));
+        let mut png = Vec::new();
+        image::DynamicImage::ImageRgba8(image)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        png
+    }
+
+    fn fake_copy(app: &mut AnyPicApp, id: u64) -> mpsc::Sender<CopyDone> {
+        assert!(app.copy_task.is_none());
+        app.invalidate_copy();
+        let (tx, rx) = mpsc::channel();
+        app.copy_task = Some(CopyTask {
+            rx,
+            item_id: id,
+            intent: app.copy_intent,
+        });
+        tx
+    }
+
+    fn copy_done(png: Vec<u8>) -> CopyDone {
+        CopyDone {
+            result: Ok(ClipboardImage::from_png(png).unwrap()),
+            original_bytes: 100,
+            output_bytes: 50,
+        }
+    }
+
+    #[test]
+    fn retry_scope_preserves_successful_results_and_does_not_process_pending_rows() {
+        let dir = temp_dir("retry-scope");
+        let good = dir.join("good.png");
+        let failed = dir.join("failed.png");
+        let pending = dir.join("pending.png");
+        for path in [&good, &failed, &pending] {
+            write_png(path, [60, 90, 140, 255]);
+        }
+        let mut app = AnyPicApp::new();
+        app.add_paths(&[good.clone(), failed, pending]);
+        let output = Arc::new(compress::compress_file(&good, &app.settings()).unwrap());
+        app.items[0].status = Status::Done(Arc::clone(&output));
+        app.items[0].exported = Exported::Yes(dir.join("good-anypic.png"));
+        app.items[1].status = Status::Failed("transient read failure".to_owned());
+        assert!(app.start_compress_scope(CompressScope::Failed, Waker::new(|| {})));
+        assert!(matches!(app.items[1].status, Status::Working));
+        assert!(matches!(app.items[2].status, Status::Pending));
+        assert!(matches!(app.stage, Stage::Compressing { total: 1, .. }));
+        finish_workers(&mut app);
+        assert!(matches!(app.items[1].status, Status::Done(_)));
+        assert!(matches!(&app.items[0].status, Status::Done(saved) if Arc::ptr_eq(saved, &output)));
+        assert!(matches!(app.items[0].exported, Exported::Yes(_)));
+        assert!(matches!(app.items[2].status, Status::Pending));
+        assert!(
+            matches!(app.stage, Stage::Idle),
+            "pending rows still have a Compress action"
+        );
+        assert!(!app.start_compress_scope(CompressScope::Failed, Waker::new(|| {})));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_single_failed_row_can_be_retried_even_when_the_whole_batch_failed() {
+        let dir = temp_dir("retry-one");
+        let first = dir.join("first.jpg");
+        let second = dir.join("second.jpg");
+        std::fs::write(&first, b"bad jpeg").unwrap();
+        std::fs::write(&second, b"bad jpeg").unwrap();
+        let mut app = AnyPicApp::new();
+        app.add_paths(&[first, second]);
+        app.start_compress(Waker::new(|| {}));
+        finish_workers(&mut app);
+        assert_eq!(app.failed_count(), 2);
+        assert!(!app.can_export());
+        let id = app.items[0].id;
+        assert!(app.start_compress_scope(CompressScope::FailedItem(id), Waker::new(|| {})));
+        assert!(matches!(app.stage, Stage::Compressing { total: 1, .. }));
+        assert!(matches!(app.items[1].status, Status::Failed(_)));
+        finish_workers(&mut app);
+        assert_eq!(app.failed_count(), 2);
+        assert!(app.start_compress_scope(CompressScope::Failed, Waker::new(|| {})));
+        finish_workers(&mut app);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn removal_releases_capacity_and_never_deletes_files_or_resets_other_thumbnails() {
+        let dir = temp_dir("remove-capacity");
+        let paths: Vec<_> = (0..queue::MAX_BATCH + 1)
+            .map(|n| dir.join(format!("{n}.png")))
+            .collect();
+        for path in &paths {
+            std::fs::write(path, b"test file").unwrap();
+        }
+        let mut app = AnyPicApp::new();
+        let report = app.add_paths(&paths);
+        assert_eq!(report.added.len(), queue::MAX_BATCH);
+        let id = app.items[0].id;
+        let epoch = app.thumb_epoch.load(Ordering::Relaxed);
+        let exported = dir.join("already-exported.png");
+        std::fs::write(&exported, b"export").unwrap();
+        app.items[0].exported = Exported::Yes(exported.clone());
+        assert!(app.remove_item(id));
+        assert!(!app.remove_item(id));
+        assert_eq!(app.items.len(), queue::MAX_BATCH - 1);
+        assert_eq!(app.thumb_epoch.load(Ordering::Relaxed), epoch);
+        assert!(!app.thumb_queue.iter().any(|(job_id, _)| *job_id == id));
+        assert!(paths[0].exists() && exported.exists());
+        assert_eq!(
+            app.add_paths(std::slice::from_ref(&paths[0])).added.len(),
+            1
+        );
+        assert_ne!(app.items.last().unwrap().id, id);
+        assert_eq!(app.items.len(), queue::MAX_BATCH);
+        let ids: Vec<_> = app.items.iter().map(|item| item.id).collect();
+        for id in ids {
+            assert!(app.remove_item(id));
+        }
+        assert!(app.items.is_empty());
+        assert!(matches!(app.stage, Stage::Idle));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn all_mutating_queue_handlers_reject_calls_while_indexed_work_is_active() {
+        let dir = temp_dir("busy-guard");
+        let path = dir.join("image.png");
+        write_png(&path, [50, 60, 70, 255]);
+        let mut app = AnyPicApp::new();
+        app.add_paths(std::slice::from_ref(&path));
+        let id = app.items[0].id;
+        let (_tx, rx) = mpsc::channel();
+        app.stage = Stage::Compressing {
+            rx,
+            total: 1,
+            remaining: 1,
+        };
+        assert!(!app.remove_item(id));
+        app.clear_queue();
+        assert_eq!(app.items.len(), 1);
+        assert!(app.add_paths(std::slice::from_ref(&path)).added.is_empty());
+        assert!(!app.start_compress_scope(CompressScope::Failed, Waker::new(|| {})));
+        assert!(matches!(app.stage, Stage::Compressing { total: 1, .. }));
+        let (_tx, rx) = mpsc::channel();
+        app.stage = Stage::Exporting {
+            rx,
+            total: 1,
+            remaining: 1,
+            destination: "test".to_owned(),
+        };
+        assert!(!app.remove_item(id));
+        app.clear_queue();
+        assert_eq!(app.items.len(), 1);
+        app.stage = Stage::Idle;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_old_row_copy_cannot_overwrite_a_new_screenshot_copy() {
+        let dir = temp_dir("copy-late-shot");
+        let path = dir.join("image.png");
+        write_png(&path, [20, 30, 40, 255]);
+        let mut app = AnyPicApp::new();
+        app.add_paths(&[path]);
+        let tx = fake_copy(&mut app, 1);
+        let latest = tiny_png([200, 150, 20, 255]);
+        assert!(matches!(app.copy_screenshot(latest.clone()), Some(Ok(()))));
+        tx.send(copy_done(tiny_png([10, 20, 30, 255]))).unwrap();
+        app.drain_copy();
+        assert!(app.copy_task.is_none());
+        let pending = app.take_pending_copy().unwrap();
+        assert_eq!(pending.image.png(), latest.as_slice());
+        assert!(pending.item_id.is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn invalidating_a_copy_keeps_it_single_flight_until_the_worker_finishes() {
+        let dir = temp_dir("copy-single-flight");
+        let path = dir.join("image.png");
+        write_png(&path, [20, 30, 40, 255]);
+        let mut app = AnyPicApp::new();
+        app.add_paths(std::slice::from_ref(&path));
+        app.items[0].status = Status::Done(Arc::new(
+            compress::compress_file(&path, &app.settings()).unwrap(),
+        ));
+        let tx = fake_copy(&mut app, 1);
+        let intent = app.copy_intent;
+        assert!(!app.start_copy(1, Waker::new(|| {})));
+        assert_eq!(app.copy_intent, intent);
+        app.invalidate_copy();
+        assert!(app.copy_task.is_some());
+        assert!(!app.start_copy(1, Waker::new(|| {})));
+        tx.send(copy_done(tiny_png([10, 20, 30, 255]))).unwrap();
+        app.drain_copy();
+        assert!(app.pending_copy.is_none());
+        assert!(app.copy_task.is_none());
+        assert!(app.start_copy(1, Waker::new(|| {})));
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while app.copy_task.is_some() {
+            app.drain_copy();
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(app.take_pending_copy().is_some());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn removal_clear_and_encoding_changes_invalidate_a_pending_clipboard_commit() {
+        for operation in 0..3 {
+            let dir = temp_dir(&format!("copy-invalidate-{operation}"));
+            let path = dir.join("image.png");
+            write_png(&path, [20, 30, 40, 255]);
+            let mut app = AnyPicApp::new();
+            app.add_paths(&[path]);
+            let tx = fake_copy(&mut app, 1);
+            tx.send(copy_done(tiny_png([10, 20, 30, 255]))).unwrap();
+            app.drain_copy();
+            assert!(app.pending_copy.is_some());
+            match operation {
+                0 => {
+                    assert!(app.remove_item(1));
+                }
+                1 => app.clear_queue(),
+                _ => {
+                    app.resize_edge = 1280;
+                    app.on_settings_changed();
+                }
+            }
+            assert!(app.take_pending_copy().is_none());
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn a_stale_copy_error_does_not_replace_a_newer_notice() {
+        let dir = temp_dir("copy-error");
+        let path = dir.join("image.png");
+        write_png(&path, [20, 30, 40, 255]);
+        let mut app = AnyPicApp::new();
+        app.add_paths(&[path]);
+        let tx = fake_copy(&mut app, 1);
+        app.invalidate_copy();
+        app.notice = Some(Notice::Info("newer state".to_owned()));
+        drop(tx);
+        app.drain_copy();
+        assert!(app.copy_task.is_none());
+        assert!(matches!(&app.notice, Some(Notice::Info(text)) if text == "newer state"));
+        let tx = fake_copy(&mut app, 1);
+        drop(tx);
+        app.drain_copy();
+        assert!(
+            matches!(&app.notice, Some(Notice::Warn(text)) if text.contains("编码线程意外退出"))
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn custom_target_drafts_only_change_effective_settings_after_a_valid_commit() {
+        let mut app = AnyPicApp::new();
+        app.select_target(TargetChoice::Preset(500));
+        let effective = app.settings();
+        app.last_settings = effective;
+        app.select_target(TargetChoice::Custom);
+        app.custom_target_input = "0".to_owned();
+        assert!(!app.apply_custom_target());
+        assert_eq!(app.settings(), effective);
+        app.custom_target_input = "500".to_owned();
+        assert!(app.apply_custom_target());
+        assert_eq!(
+            app.settings(),
+            effective,
+            "same target does not invalidate a result"
+        );
+        app.custom_target_input = "731".to_owned();
+        assert!(app.apply_custom_target());
+        assert_eq!(app.settings().target_bytes, Some(731 * 1024));
+        app.custom_target_input = "999".to_owned();
+        assert_eq!(
+            app.prefs().target_bytes,
+            731 * 1024,
+            "never persist an unsubmitted draft"
+        );
+    }
+
+    #[test]
+    fn custom_targets_validate_the_integer_and_byte_conversion_boundaries() {
+        assert_eq!(parse_target_kib(" 500 ").unwrap(), 500);
+        assert_eq!(parse_target_kib("000500").unwrap(), 500);
+        let max = u64::MAX / 1024;
+        assert_eq!(parse_target_kib(&max.to_string()).unwrap(), max);
+        for text in [
+            "",
+            " ",
+            "0",
+            "-1",
+            "+1",
+            "1.5",
+            "1 KB",
+            "1,000",
+            "５００",
+            "18446744073709551616",
+        ] {
+            assert!(parse_target_kib(text).is_err(), "{text}");
+        }
+        assert!(parse_target_kib(&(max + 1).to_string()).is_err());
+        let mut app = AnyPicApp::new();
+        app.target_kib = u64::MAX;
+        assert_eq!(
+            app.settings().target_bytes,
+            None,
+            "even an invalid internal value cannot overflow"
+        );
+    }
+
+    fn click_frame(
+        ctx: &mut cpui::Context,
+        target: &mut cpui::Offscreen,
+        app: &mut AnyPicApp,
+        point: (f32, f32),
+    ) {
+        ctx.input.pointer = Some(point);
+        ctx.input.down = true;
+        ctx.input.pressed = true;
+        ctx.frame(target, app);
+        ctx.input.down = false;
+        ctx.input.released = true;
+        ctx.frame(target, app);
+    }
+
+    #[test]
+    fn retry_completion_does_not_move_keyboard_activation_to_clear() {
+        let dir = temp_dir("retry-focus-frame");
+        let path = dir.join("image.png");
+        write_png(&path, [20, 30, 40, 255]);
+        let mut app = AnyPicApp::new();
+        app.add_paths(&[path]);
+        app.thumb_queue.clear();
+        app.items[0].status = Status::Failed("retry me".to_owned());
+        app.stage = Stage::Done;
+        let mut target = cpui::Offscreen::new(860.0, 680.0, 1.0).unwrap();
+        let mut ctx = cpui::Context::new(cpui::Theme::light());
+        ctx.frame(&mut target, &mut app);
+        click_frame(&mut ctx, &mut target, &mut app, (603.0, 640.0));
+        assert!(app.busy(), "the retry button was not activated");
+        finish_workers(&mut app);
+        assert!(matches!(app.items[0].status, Status::Done(_)));
+        ctx.frame(&mut target, &mut app);
+        ctx.input.push_key(Key::Enter);
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(app.items.len(), 1, "retry focus activated Clear");
+        assert!(matches!(app.items[0].status, Status::Done(_)));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn tab_then_enter_in_one_frame_removes_a_copy_source_without_clipboard_output() {
+        let dir = temp_dir("copy-multipass-frame");
+        let path = dir.join("image.png");
+        write_png(&path, [20, 30, 40, 255]);
+        let mut app = AnyPicApp::new();
+        app.add_paths(std::slice::from_ref(&path));
+        app.thumb_queue.clear();
+        app.items[0].status = Status::Done(Arc::new(
+            compress::compress_file(&path, &app.settings()).unwrap(),
+        ));
+        app.stage = Stage::Done;
+        let mut target = cpui::Offscreen::new(860.0, 680.0, 1.0).unwrap();
+        let mut ctx = cpui::Context::new(cpui::Theme::light());
+        ctx.frame(&mut target, &mut app);
+        click_frame(&mut ctx, &mut target, &mut app, (735.0, 328.0));
+        assert!(app.copy_task.is_some(), "the copy button was not activated");
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while app.copy_task.is_some() {
+            app.drain_copy();
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(app.pending_copy.is_some());
+        ctx.input.push_key(Key::Tab);
+        ctx.input.push_key(Key::Enter);
+        let output = ctx.frame(&mut target, &mut app);
+        assert!(app.items.is_empty(), "Tab/Enter did not activate Remove");
+        assert!(
+            output.clipboard_image.is_none(),
+            "a stale image escaped an earlier pass"
+        );
+        assert!(ctx.frame(&mut target, &mut app).clipboard_image.is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn clipboard_waits_for_a_new_input_free_frame() {
+        let dir = temp_dir("copy-quiet-frame");
+        let path = dir.join("image.png");
+        write_png(&path, [20, 30, 40, 255]);
+        let mut app = AnyPicApp::new();
+        app.add_paths(&[path]);
+        app.thumb_queue.clear();
+        let mut target = cpui::Offscreen::new(860.0, 680.0, 1.0).unwrap();
+        let mut ctx = cpui::Context::new(cpui::Theme::light());
+        ctx.frame(&mut target, &mut app);
+        let tx = fake_copy(&mut app, 1);
+        let png = tiny_png([30, 40, 50, 255]);
+        tx.send(copy_done(png.clone())).unwrap();
+        app.drain_copy();
+        ctx.input.push_key(Key::Tab);
+        assert!(ctx.frame(&mut target, &mut app).clipboard_image.is_none());
+        assert!(
+            app.pending_copy.is_some(),
+            "input should defer, not lose, the image"
+        );
+        let output = ctx.frame(&mut target, &mut app);
+        assert_eq!(output.clipboard_image.unwrap().png(), png.as_slice());
+        assert!(app.pending_copy.is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn removing_a_focused_row_does_not_activate_its_next_neighbor() {
+        let dir = temp_dir("remove-focus-frame");
+        let first = dir.join("first.png");
+        let second = dir.join("second.png");
+        write_png(&first, [20, 30, 40, 255]);
+        write_png(&second, [50, 60, 70, 255]);
+        let mut app = AnyPicApp::new();
+        app.add_paths(&[first, second]);
+        app.thumb_queue.clear();
+        let mut target = cpui::Offscreen::new(860.0, 680.0, 1.0).unwrap();
+        let mut ctx = cpui::Context::new(cpui::Theme::light());
+        ctx.frame(&mut target, &mut app);
+        click_frame(&mut ctx, &mut target, &mut app, (783.0, 328.0));
+        assert_eq!(app.items.len(), 1);
+        assert_eq!(app.items[0].id, 2);
+        ctx.input.push_key(Key::Enter);
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(
+            app.items.len(),
+            1,
+            "the removed row's focus activated its neighbor"
+        );
+        assert_eq!(app.items[0].id, 2);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn finish_folder_check(app: &mut AnyPicApp) {
+        app.request_folder_check(Waker::new(|| {}));
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while app.folder_check.is_some() {
+            app.drain_folder_check();
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn folder_checks_are_single_flight_and_redraws_only_read_the_cache() {
+        let dir = temp_dir("folder-check-frame");
+        let source = dir.join("image.png");
+        write_png(&source, [20, 30, 40, 255]);
+        let mut app = AnyPicApp::new();
+        app.add_paths(std::slice::from_ref(&source));
+        app.thumb_queue.clear();
+        app.items[0].status = Status::Done(Arc::new(
+            compress::compress_file(&source, &app.settings()).unwrap(),
+        ));
+        app.stage = Stage::Done;
+        app.dest_kind = DestKind::Folder;
+        let folder = dir.join("slow-mount");
+        app.dest_folder = Some(folder.clone());
+        let (tx, rx) = mpsc::channel();
+        app.folder_check = Some(FolderCheck {
+            folder: folder.clone(),
+            rx,
+            stale: false,
+        });
+        let mut target = cpui::Offscreen::new(860.0, 680.0, 1.0).unwrap();
+        let mut ctx = cpui::Context::new(cpui::Theme::light());
+        for _ in 0..5 {
+            ctx.frame(&mut target, &mut app);
+            app.drain_folder_check();
+            assert_eq!(app.folder_check.as_ref().unwrap().folder, folder);
+            assert!(app.checked_folder.is_none());
+            assert!(
+                app.can_export(),
+                "an unchecked destination can try the export worker"
+            );
+        }
+        tx.send(false).unwrap();
+        app.drain_folder_check();
+        assert!(!app.can_export());
+        ctx.frame(&mut target, &mut app);
+        assert!(
+            app.folder_check.is_none(),
+            "redraw must not resubmit a checked path"
+        );
+        assert!(matches!(&app.notice, Some(Notice::Warn(text)) if text.contains("导出目录不可用")));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_stale_folder_check_does_not_disable_a_new_destination() {
+        let dir = temp_dir("folder-check-stale");
+        let old = dir.join("old");
+        let mut app = AnyPicApp::new();
+        app.dest_kind = DestKind::Folder;
+        app.dest_folder = Some(dir.clone());
+        let (tx, rx) = mpsc::channel();
+        app.folder_check = Some(FolderCheck {
+            folder: old,
+            rx,
+            stale: false,
+        });
+        tx.send(false).unwrap();
+        app.drain_folder_check();
+        assert!(app.checked_folder.is_none());
+        assert!(app.notice.is_none());
+        finish_folder_check(&mut app);
+        assert_eq!(app.checked_folder, Some((dir.clone(), true)));
+        assert!(app.notice.is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn reselecting_the_same_folder_invalidates_a_late_metadata_result() {
+        let dir = temp_dir("folder-check-reselect");
+        let mut app = AnyPicApp::new();
+        app.dest_kind = DestKind::Folder;
+        app.dest_folder = Some(dir.clone());
+        app.checked_folder = Some((dir.clone(), false));
+        let (tx, rx) = mpsc::channel();
+        app.folder_check = Some(FolderCheck {
+            folder: dir.clone(),
+            rx,
+            stale: false,
+        });
+        app.set_export_folder(dir.clone());
+        assert!(app.checked_folder.is_none());
+        tx.send(false).unwrap();
+        app.drain_folder_check();
+        assert!(
+            app.checked_folder.is_none(),
+            "a pre-selection result was accepted"
+        );
+        assert!(app.notice.is_none());
+        finish_folder_check(&mut app);
+        assert_eq!(app.checked_folder, Some((dir.clone(), true)));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn restored_parameters_and_folder_are_not_rewritten_by_the_initial_frame_logic() {
+        let dir = temp_dir("prefs-parameters");
+        let path = dir.join("settings.json");
+        let prefs = Prefs {
+            format: OutputFormat::Png,
+            resize_edge: 1280,
+            target_bytes: 731 * 1024,
+            dest_kind: DestKind::Folder,
+            dest_folder: Some(dir.clone()),
+            ..Prefs::default()
+        };
+        prefs::save(&path, &prefs).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let mut app = AnyPicApp::with_prefs(path.clone());
+        assert_eq!(app.prefs(), prefs);
+        assert_eq!(app.target_choice, TargetChoice::Custom);
+        assert_eq!(app.custom_target_input, "731");
+        assert_eq!(app.settings(), app.last_settings);
+        app.sync_prefs();
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        app.format = OutputFormat::Jpg;
+        app.sync_prefs();
+        assert_eq!(
+            AnyPicApp::with_prefs(path.clone()).format,
+            OutputFormat::Jpg
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn saving_other_parameters_preserves_the_intent_after_a_startup_hot_key_refusal() {
+        let dir = temp_dir("prefs-hotkey-intent");
+        let path = dir.join("settings.json");
+        prefs::save(&path, &Prefs::default()).unwrap();
+        let mut app = AnyPicApp::with_prefs(path.clone());
+        app.apply_shot_shortcut(|_| Err(Notice::Warn("temporary refusal".to_owned())));
+        assert!(!app.shot_shortcut_enabled);
+        assert!(app.shot_shortcut_requested);
+        app.format = OutputFormat::Png;
+        app.sync_prefs();
+        let saved = prefs::load(&path);
+        assert!(saved.shot_shortcut);
+        assert_eq!(saved.format, OutputFormat::Png);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn changing_export_location_preserves_encoded_bytes_and_warns_about_missing_folders() {
+        let dir = temp_dir("prefs-destination");
+        let path = dir.join("image.png");
+        write_png(&path, [20, 30, 40, 255]);
+        let mut app = AnyPicApp::with_prefs(dir.join("settings.json"));
+        app.add_paths(std::slice::from_ref(&path));
+        let output = Arc::new(compress::compress_file(&path, &app.settings()).unwrap());
+        app.items[0].status = Status::Done(Arc::clone(&output));
+        app.stage = Stage::Done;
+        app.dest_kind = DestKind::Folder;
+        app.dest_folder = Some(dir.clone());
+        app.sync_prefs();
+        assert_eq!(app.settings(), app.last_settings);
+        assert!(matches!(&app.items[0].status, Status::Done(saved) if Arc::ptr_eq(saved, &output)));
+        assert!(app.can_export());
+        app.start_export(Waker::new(|| {}));
+        finish_workers(&mut app);
+        assert!(matches!(app.items[0].exported, Exported::Yes(_)));
+        app.dest_folder = Some(dir.join("missing"));
+        app.sync_prefs();
+        let mut next = AnyPicApp::with_prefs(dir.join("settings.json"));
+        assert!(
+            next.notice.is_none(),
+            "startup must not query folder metadata"
+        );
+        finish_folder_check(&mut next);
+        finish_folder_check(&mut app);
+        assert_eq!(next.dest_kind, DestKind::Folder);
+        assert_eq!(next.dest_folder, Some(dir.join("missing")));
+        assert!(
+            matches!(&next.notice, Some(Notice::Warn(text)) if text.contains("导出目录不可用"))
+        );
+        assert!(matches!(&app.items[0].status, Status::Done(saved) if Arc::ptr_eq(saved, &output)));
+        assert!(!app.can_export());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn late_thumbnails_for_removed_rows_do_not_replace_a_readded_file() {
+        let dir = temp_dir("thumb-remove-readd");
+        let path = dir.join("image.png");
+        write_png(&path, [30, 50, 70, 255]);
+        let mut app = AnyPicApp::new();
+        app.add_paths(std::slice::from_ref(&path));
+        app.pump_thumbnails(Waker::new(|| {}));
+        let old_id = app.items[0].id;
+        assert!(app.remove_item(old_id));
+        app.add_paths(&[path]);
+        let new_id = app.items[0].id;
+        assert_ne!(new_id, old_id);
+        app.pump_thumbnails(Waker::new(|| {}));
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while matches!(app.items[0].thumb, Thumb::Pending) {
+            app.drain_thumbs();
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(matches!(app.items[0].thumb, Thumb::Ready(_)));
+        assert_eq!(app.items[0].id, new_id);
+        assert_eq!(app.items.len(), 1);
+        assert_eq!(app.thumb_epoch.load(Ordering::Relaxed), 0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn removing_an_unrelated_row_preserves_the_pending_copy_source() {
+        let dir = temp_dir("copy-remove-other");
+        let first = dir.join("first.png");
+        let other = dir.join("other.png");
+        write_png(&first, [30, 50, 70, 255]);
+        write_png(&other, [90, 100, 110, 255]);
+        let mut app = AnyPicApp::new();
+        app.add_paths(&[first, other]);
+        let tx = fake_copy(&mut app, 1);
+        let png = tiny_png([20, 30, 40, 255]);
+        tx.send(copy_done(png.clone())).unwrap();
+        app.drain_copy();
+        assert!(app.remove_item(2));
+        let pending = app.take_pending_copy().unwrap();
+        assert_eq!(pending.item_id, Some(1));
+        assert_eq!(pending.image.png(), png.as_slice());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_export_failure_keeps_the_compressed_result_and_can_be_exported_again() {
+        let dir = temp_dir("export-failure");
+        let path = dir.join("image.png");
+        write_png(&path, [30, 50, 70, 255]);
+        let original = std::fs::read(&path).unwrap();
+        let mut app = AnyPicApp::new();
+        app.add_paths(std::slice::from_ref(&path));
+        let output = Arc::new(compress::compress_file(&path, &app.settings()).unwrap());
+        app.items[0].status = Status::Done(Arc::clone(&output));
+        let (tx, rx) = mpsc::channel();
+        app.stage = Stage::Exporting {
+            rx,
+            total: 1,
+            remaining: 1,
+            destination: "test".to_owned(),
+        };
+        tx.send(ExportDone {
+            index: 0,
+            result: Err("injected write failure".to_owned()),
+        })
+        .unwrap();
+        app.drain_workers();
+        assert!(matches!(app.stage, Stage::Exported));
+        assert!(
+            matches!(&app.items[0].exported, Exported::Failed(text) if text == "injected write failure")
+        );
+        assert!(matches!(&app.items[0].status, Status::Done(saved) if Arc::ptr_eq(saved, &output)));
+        assert_eq!(
+            app.failed_count(),
+            0,
+            "export failure is not a compression retry"
+        );
+        app.start_export(Waker::new(|| {}));
+        finish_workers(&mut app);
+        let Exported::Yes(exported) = &app.items[0].exported else {
+            panic!("retry failed");
+        };
+        assert_eq!(std::fs::read(exported).unwrap(), output.bytes);
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -2550,7 +3885,12 @@ mod tests {
 
     #[test]
     fn format_hints_do_not_mention_a_quality_slider() {
-        for format in [OutputFormat::Auto, OutputFormat::Jpg, OutputFormat::Png, OutputFormat::Webp] {
+        for format in [
+            OutputFormat::Auto,
+            OutputFormat::Jpg,
+            OutputFormat::Png,
+            OutputFormat::Webp,
+        ] {
             let hint = format_hint(format);
             assert!(!hint.contains("滑杆"), "{hint}");
         }
@@ -2583,7 +3923,10 @@ mod tests {
             alpha_to_png: false,
             resized: false,
         };
-        assert_eq!(quality_tooltip(&base).as_deref(), Some("自动质量 Q82 · SSIM 0.982"));
+        assert_eq!(
+            quality_tooltip(&base).as_deref(),
+            Some("自动质量 Q82 · SSIM 0.982")
+        );
 
         let lowered = Output {
             quality: Some(42),
@@ -2592,9 +3935,18 @@ mod tests {
             ..base.clone()
         };
         let tip = quality_tooltip(&lowered).unwrap();
-        assert!(tip.contains("Q42") && tip.contains("Q44") && tip.contains("目标体积"), "{tip}");
+        assert!(
+            tip.contains("Q42") && tip.contains("Q44") && tip.contains("目标体积"),
+            "{tip}"
+        );
 
-        let png = Output { quality: None, auto_quality: None, ssim: None, codec: Codec::Png, ..base };
+        let png = Output {
+            quality: None,
+            auto_quality: None,
+            ssim: None,
+            codec: Codec::Png,
+            ..base
+        };
         assert_eq!(quality_tooltip(&png), None);
     }
 }

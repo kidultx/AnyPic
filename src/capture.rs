@@ -130,7 +130,8 @@ mod tests {
     }
 
     fn test_dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("anypic-capture-test-{name}-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("anypic-capture-test-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         dir
     }
@@ -138,7 +139,16 @@ mod tests {
     #[test]
     fn crops_the_exact_rows_and_columns() {
         let bitmap = test_bitmap();
-        let rgba = crop_rgba(&bitmap, PixelRect { x: 1, y: 1, w: 2, h: 2 }).unwrap();
+        let rgba = crop_rgba(
+            &bitmap,
+            PixelRect {
+                x: 1,
+                y: 1,
+                w: 2,
+                h: 2,
+            },
+        )
+        .unwrap();
         assert_eq!(
             rgba,
             vec![
@@ -151,21 +161,62 @@ mod tests {
     #[test]
     fn crop_outside_the_image_is_an_error() {
         let bitmap = test_bitmap();
-        assert!(crop_rgba(&bitmap, PixelRect { x: 3, y: 0, w: 2, h: 1 }).is_err());
-        assert!(crop_rgba(&bitmap, PixelRect { x: 0, y: 0, w: 0, h: 1 }).is_err());
-        assert!(crop_rgba(&bitmap, PixelRect { x: 0, y: 2, w: 1, h: 2 }).is_err());
+        assert!(
+            crop_rgba(
+                &bitmap,
+                PixelRect {
+                    x: 3,
+                    y: 0,
+                    w: 2,
+                    h: 1
+                }
+            )
+            .is_err()
+        );
+        assert!(
+            crop_rgba(
+                &bitmap,
+                PixelRect {
+                    x: 0,
+                    y: 0,
+                    w: 0,
+                    h: 1
+                }
+            )
+            .is_err()
+        );
+        assert!(
+            crop_rgba(
+                &bitmap,
+                PixelRect {
+                    x: 0,
+                    y: 2,
+                    w: 1,
+                    h: 2
+                }
+            )
+            .is_err()
+        );
     }
 
     #[test]
     fn saves_a_png_that_decodes_to_the_cropped_pixels() {
         let bitmap = test_bitmap();
         let dir = test_dir("save");
-        let rect = PixelRect { x: 1, y: 0, w: 3, h: 3 };
+        let rect = PixelRect {
+            x: 1,
+            y: 0,
+            w: 3,
+            h: 3,
+        };
         let saved = save_crop(&bitmap, rect, &dir, "20261227-105500").unwrap();
         assert_eq!(saved.path, dir.join("shot-20261227-105500.png"));
         assert_eq!((saved.width, saved.height), (3, 3));
         let bytes = fs::read(&saved.path).unwrap();
-        assert_eq!(bytes, saved.png, "the saved file is exactly the PNG handed back");
+        assert_eq!(
+            bytes, saved.png,
+            "the saved file is exactly the PNG handed back"
+        );
         let decoded = Bitmap::from_png(&bytes).unwrap();
         assert_eq!(decoded.size(), (3, 3));
         assert_eq!(decoded.rgba(), crop_rgba(&bitmap, rect).unwrap().as_slice());
@@ -176,7 +227,12 @@ mod tests {
     fn same_second_shots_get_distinct_names() {
         let bitmap = test_bitmap();
         let dir = test_dir("unique");
-        let rect = PixelRect { x: 0, y: 0, w: 2, h: 2 };
+        let rect = PixelRect {
+            x: 0,
+            y: 0,
+            w: 2,
+            h: 2,
+        };
         let a = save_crop(&bitmap, rect, &dir, "20261227-105500").unwrap();
         let b = save_crop(&bitmap, rect, &dir, "20261227-105500").unwrap();
         let c = save_crop(&bitmap, rect, &dir, "20261227-105500").unwrap();

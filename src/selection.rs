@@ -97,9 +97,18 @@ mod tests {
     #[test]
     fn drag_is_normalized_in_all_directions() {
         let expected = lr(100.0, 80.0, 320.0, 220.0);
-        assert_eq!(LogicalRect::from_drag((100.0, 80.0), (420.0, 300.0), (1920.0, 1080.0)), expected);
-        assert_eq!(LogicalRect::from_drag((420.0, 300.0), (100.0, 80.0), (1920.0, 1080.0)), expected);
-        assert_eq!(LogicalRect::from_drag((100.0, 300.0), (420.0, 80.0), (1920.0, 1080.0)), expected);
+        assert_eq!(
+            LogicalRect::from_drag((100.0, 80.0), (420.0, 300.0), (1920.0, 1080.0)),
+            expected
+        );
+        assert_eq!(
+            LogicalRect::from_drag((420.0, 300.0), (100.0, 80.0), (1920.0, 1080.0)),
+            expected
+        );
+        assert_eq!(
+            LogicalRect::from_drag((100.0, 300.0), (420.0, 80.0), (1920.0, 1080.0)),
+            expected
+        );
     }
 
     #[test]
@@ -117,27 +126,63 @@ mod tests {
 
     #[test]
     fn maps_one_to_one_on_a_non_retina_display() {
-        let r = to_pixel_rect(lr(300.0, 200.0, 420.0, 300.0), (1920.0, 1080.0), (1920, 1080));
-        assert_eq!(r, Some(PixelRect { x: 300, y: 200, w: 420, h: 300 }));
+        let r = to_pixel_rect(
+            lr(300.0, 200.0, 420.0, 300.0),
+            (1920.0, 1080.0),
+            (1920, 1080),
+        );
+        assert_eq!(
+            r,
+            Some(PixelRect {
+                x: 300,
+                y: 200,
+                w: 420,
+                h: 300
+            })
+        );
     }
 
     #[test]
     fn maps_to_physical_pixels_on_a_retina_display() {
         // 1512x982 points at 2x gives a 3024x1964 screenshot.
-        let r = to_pixel_rect(lr(210.0, 150.0, 420.0, 300.0), (1512.0, 982.0), (3024, 1964));
-        assert_eq!(r, Some(PixelRect { x: 420, y: 300, w: 840, h: 600 }));
+        let r = to_pixel_rect(
+            lr(210.0, 150.0, 420.0, 300.0),
+            (1512.0, 982.0),
+            (3024, 1964),
+        );
+        assert_eq!(
+            r,
+            Some(PixelRect {
+                x: 420,
+                y: 300,
+                w: 840,
+                h: 600
+            })
+        );
     }
 
     #[test]
     fn fractional_drag_covers_the_selected_pixels() {
         let r = to_pixel_rect(lr(10.4, 20.6, 99.2, 49.1), (1000.0, 800.0), (2000, 1600));
         // x: [20.8, 219.2] -> [20, 220), y: [41.2, 139.4] -> [41, 140)
-        assert_eq!(r, Some(PixelRect { x: 20, y: 41, w: 200, h: 99 }));
+        assert_eq!(
+            r,
+            Some(PixelRect {
+                x: 20,
+                y: 41,
+                w: 200,
+                h: 99
+            })
+        );
     }
 
     #[test]
     fn pixel_rect_stays_inside_the_image() {
-        let r = to_pixel_rect(lr(1900.0, 1070.0, 100.0, 100.0), (1920.0, 1080.0), (3840, 2160));
+        let r = to_pixel_rect(
+            lr(1900.0, 1070.0, 100.0, 100.0),
+            (1920.0, 1080.0),
+            (3840, 2160),
+        );
         let r = r.unwrap();
         assert!(r.x + r.w <= 3840 && r.y + r.h <= 2160);
         assert_eq!((r.x, r.y, r.w, r.h), (3800, 2140, 40, 20));
@@ -145,8 +190,17 @@ mod tests {
 
     #[test]
     fn zero_area_or_zero_window_has_no_pixel_rect() {
-        assert_eq!(to_pixel_rect(lr(10.0, 10.0, 0.0, 20.0), (100.0, 100.0), (100, 100)), None);
-        assert_eq!(to_pixel_rect(lr(10.0, 10.0, 20.0, 20.0), (0.0, 100.0), (100, 100)), None);
-        assert_eq!(to_pixel_rect(lr(10.0, 10.0, 20.0, 20.0), (100.0, 100.0), (0, 100)), None);
+        assert_eq!(
+            to_pixel_rect(lr(10.0, 10.0, 0.0, 20.0), (100.0, 100.0), (100, 100)),
+            None
+        );
+        assert_eq!(
+            to_pixel_rect(lr(10.0, 10.0, 20.0, 20.0), (0.0, 100.0), (100, 100)),
+            None
+        );
+        assert_eq!(
+            to_pixel_rect(lr(10.0, 10.0, 20.0, 20.0), (100.0, 100.0), (0, 100)),
+            None
+        );
     }
 }

@@ -36,12 +36,7 @@ const WORKERS: usize = 2;
 
 /// The largest centred rectangle of a `src_w` × `src_h` picture with the aspect ratio of a
 /// `dst_w` × `dst_h` tile, as `(x, y, width, height)`. `None` if either one is empty.
-pub fn center_crop(
-    src_w: u32,
-    src_h: u32,
-    dst_w: u32,
-    dst_h: u32,
-) -> Option<(u32, u32, u32, u32)> {
+pub fn center_crop(src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Option<(u32, u32, u32, u32)> {
     if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
         return None;
     }
@@ -263,8 +258,8 @@ mod tests {
     }
 
     fn temp_dir(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir()
-            .join(format!("anypic-thumb-test-{tag}-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("anypic-thumb-test-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
@@ -451,7 +446,9 @@ mod tests {
         // JPEG magic, then nothing usable.
         assert!(from_bytes(&[0xFF, 0xD8, 0xFF, 0xE0, 0, 0, 0, 0]).is_none());
         // PNG signature with garbage after it.
-        assert!(from_bytes(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 1, 2, 3]).is_none());
+        assert!(
+            from_bytes(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 1, 2, 3]).is_none()
+        );
         // WebP / GIF are not JPEG or PNG.
         assert!(from_bytes(b"GIF89a\x01\x00\x01\x00").is_none());
         // Zero pixels is not a picture.

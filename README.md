@@ -1,11 +1,11 @@
-# AnyPic v2 · M4（两个开关 + 设置持久化，发版）
+# AnyPic v2 · M5（参数记忆 + 队列恢复）
 
-AnyPic 重写为 **Rust + CPUI**（立即模式、CPU 渲染、无 webview）后的版本，当前 **0.5.0**：
-M1 的批量压缩器（JPEG / PNG，JPEG 自动质量 SSIM ≥ 0.98，目标体积为上限）+ M2 的剪贴板、截图和 `.app` / DMG 打包 + M3 的队列缩略图（每行左边一张 64 × 48 的圆角小图）+ M4 的设置卡片里两个开关（「启用截图快捷键」「截图后复制到剪贴板」），开关存盘，重启后恢复。
+AnyPic 重写为 **Rust + CPUI**（立即模式、CPU 渲染、无 webview）后的版本，当前 **0.6.0**：
+JPEG / PNG 批量压缩、自动 JPEG 质量、主屏框选截图、剪贴板和后台缩略图；M5 增加单张移出 / 失败重试、自定义目标体积、压缩参数和导出位置记忆，并修补复制并发和导出失败残片。下面的 M1–M4 章节保留为历史记录，当前行为以 M5 为准。
 范围见 [SCOPE.md](SCOPE.md)；**2026-12-27 19:49 Kelvin 收窄：主要处理截图，只做 JPEG / PNG；WebP / HEIC / 动图 / 元数据都不做。**
 M4 的起因是 Kelvin：「再添加一个是否截屏快捷键设置与截屏是否直接复制到剪切板就可以发版了」。
 
-M1 的设计调整（2026-12-27）也仍然有效：没有「质量」滑杆，JPEG 质量由每张图自动选（SSIM ≥ 0.98 的最低质量，范围 30–92），质量只在悬停时显示。
+M1 的设计调整（2026-12-27）也仍然有效：没有「质量」滑杆，JPEG 在 30–92 内以 SSIM ≥ 0.98 为搜索目标自动选最低质量，质量只在悬停时显示。Q92 仍未达标时会用 Q92；目标体积约束也可能降低质量，因此 SSIM 不是无条件保证。
 
 ## 构建、运行与打包
 
@@ -13,11 +13,11 @@ M1 的设计调整（2026-12-27）也仍然有效：没有「质量」滑杆，J
 
 ```sh
 source ~/.cargo/env          # cargo 在 ~/.cargo/bin
-cargo build --release        # 产物：target/release/anypic（6,015,608 字节 ≈ 5.74 MiB）
+cargo build --release        # 产物：target/release/anypic
 ./target/release/anypic      # 直接启动主窗口（可带文件/文件夹参数：./target/release/anypic a.jpg b.png）
-cargo test                   # 106 个单元测试
+cargo test                   # 单元测试（含状态、配置与后台任务回归）
 
-./scripts/bundle.sh          # 打包：dist/AnyPic.app（ad-hoc 签名）+ dist/AnyPic-0.5.0.dmg
+./scripts/bundle.sh          # 打包：dist/AnyPic.app（ad-hoc 签名）+ dist/AnyPic-0.6.0.dmg
 ./scripts/bundle.sh --no-dmg # 只做 .app 和签名，不出 DMG
 open dist/AnyPic.app         # 启动打包好的 app
 ```
@@ -27,9 +27,9 @@ open dist/AnyPic.app         # 启动打包好的 app
 1. `cargo build --release`；
 2. 组装 `dist/AnyPic.app/Contents/{MacOS/anypic, Info.plist, PkgInfo, Resources/AppIcon.icns}`；
 3. 图标：`assets/icon.png`（1024×1024，复制自旧仓库 `~/Project/anypic/resources/icon.png`）用 `sips` 生成 16–1024 每个尺寸，`iconutil -c icns` 打成 `AppIcon.icns`；
-4. `Info.plist`：`CFBundleIdentifier com.anypic.desktop`、`CFBundleName` / `CFBundleDisplayName AnyPic`、`CFBundleExecutable anypic`、`CFBundleShortVersionString` / `CFBundleVersion` = Cargo.toml 的 version（0.5.0）、`CFBundlePackageType APPL`、`LSMinimumSystemVersion 13.0`、`CFBundleIconFile AppIcon`、`NSHighResolutionCapable`、`NSPrincipalClass NSApplication`、`CFBundleDevelopmentRegion zh-Hans`；`plutil -lint` 校验；
+4. `Info.plist`：`CFBundleIdentifier com.anypic.desktop`、`CFBundleName` / `CFBundleDisplayName AnyPic`、`CFBundleExecutable anypic`、`CFBundleShortVersionString` / `CFBundleVersion` = Cargo.toml 的 version（0.6.0）、`CFBundlePackageType APPL`、`LSMinimumSystemVersion 13.0`、`CFBundleIconFile AppIcon`、`NSHighResolutionCapable`、`NSPrincipalClass NSApplication`、`CFBundleDevelopmentRegion zh-Hans`；`plutil -lint` 校验；
 5. `codesign --force --deep --sign - dist/AnyPic.app`（ad-hoc），再 `codesign --verify --strict`；
-6. `hdiutil create -format UDZO` 生成 `dist/AnyPic-0.5.0.dmg`（内含 `AnyPic.app` 和指向 `/Applications` 的链接）。
+6. `hdiutil create -format UDZO` 生成 `dist/AnyPic-0.6.0.dmg`（内含 `AnyPic.app` 和指向 `/Applications` 的链接）。
 
 启动到窗口出现的时间可以用 `scripts/measure_startup.swift` 量（macOS，按 CGWindowList 里首个窗口出现时刻算）：
 
@@ -37,6 +37,117 @@ open dist/AnyPic.app         # 启动打包好的 app
 swift scripts/measure_startup.swift "$PWD/target/release/anypic" 7
 swift scripts/measure_startup.swift "$PWD/dist/AnyPic.app/Contents/MacOS/anypic" 7
 ```
+
+## M5 做了什么（0.6.0，2026-12-31）
+
+### 队列可以恢复
+
+- 每行有「移出」：只移出队列、释放内存结果和容量，**不删除原图、截图 / 粘贴落盘文件或已导出文件**；同一文件可重新加入。
+- 压缩失败行有「重试」，底部有「重试失败（n）」：仅重新压缩失败项。成功结果、已导出状态和新加入的待处理项不被清空或顺带处理。
+- 「未压小」「未达目标」、缩略图失败、复制失败及导出失败不算压缩失败；导出失败可继续用主按钮再次导出。
+- 压缩 / 导出期间，移出、清空、重试和编码参数修改不可用；处理入口也检查忙态。行操作在虚拟列表构建后按稳定 ID 执行，迟到缩略图不会写到移出后重加的行。
+- 每行采用可截断的两行文字，完整路径、结果与质量在悬停提示里；行尾为操作和滚动条留白，长文件名不再挤掉按钮。
+- 虚拟行按稳定 ID 设置 `row_key`，条件显示的复制 / 重试 / 移出及底部按钮各有独立键。重试按钮消失后，焦点不会转移到「清空」；移出一行后也不会误激活相邻行。
+
+### 自定义目标体积
+
+「目标体积」增加「自定义（KB）」：输入正整数后点「应用」或按 Enter 生效，**1 KB = 1024 字节**，与现有预设一致。未提交或无效草稿不影响结果、压缩参数或设置文件；空值、零、负数、小数和溢出会提示错误。
+
+相同的实际目标不会使压缩结果失效，例如自定义 500 KB 与预设 500 KB 等价。JPEG 仍沿用自动质量及目标上限搜索；PNG 仍无损，只能提示是否达标，不保证达到任何指定体积。
+
+### 常用参数记忆
+
+在 M4 的两个开关之外，重启现在恢复：输出格式、缩放长边、**已生效的目标体积**、导出模式及文件夹。只在有效参数被提交或控件确实改变时保存；加载、绘制和编辑草稿不写盘。
+
+配置位置不变（macOS 的 `~/Library/Application Support/AnyPic/settings.json`），M5 管理的完整示例：
+
+```json
+{
+  "shot_shortcut": true,
+  "shot_copy_to_clipboard": true,
+  "v2_output_format": "auto",
+  "v2_resize_long_edge": 1280,
+  "v2_target_bytes": 748544,
+  "v2_export_mode": "beside",
+  "v2_export_folder": null
+}
+```
+
+- 新键使用 `v2_` 前缀，保存枚举文本 / 像素 / 字节 / 路径，**不是下拉索引**。目标等价于预设时，重启可以用该预设显示；不保存尚未提交的自定义草稿。
+- 继续使用现有 JSON 游标、未知成员原文保留和临时文件 + rename；旧版的 `format` / `presets` 等字段不被覆盖。旧版自己重写文件仍可能丢掉 v2 的键，本期没有文件锁或独立配置文件。
+- 新字段缺失或超出支持范围时回到各自默认值；文件语法损坏时默认运行，**启动不会修复文件**。用户明确改变设置时仍沿用 M4 的显式保存 / 修复行为。
+- 启动热键注册失败造成的临时关闭，与用户保存的开启意愿分开：修改其他参数不会把原来的「开」永久写成「关」。显式点开关注册失败仍沿用 M4 的退回关规则。
+- 恢复的导出目录不可用时保留选择、提示重新选择；不静默改成原图旁。目录检查在单飞后台线程执行，按路径缓存，启动和绘制不做同步元数据查询；重新选择同一路径也会重新检查，并丢弃选择前的迟到结果。尚未检查完成时可以交给导出 worker 尝试，实际写入失败仍保留压缩结果。非 UTF-8 目录不能无损存入 JSON 时明确报保存失败。
+- **只有编码参数变化使结果失效**；仅改导出位置不会重新压缩，截图开关也不影响压缩结果。
+
+### 复制与导出可靠性
+
+- 行级复制最多一个 PNG 编码 worker；重复点击不再替换接收端并堆叠线程。即使请求被清空 / 移出 / 改参数作废，也保留接收端直到该 worker 收尾。
+- 新截图复制使用新的剪贴板意图序号；旧行级复制晚到时不能覆盖它。带键鼠输入的整帧不提交暂存图片，后续无输入帧再检查来源与意图；即使 CPUI 把 Tab / Enter 拆到同帧的不同 UI pass，也不会先提交、再移出来源。过期结果和错误提示不会覆盖新状态。
+- 截图只在成功入队后安排自动复制；开关关闭时不创建剪贴板意图。
+- 导出部分写入失败时关闭并清理本次新建的残片，保留写入错误；清理失败附带说明。已有同名文件与重复导出复用的文件不会被删除。故障注入测试不需要耗尽真实磁盘。
+
+### 本期没有扩展
+
+仍只做 JPEG / PNG、主屏框选截图，不增加质量滑杆、预览、多选 / 撤销 / 排序、取消任务、多屏、托盘、单实例、i18n 或更多格式。依赖版本不变；旧有格式、原图保留与透明保护策略不变。
+
+## M5 验证（2026-12-31）
+
+### 自动检查与本地安装包
+
+| 检查 | 最终结果 |
+| --- | --- |
+| `cargo fmt --check` | 通过 |
+| `cargo test` | **134 passed, 0 failed, 0 ignored**；基线 106 项，新增 28 项，最终运行 3.61 s |
+| `cargo clippy --all-targets -- -D warnings` | 通过 |
+| `cargo build --release` | 通过；二进制 6,160,064 字节 |
+| `./scripts/bundle.sh` | 通过；签名后 bundle 二进制 6,226,464 字节，DMG 5,075,598 字节 |
+| 版本与签名 | Info.plist 两个版本均为 0.6.0，`plutil -lint` 通过；`codesign --verify --deep --strict` 通过，ad-hoc，未公证 |
+| DMG 只读挂载 | 校验通过；内含 AnyPic.app 与 `Applications -> /Applications`，卷内 app 版本 / 签名通过，正常卸载 |
+| 启动到首个可见窗口 | 同机各 7 次：0.5.0 基线二进制 median 504.0 ms（383.6–1,166.8）；最终 0.6.0 bundle median 436.3 ms（376.5–544.1）。仅为本机采样，非严格冷启动对照，不据此声称性能提升 |
+
+DMG SHA-256：`6e6c384bba78564f883c97f207924cf49fc5530b813c2503ef717435851783d1`。
+
+基线的 `cargo fmt --check` / 严格 Clippy 原本不通过，本轮做了必要的局部等价 lint 清理及格式统一；编码算法和依赖版本未升级，Cargo.lock 仅改变自身包版本。
+
+### 原生功能验收
+
+使用本轮 0.6.0 的 `dist/AnyPic.app/Contents/MacOS/anypic`，独立 HOME、测试图片及导出目录；不是旧 Go app 或 Web demo。截图保存 / 自动复制与空队列最小窗口用未加驱动的最终包检查。用户另行允许短暂前台验收，并手动授予 macOS 辅助功能权限后，使用外部输入驱动的全局 HID 事件补齐实际拖放、原生选择器重加和全局快捷键；最终包未注入 dylib，也未模拟应用回调。深色、长队列末尾滚动的较早检查另用仅作用于隔离进程的 AppKit 驱动，不等同于物理触控板或系统主题切换验收；前台补测的未注入实例也实际呈现深色。所有驱动均不改产品代码、bundle、DMG 或全局设置。收口的焦点 / 多 pass 修复另用真实 CPUI 离屏帧回归。
+
+| 操作 | 本轮观察 |
+| --- | --- |
+| 参数恢复与重启 | 自动格式、长边 1280、自定义 731 KB 和指定文件夹恢复；有效目标改为 500 KB 后重启显示 500 KB 预设，两个关着的截图开关保持关闭；启动不改设置 |
+| 自定义目标 | 0 提示错误，有效目标和设置文件哈希不变；提交 `0500` 生效为 500 × 1024 字节，旧配置的额外嵌套成员保持不变 |
+| 压缩与长文件名 | 3 张 PNG 成功，1 张故意损坏的 JPG 失败；两行详情、缩略图及复制 / 重试 / 移出按钮可用 |
+| 复制与导出 | 复制的 PNG 为 2,140 字节，与对应导出文件逐字节相同；导出 3 个结果 |
+| 重复导出与失败重试 | 未生成相同结果的重复文件；仅重试损坏 JPG，成功结果的导出哈希不变 |
+| 粘贴 | PNG 成功落盘入队；补测仅发送一次 `⌘V`，队列从 1 行增加到 2 行，隔离目录只新增 1 个 `paste-…png`，与测试 PNG 逐字节一致 |
+| 移出 | 源行消失，其原图和已导出的文件都还在，其余行保留；补测移出 `picker-readd.png` 后原图仍在，7 份图片 / 拖放测试源的 SHA-256 均未改变 |
+| 选择器移出后重加 | 队列 1 → 0 → 1；真实 `NSOpenPanel` 中通过全局「前往文件夹」按键、原生路径字段及「打开」重新选择 `picker-readd.png`，只加入一次，源文件哈希不变 |
+| 实际跨进程文件 / 文件夹拖放 | 独立原生 `NSDraggingSource` 输出文件 URL，全局 HID 鼠标拖动实际完成目标入队：文件使队列 1 → 2；清空后拖入 `drag-items` 文件夹，队列 0 → 2，包含 `drag-first.png` 与 `drag-alpha.png`。同时检查源侧会话和目标原生行 / 计数，不以发送回执代替结果 |
+| 501 张目录导入与末尾滚动 | 原生窗口显示 500 张，明确提示 1 张超限未加入；进程内 AppKit 滚轮事件使实际窗口显示最后的 `queue-499.png`，缩略图 / 移出按钮和总数正常。移出该项后总数变为 499，原文件仍在；501 份输入字节均未改变 |
+| 截图保存与自动复制 | 最终包两次保存并入队：自动复制关时 1164 × 779 px / 160,892 字节，剪贴板计数 46 不变；开时 468 × 737 px / 87,776 字节，剪贴板 PNG 与保存文件逐字节一致。保存尺寸均匹配 UI 提示，不据自动化拖动坐标声称精确框选几何已验证 |
+| 截图开关与实际全局快捷键 | 原生 UI 与配置 false / true / false 通过。由另一独立原生应用处于前台时发送全局 `⌥⌘S`：开启后出现真实 1920 × 1080 截图 overlay，Esc 取消且队列仍为 1 张；关闭后再次发送，连续 8 次窗口检查均无 overlay。自动复制保存 / 行为通过，额外嵌套配置保持不变 |
+| 最小窗口 | 拖动实际原生窗边框，外框被限制在 640 × 548，内容区 640 × 520；设置控件 / 底部按钮可见。填充深色队列时可见行的移出按钮实际使总数从 499 变为 498；狭小列表视口会裁切缩略图 / 详情的部分区域，不声称整行始终完整显示 |
+| 深色 | 较早在隔离进程将 AppKit 外观设为 DarkAqua，实际原生窗口呈现深色，控件、行与超限提示可读；本次前台补测的未注入最终包也呈现深色，已查看选择器重加及拖放后的窗口截图。验收未改系统主题，仍未验证系统主题的实时切换 |
+| 最终包再次验收 | 重新打包后的版本再次完成 3 张 PNG 压缩 / 导出，全部导出哈希与前次相同；截图按钮打开主屏 overlay，Esc 取消并返回，队列保持不变且没有保存截图 |
+| 测试隔离与恢复 | 只使用隔离配置；各轮剪贴板恢复均精确匹配各自备份，私密备份删除，测试实例和拖放源退出。前台补测期间剪贴板计数 48 不变，结束后精确恢复并核对原前台 / 鼠标位置；7 份测试源及 501 份长队列输入均未改变，候选 DMG SHA-256 不变。含桌面内容的测试截图及其复制文件已删除，仅保留合成测试图的原生窗口截图 |
+
+### 收口回归
+
+- 修复前，两个真实 CPUI 离屏测试分别复现「重试完成后 Enter 触发清空」和「同帧 Tab / Enter 移出来源却仍输出旧剪贴板图片」；修复后相关回归通过。
+- 增加无输入帧复制、移出行后的相邻行焦点、目录检查单飞 / 缓存 / 迟到结果和重新选择同一目录的回归。新增离屏测试要求 renderer 初始化成功，不用跳过分支掩盖失败。
+- 导出目录元数据查询已移出启动与 UI 绘制路径。用可控的未完成检查通道验证绘制可继续、不会重复启动查询；没有人为断开真实 NFS / SMB 挂载。
+
+### 补测结论与仍未覆盖的边界
+
+- 更早的粘贴自动化曾观察到两份落盘文件，原因仍未定位；补测已验证一次 `⌘V` 只新增 1 个 PNG，并且与输入测试图逐字节一致。没有据此改动粘贴语义。
+- **选择器重加、实际文件 / 文件夹拖放、实际全局快捷键三项均已补齐**：用户允许前台验收并手动授予辅助功能权限后，在未注入驱动的最终包中完成上述闭环。选择器使用真实原生面板；拖放由独立原生来源发起，目标队列实际增加；快捷键从另一前台应用经全局 HID 路径触发。
+- 较早的后台事件注入未完成选择器最终选中、拖放目标入队及快捷键 overlay；这些仅作为历史工具尝试，不再代表当前验收状态，也没有据此认定产品缺陷或改动产品代码。发送回执、源侧拖拽结束和逻辑单测均未被用作本次实际输入通过的替代证据。
+- 末尾滚动通过的是**进程内 AppKit 驱动的原生窗口检查**，不是物理触控板验收。深色已查看受控 AppKit 实例及本次未注入最终包，但仍未验证系统主题实时切换；只传深色启动参数的较早尝试不计为通过。最小窗口已检查约束、主要控件和可见行移出，但不保证狭小视口中所有行内容始终完整。
+- 先前锁屏期间 AX 窗口树为空 / 窗口截图超时，不算应用故障；用户解锁后已继续上述补测。初次续测实例因一小时后台任务时限停止，不算应用崩溃。全部隔离实例、私密截图和剪贴板备份均已清理，剪贴板已验证恢复。
+- 各次只读屏幕检查均为 1×；前台补测观察过 2560 × 1440 和 1920 × 1080 的逻辑尺寸。较早只读枚举 104 个显示模式未找到 2× 模式，Retina / HiDPI 真机覆盖仍受设备条件阻塞；未通过自动化修改全局显示或外观设置。
+- 产物是本地候选 `.app` / DMG，仍为 ad-hoc 签名，未公证、未正式发布；没有执行 git commit / push、合并或打 tag。
 
 ## M4 做了什么（2026-12-29）
 
@@ -112,7 +223,7 @@ Kelvin：「截完屏可以在列表中显示出来，不然不知道截的是�
 ### 代码位置
 
 - `src/thumb.rs`（新）：`center_crop`、`render` / `render_pixels`、`round_corners`、`load` / `from_bytes`、`Pool`（`start` / `submit` / `try_recv`）以及 12 个单测；不依赖 UI。
-- `src/main.rs`：`Thumb` 枚举、`Item` 的 `id` 与 `thumb`、`thumb_queue` / `thumb_epoch` / `thumb_workers` / `next_id`、`pump_thumbnails` / `drain_thumbs`、`item_row` 开头调用 `item_thumb`、`ROW_HEIGHT`；`Cargo.toml` 版本升到 0.4.0（现在是 0.5.0）。
+- `src/main.rs`：`Thumb` 枚举、`Item` 的 `id` 与 `thumb`、`thumb_queue` / `thumb_epoch` / `thumb_workers` / `next_id`、`pump_thumbnails` / `drain_thumbs`、`item_row` 开头调用 `item_thumb`、`ROW_HEIGHT`；`Cargo.toml` 版本升到 0.4.0（M4 为 0.5.0，M5 为 0.6.0）。
 - 截图：`screens/06-m3-thumbnails.png`（5 行：照片、宽图、坏文件、截图、粘贴）、`screens/07-m3-compressed.png`（同一批压缩后，缩略图不变）。
 
 ## M2 做了什么
@@ -158,7 +269,7 @@ Kelvin：「截完屏可以在列表中显示出来，不然不知道截的是�
 
 ### .app 打包
 
-见上面「构建、运行与打包」：`scripts/bundle.sh` → `dist/AnyPic.app`（`Contents/MacOS/anypic`、`Contents/Info.plist`、`Contents/PkgInfo`、`Contents/Resources/AppIcon.icns`、`Contents/_CodeSignature/CodeResources`）+ ad-hoc 签名 + `dist/AnyPic-<version>.dmg`（M2 时是 `AnyPic-0.3.0.dmg`，M3 是 `AnyPic-0.4.0.dmg`，现在是 `AnyPic-0.5.0.dmg`；里面有 `AnyPic.app` 和 `/Applications` 链接）。
+见上面「构建、运行与打包」：`scripts/bundle.sh` → `dist/AnyPic.app`（`Contents/MacOS/anypic`、`Contents/Info.plist`、`Contents/PkgInfo`、`Contents/Resources/AppIcon.icns`、`Contents/_CodeSignature/CodeResources`）+ ad-hoc 签名 + `dist/AnyPic-<version>.dmg`（M2 时是 `AnyPic-0.3.0.dmg`，M3 是 `AnyPic-0.4.0.dmg`，M4 是 `AnyPic-0.5.0.dmg`，M5 是 `AnyPic-0.6.0.dmg`；里面有 `AnyPic.app` 和 `/Applications` 链接）。
 
 ## M1 已经做好的（仍然有效）
 
@@ -470,10 +581,10 @@ anypic-v2/
 │   ├── bundle.sh                 # → dist/AnyPic.app（+ ad-hoc 签名）和 dist/AnyPic-<version>.dmg
 │   └── measure_startup.swift     # 量「启动到窗口出现」的脚本
 ├── screens/                      # 真机截图：01-empty … 05-m2-compressed，06/07-m3-*，08-m4-settings（M4）
-├── dist/                         # bundle.sh 的产物：AnyPic.app、AnyPic-0.5.0.dmg（M2 / M3 留下的 0.3.0 / 0.4.0 也在）
+├── dist/                         # 当前 bundle.sh 的产物：AnyPic.app、AnyPic-0.6.0.dmg
 └── src/
     ├── main.rs                  # CPUI 界面、状态机、压缩/导出/复制/截图/缩略图后台线程、overlay 窗口与绘制、设置开关
-    ├── prefs.rs                 # 设置持久化（M4）：Prefs、default_path、手写 JSON 的 parse / to_json / merged、save / load
+    ├── prefs.rs                 # 设置持久化（M4/M5）：开关、编码参数与导出位置；手写 JSON parse / to_json / merged、save / load
     ├── compress.rs              # 核心压缩：嗅探、解码、缩放、自动质量搜索、目标体积、保留原图
     ├── ssim.rs                  # SSIM（按旧版 quality.go 移植）：灰度、11×11 高斯窗、Lanczos 缩放、Prepared 缓存
     ├── queue.rs                 # 队列：扩展名过滤、文件夹展开、去重、上限、导出命名防覆盖
@@ -486,7 +597,9 @@ anypic-v2/
 
 `compress.rs`、`ssim.rs`、`queue.rs`、`paths.rs`、`prefs.rs`、`clipboard.rs`、`capture.rs`（裁剪 / 命名部分）、`selection.rs`、`thumb.rs` 不依赖 CPUI 界面，可以单独单测；`main.rs` 里测纯函数（字节格式化、百分比、截断、设置默认值与差异比较、提示文案、悬停文案、快捷键默认值）和接线（缩略图任务入队、worker 结果写回、帧内提交、行高、开关 → 热键 / 存盘 / 剪贴板）。
 
-## 已知问题 / 限制
+## 历史版本的已知问题 / 限制（M1–M4）
+
+以下保留历史记录，M5 已补齐参数记忆、队列恢复等能力；当前行为和本次验证边界见前面的 M5 章节。
 
 **M4 新引入的**
 

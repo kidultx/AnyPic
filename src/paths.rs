@@ -43,7 +43,10 @@ pub fn is_timestamp(stamp: &str) -> bool {
     let bytes = stamp.as_bytes();
     bytes.len() == 15
         && bytes[8] == b'-'
-        && bytes.iter().enumerate().all(|(i, b)| i == 8 || b.is_ascii_digit())
+        && bytes
+            .iter()
+            .enumerate()
+            .all(|(i, b)| i == 8 || b.is_ascii_digit())
 }
 
 /// File name for the `n`-th file of one second: `{prefix}-{stamp}.png`, then `…-2.png`, `…-3.png`.
@@ -61,11 +64,20 @@ fn name_for(prefix: &str, stamp: &str, n: u32) -> String {
 /// image are two files) — and the name is claimed atomically with `create_new`, so a file that
 /// appears between the check and the write still sends the writer to the next number. Returns
 /// the path written.
-pub fn write_unique_png(dir: &Path, prefix: &str, stamp: &str, bytes: &[u8]) -> Result<PathBuf, String> {
+pub fn write_unique_png(
+    dir: &Path,
+    prefix: &str,
+    stamp: &str,
+    bytes: &[u8],
+) -> Result<PathBuf, String> {
     fs::create_dir_all(dir).map_err(|e| format!("创建目录 {} 失败：{e}", dir.display()))?;
     for n in 1..=9999u32 {
         let path = dir.join(name_for(prefix, stamp, n));
-        match fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
             Ok(mut file) => {
                 if let Err(e) = file.write_all(bytes) {
                     let _ = fs::remove_file(&path);
@@ -95,7 +107,8 @@ mod tests {
     use super::*;
 
     fn temp_dir(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("anypic-paths-test-{tag}-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("anypic-paths-test-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         dir
     }
@@ -113,9 +126,18 @@ mod tests {
 
     #[test]
     fn names_are_prefix_stamp_and_a_sequence_number() {
-        assert_eq!(name_for("shot", "20261227-101500", 1), "shot-20261227-101500.png");
-        assert_eq!(name_for("shot", "20261227-101500", 2), "shot-20261227-101500-2.png");
-        assert_eq!(name_for("paste", "20261227-101500", 3), "paste-20261227-101500-3.png");
+        assert_eq!(
+            name_for("shot", "20261227-101500", 1),
+            "shot-20261227-101500.png"
+        );
+        assert_eq!(
+            name_for("shot", "20261227-101500", 2),
+            "shot-20261227-101500-2.png"
+        );
+        assert_eq!(
+            name_for("paste", "20261227-101500", 3),
+            "paste-20261227-101500-3.png"
+        );
     }
 
     #[test]
@@ -157,9 +179,15 @@ mod tests {
         let Some(home) = home else {
             return;
         };
-        let inside = home.join("Pictures").join("AnyPic").join("shot-20261227-101500.png");
+        let inside = home
+            .join("Pictures")
+            .join("AnyPic")
+            .join("shot-20261227-101500.png");
         assert_eq!(tilde(&inside), "~/Pictures/AnyPic/shot-20261227-101500.png");
-        assert_eq!(tilde(Path::new("/definitely/not/home/x.png")), "/definitely/not/home/x.png");
+        assert_eq!(
+            tilde(Path::new("/definitely/not/home/x.png")),
+            "/definitely/not/home/x.png"
+        );
         // A sibling whose name merely starts with the home path is not inside it.
         let mut sibling = home.as_os_str().to_owned();
         sibling.push("-other");
