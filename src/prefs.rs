@@ -857,9 +857,11 @@ mod tests {
                     resize_edge: 1280,
                     target_bytes,
                     dest_kind: DestKind::Folder,
-                    dest_folder: Some(PathBuf::from(
-                        "/tmp/图片 😀/quote\"-slash\\-tab\t-newline\n",
-                    )),
+                    dest_folder: Some(
+                        std::env::temp_dir()
+                            .join("图片 😀")
+                            .join("quote\"-slash\\-tab\t-newline\n"),
+                    ),
                     ..Prefs::default()
                 };
                 let text = to_json(&prefs);

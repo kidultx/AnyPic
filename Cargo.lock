@@ -185,6 +185,7 @@ dependencies = [
  "image",
  "jpeg-encoder",
  "objc2 0.6.5",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

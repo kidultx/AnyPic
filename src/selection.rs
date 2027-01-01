@@ -189,6 +189,45 @@ mod tests {
     }
 
     #[test]
+    fn windows_fractional_scaling_uses_actual_dimensions_and_covers_edges() {
+        for (window, image) in [
+            ((1920.0, 1080.0), (1920, 1080)),      // 100%
+            ((1536.0, 864.0), (1920, 1080)),       // 125%
+            ((1280.0, 720.0), (1920, 1080)),       // 150%
+            ((1280.6666, 720.6666), (1921, 1081)), // odd physical dimensions
+        ] {
+            let full = to_pixel_rect(lr(0.0, 0.0, window.0, window.1), window, image).unwrap();
+            assert_eq!(
+                full,
+                PixelRect {
+                    x: 0,
+                    y: 0,
+                    w: image.0,
+                    h: image.1
+                }
+            );
+            let edge =
+                to_pixel_rect(lr(window.0 - 2.0, window.1 - 2.0, 5.0, 5.0), window, image).unwrap();
+            assert_eq!(edge.x + edge.w, image.0);
+            assert_eq!(edge.y + edge.h, image.1);
+            assert!(edge.w > 0 && edge.h > 0);
+        }
+    }
+
+    #[test]
+    fn fractional_dpi_does_not_scale_the_selection_twice() {
+        assert_eq!(
+            to_pixel_rect(lr(10.4, 20.6, 99.2, 49.1), (1536.0, 864.0), (1920, 1080)),
+            Some(PixelRect {
+                x: 13,
+                y: 25,
+                w: 124,
+                h: 63
+            })
+        );
+    }
+
+    #[test]
     fn zero_area_or_zero_window_has_no_pixel_rect() {
         assert_eq!(
             to_pixel_rect(lr(10.0, 10.0, 0.0, 20.0), (100.0, 100.0), (100, 100)),

@@ -30,6 +30,11 @@
 //!   registered and the 「截图」 button is the only way in. 「截图后复制到剪贴板」 (default on)
 //!   puts each saved screenshot on the clipboard as PNG, through the same path as 「复制」.
 
+#![cfg_attr(
+    all(windows, not(debug_assertions), not(test)),
+    windows_subsystem = "windows"
+)]
+
 mod capture;
 mod clipboard;
 mod compress;
@@ -2449,12 +2454,15 @@ impl App for AnyPicApp {
             let target = *target;
             match result {
                 Ok(capture) => {
+                    let source = capture.png_bytes.map_or_else(
+                        || "native RGBA".to_owned(),
+                        |bytes| format!("png {bytes} bytes"),
+                    );
                     eprintln!(
-                        "[anypic] captured {}x{} in {} ms (png {} bytes); opening overlay at ({:.0},{:.0} {:.0}x{:.0})",
+                        "[anypic] captured {}x{} in {} ms ({source}); opening overlay at ({:.0},{:.0} {:.0}x{:.0})",
                         capture.bitmap.size().0,
                         capture.bitmap.size().1,
                         capture.capture_ms,
-                        capture.png_bytes,
                         target.bounds.x,
                         target.bounds.y,
                         target.bounds.w,
@@ -4028,7 +4036,7 @@ mod tests {
         let mut target = cpui::Offscreen::new(860.0, 680.0, 1.0).unwrap();
         let mut ctx = cpui::Context::new(cpui::Theme::light());
         ctx.frame(&mut target, &mut app);
-        click_frame(&mut ctx, &mut target, &mut app, (603.0, 640.0));
+        click_labeled_control(&mut ctx, &mut target, &mut app, "重试失败（1）");
         assert!(app.busy(), "the retry button was not activated");
         finish_workers(&mut app);
         assert!(matches!(app.items[0].status, Status::Done(_)));
@@ -4055,7 +4063,7 @@ mod tests {
         let mut target = cpui::Offscreen::new(860.0, 680.0, 1.0).unwrap();
         let mut ctx = cpui::Context::new(cpui::Theme::light());
         ctx.frame(&mut target, &mut app);
-        click_frame(&mut ctx, &mut target, &mut app, (735.0, 328.0));
+        click_labeled_control(&mut ctx, &mut target, &mut app, "复制");
         assert!(app.copy_task.is_some(), "the copy button was not activated");
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         while app.copy_task.is_some() {
@@ -4116,7 +4124,7 @@ mod tests {
         let mut target = cpui::Offscreen::new(860.0, 680.0, 1.0).unwrap();
         let mut ctx = cpui::Context::new(cpui::Theme::light());
         ctx.frame(&mut target, &mut app);
-        click_frame(&mut ctx, &mut target, &mut app, (783.0, 328.0));
+        click_labeled_control(&mut ctx, &mut target, &mut app, "移出");
         assert_eq!(app.items.len(), 1);
         assert_eq!(app.items[0].id, 2);
         ctx.input.push_key(Key::Enter);

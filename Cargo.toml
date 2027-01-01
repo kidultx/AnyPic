@@ -24,6 +24,11 @@ jpeg-encoder = "0.7"
 # stops at the floating window level, one `setLevel:` message reaches NSScreenSaverWindowLevel.
 objc2 = "0.6"
 
+[target.'cfg(windows)'.dependencies]
+# Native primary-display capture, redirected Pictures folder and local timestamps.
+# This version is already used by CPUI; keep the existing dependency graph locked.
+windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_Shell", "Win32_System_Com", "Win32_System_SystemInformation"] }
+
 [profile.release]
 strip = true
 lto = "thin"

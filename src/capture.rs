@@ -1,14 +1,20 @@
-//! Screen capture for the screenshot overlay: grab the primary display with `screencapture`,
-//! decode the PNG, crop the dragged selection and write it under `~/Pictures/AnyPic`.
+//! Primary-display capture for the screenshot overlay, and portable PNG crop/save.
 //!
-//! `/usr/sbin/screencapture -x -D 1 -t png` is used instead of `CGDisplayCreateImage`, which is
-//! deprecated on macOS 15. `-D 1` is the main display (the one with the menu bar), the same
-//! display the overlay is placed on; on a Retina screen the PNG is in physical pixels.
+//! macOS uses `/usr/sbin/screencapture -x -D 1 -t png` rather than the deprecated
+//! `CGDisplayCreateImage`. Windows reads a top-down 32-bit GDI bitmap. Both return physical
+//! pixels; selection maps those pixels to the overlay's logical dimensions independently.
 
+#[cfg(any(target_os = "macos", test))]
 use std::fs;
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "macos")]
 use std::process::Command;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
+#[cfg(target_os = "macos")]
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+#[cfg(windows)]
+mod windows;
 
 use cpui::Bitmap;
 
@@ -18,9 +24,10 @@ use crate::selection::PixelRect;
 /// The frozen screenshot shown in the overlay, decoded to straight RGBA.
 pub struct Capture {
     pub bitmap: Bitmap,
-    /// Time spent in `screencapture` plus PNG decoding (not the settle delay before it).
+    /// Capture and pixel conversion time, excluding the settle delay.
     pub capture_ms: u128,
-    pub png_bytes: usize,
+    /// Encoded source size on macOS; Windows captures RGBA without an intermediate PNG.
+    pub png_bytes: Option<usize>,
 }
 
 /// A cropped screenshot PNG written to disk.
@@ -36,6 +43,22 @@ pub struct SavedShot {
 /// Waits `settle` so the hidden main window leaves the screen, then captures the main display.
 pub fn capture_primary_display(settle: Duration) -> Result<Capture, String> {
     std::thread::sleep(settle);
+    #[cfg(target_os = "macos")]
+    {
+        capture_macos()
+    }
+    #[cfg(windows)]
+    {
+        windows::capture()
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        Err("截图目前仅支持 macOS 和 Windows".to_owned())
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn capture_macos() -> Result<Capture, String> {
     let temp = std::env::temp_dir().join(format!(
         "anypic-capture-{}-{}.png",
         std::process::id(),
@@ -66,8 +89,52 @@ pub fn capture_primary_display(settle: Duration) -> Result<Capture, String> {
     Ok(Capture {
         bitmap,
         capture_ms: started.elapsed().as_millis(),
-        png_bytes,
+        png_bytes: Some(png_bytes),
     })
+}
+
+/// Budget for the Windows DIB and owned RGBA copy together, not a process RSS limit.
+#[cfg(any(windows, test))]
+const NATIVE_CAPTURE_BUDGET: u64 = 256 * 1024 * 1024;
+
+#[cfg(any(windows, test))]
+fn native_rgba_len(width: i32, height: i32, budget: u64) -> Result<usize, String> {
+    if width <= 0 || height <= 0 {
+        return Err(format!("截图尺寸无效：{width}×{height}"));
+    }
+    let len = (width as u64)
+        .checked_mul(height as u64)
+        .and_then(|pixels| pixels.checked_mul(4))
+        .ok_or_else(|| "截图尺寸溢出".to_owned())?;
+    let working = len
+        .checked_mul(2)
+        .ok_or_else(|| "截图缓冲大小溢出".to_owned())?;
+    if working > budget || len > isize::MAX as u64 {
+        return Err("截图尺寸过大，超出原生截图缓冲预算".to_owned());
+    }
+    usize::try_from(len).map_err(|_| "截图缓冲大小溢出".to_owned())
+}
+
+/// A 32-bit BI_RGB DIB has tightly packed BGRX rows. Its X byte is not image alpha.
+#[cfg(any(windows, test))]
+fn rgba_from_bgrx(width: i32, height: i32, bgrx: &[u8]) -> Result<Vec<u8>, String> {
+    let len = native_rgba_len(width, height, NATIVE_CAPTURE_BUDGET)?;
+    if bgrx.len() != len {
+        return Err(format!("截图像素长度不符：需要 {len}，实际 {}", bgrx.len()));
+    }
+    let mut rgba = Vec::new();
+    rgba.try_reserve_exact(len)
+        .map_err(|_| "无法分配原生截图像素缓冲".to_owned())?;
+    rgba.resize(len, 0);
+    for (source, target) in bgrx
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(rgba.as_chunks_mut::<4>().0)
+    {
+        *target = [source[2], source[1], source[0], 255];
+    }
+    Ok(rgba)
 }
 
 /// Copies the `rect` pixels out of a screenshot as tightly packed straight RGBA.
@@ -134,6 +201,36 @@ mod tests {
             std::env::temp_dir().join(format!("anypic-capture-test-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         dir
+    }
+
+    #[test]
+    fn native_bgrx_preserves_top_down_rows_and_makes_pixels_opaque() {
+        let bgrx = [
+            0, 0, 255, 0, 255, 0, 0, 90, // top: red, blue; X is not alpha
+            0, 255, 0, 1, 7, 8, 9, 255, // bottom: green, dark
+        ];
+        let rgba = rgba_from_bgrx(2, 2, &bgrx).unwrap();
+        assert_eq!(
+            rgba,
+            [255, 0, 0, 255, 0, 0, 255, 255, 0, 255, 0, 255, 9, 8, 7, 255]
+        );
+        assert_eq!(Bitmap::from_rgba(2, 2, rgba).unwrap().size(), (2, 2));
+    }
+
+    #[test]
+    fn native_bgrx_rejects_truncated_extra_and_zero_pixels() {
+        assert!(rgba_from_bgrx(1, 1, &[0; 3]).is_err());
+        assert!(rgba_from_bgrx(1, 1, &[0; 5]).is_err());
+        assert!(rgba_from_bgrx(0, 1, &[]).is_err());
+        assert!(rgba_from_bgrx(1, -1, &[]).is_err());
+    }
+
+    #[test]
+    fn native_capture_budget_counts_both_pixel_buffers_before_allocation() {
+        assert_eq!(native_rgba_len(4, 2, 64).unwrap(), 32);
+        assert!(native_rgba_len(4, 2, 63).is_err());
+        assert!(native_rgba_len(i32::MAX, i32::MAX, u64::MAX).is_err());
+        assert!(native_rgba_len(-1, 1, NATIVE_CAPTURE_BUDGET).is_err());
     }
 
     #[test]

@@ -213,12 +213,20 @@ mod tests {
         fs::write(dir.join("sub/deeper/f.png"), b"x").unwrap();
 
         let first = collect_paths(std::slice::from_ref(&dir), &[], MAX_BATCH);
-        let names: Vec<String> = first
+        let names: Vec<PathBuf> = first
             .added
             .iter()
-            .map(|p| p.strip_prefix(&dir).unwrap().to_string_lossy().into_owned())
+            .map(|p| p.strip_prefix(&dir).unwrap().to_path_buf())
             .collect();
-        assert_eq!(names, ["a.jpg", "b.PNG", "sub/d.jpeg", "sub/deeper/f.png"]);
+        assert_eq!(
+            names,
+            [
+                PathBuf::from("a.jpg"),
+                PathBuf::from("b.PNG"),
+                PathBuf::from("sub").join("d.jpeg"),
+                PathBuf::from("sub").join("deeper").join("f.png"),
+            ]
+        );
         assert_eq!(first.skipped_unsupported, 2);
         assert_eq!(first.skipped_duplicates, 0);
         assert_eq!(first.skipped_over_limit, 0);

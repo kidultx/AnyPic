@@ -83,7 +83,29 @@ ANYPIC_M6_SNAPSHOTS="$qa_dir" cargo test --locked card_style_preview_is_bounded_
 - 两份独立架构包不是 Universal binary；当前为未公证的开发构建，不是正式 GitHub Release。CI 不执行原生 GUI、实际截图 / 系统剪贴板或首次安装验收，也不自动创建 tag、合并或发布。
 - 工作流使用只读代码权限和固定 SHA 的官方 actions，不需要签名证书或发布 token。0.6.0 文档仅保留编写时的历史状态；本次一并提交文档，不重建或覆盖本地 0.6.0 候选包。
 
-## 构建、运行与打包
+### Windows x64
+
+新增 `.github/workflows/windows-ci.yml`，在 Actions 显示为 **Windows CI**；原有 macOS 流程保留：
+
+- `windows-2025` 原生 MSVC runner，Rust 1.101.0；格式、回归测试、严格 Clippy、release 均使用锁定依赖，Windows 构建 / 测试显式指定 `x86_64-pc-windows-msvc`。
+- 静态 CRT、release GUI 子系统；检查实际 PE 架构 / imports、ZIP 清单及解压文件哈希，不只是跨编译一个 exe。
+- 成功后下载 `AnyPic-0.7.0-Windows-x86_64` artifact，内含便携 ZIP、`SHA256SUMS-Windows-x86_64.txt` 与 `BUILD-INFO-Windows-x86_64.txt`，保留 30 天。未签名、非安装器、非正式 Release。
+- 截图使用主屏原生 GDI；截图 / 粘贴存入重定向后的 Pictures/AnyPic，时间戳用本地时间；Windows 快捷键为 Ctrl+V / Ctrl+Alt+S，配置沿用 APPDATA。
+- CI 桌面可用时对**解压后的 exe**做隔离启动冒烟，没有可用桌面时明确 skipped。它不代替实际截图 / 剪贴板、DPI 对齐或 Windows 10 / 11 首次运行验收。
+- [Windows 下载、校验、运行与本地打包指南](docs/WINDOWS.md)。不关闭 Defender / SmartScreen 或绕过系统安全提示。
+
+#### Windows 增量：提交前本机验证记录（2027-01-01）
+
+| 检查 | 实际结果 |
+| --- | --- |
+| `cargo fmt --check` | 通过 |
+| `cargo test --locked` | macOS 本机 **184 项通过，0 失败、0 忽略**；含新增 BGRX / 预算 / 分数 DPI / 时间格式和跨平台路径、焦点回归 |
+| 严格 Clippy / release | 本机 macOS 全 targets Clippy 与 release 通过 |
+| Windows target 检查 | `cargo check --locked --all-targets --target x86_64-pc-windows-msvc` 与同 target 严格 Clippy 通过；只做跨目标编译检查，不是原生运行 |
+| 原生 Windows CI / PowerShell | 由本次提交推送后的 Windows CI 解析脚本、实际运行测试和打包；以该提交运行与 BUILD-INFO 为准，不提前记成功 |
+| 真实 Windows 桌面完整验收 | 未执行；不使用 macOS 历史结果或离屏帧冒充 |
+
+## 构建、运行与打包（macOS）
 
 **注意：** 下面的打包命令会按当前代码生成 0.7.0，并重新组装 `dist/AnyPic.app`。本轮开发没有运行它，现有 `dist/` 的 0.6.0 候选包保持不变；需要保留旧候选时，请先另存副本。
 
@@ -643,8 +665,9 @@ M1 里刻意留白的部分（M2 之后的状态）：
 | `image` | 0.25.10（`default-features = false`, features `jpeg`, `png`） | 解码（zune-jpeg / png）、Lanczos 缩放、盒平均（`imageops::thumbnail`，缩略图）、PNG 编码（压缩结果、JPEG → 剪贴板 PNG） | 纯 Rust 且关闭默认特性后不带任何 C 编解码器（无 libwebp / tiff 等）；一个 crate 覆盖解码、缩放、PNG 写 |
 | `jpeg-encoder` | 0.7.1 | JPEG 编码 | 纯 Rust、零依赖；支持 4:2:0 和优化 Huffman 表，同等质量下比 `image` 自带编码器小 20–40% |
 | `objc2` | 0.6（仅 macOS） | `msg_send![window, setLevel: 1000isize]` 把 overlay 的 NSWindow 提到 `NSScreenSaverWindowLevel` | CPUI 的 `always_on_top` 只到 floating level（3），盖不住菜单栏 / Dock；spike 里已证明可用，只读 window 句柄 + 一条消息，纯 Rust |
+| `windows-sys` | 0.61.2（仅 Windows） | 主屏 GDI 截图、Pictures Known Folder、本地时间 | 复用锁文件已有版本，直接调用系统 API，不新增图片编解码 C 库或 PowerShell 截图子进程 |
 
-SSIM 没有引入 crate：按 `quality.go` 自己实现（`src/ssim.rs`），因为要的是和旧版同一套数值定义。截图用系统的 `/usr/sbin/screencapture`（子进程，不是 C 依赖）。
+SSIM 没有引入 crate：按 `quality.go` 自己实现（`src/ssim.rs`），因为要的是和旧版同一套数值定义。macOS 截图用系统的 `/usr/sbin/screencapture`（子进程，不是 C 依赖）；Windows 使用原生 GDI。
 传递依赖里没有 `cc` / `cmake` / `bindgen` / `*-sys` 图像库；`core-foundation-sys`、`objc-sys` 只来自 CPUI 的 winit / accesskit（macOS 窗口层）和 objc2。`[profile.release]` 开了 `strip`、`lto = "thin"`、`codegen-units = 1`。
 
 ## 文件结构
@@ -652,12 +675,16 @@ SSIM 没有引入 crate：按 `quality.go` 自己实现（`src/ssim.rs`），因
 ```
 anypic-v2/
 ├── Cargo.toml / Cargo.lock
-├── .github/workflows/macos-ci.yml # 分支推送 / PR：检查、原生双架构打包及构建产物上传
+├── .github/workflows/macos-ci.yml # 分支推送 / PR：macOS 双架构检查、打包与上传
+├── .github/workflows/windows-ci.yml # Windows x64 原生检查、ZIP、启动冒烟与上传
+├── docs/WINDOWS.md                # Windows 下载、校验、运行、本地打包及验证边界
 ├── README.md
 ├── SCOPE.md                      # v2 功能范围（含 2026-12-27「设计调整」与范围收窄）
 ├── assets/icon.png               # 1024×1024 应用图标（来自旧仓库 ~/Project/anypic/resources/icon.png）
 ├── scripts/
 │   ├── bundle.sh                 # → dist/AnyPic.app（+ ad-hoc 签名）和 dist/AnyPic-<version>.dmg
+│   ├── bundle-windows.ps1        # 消费 Windows release exe，检查并生成 ZIP + 校验 / 构建信息
+│   ├── smoke-windows.ps1         # 仅 CI：隔离 APPDATA，启动解压 exe；无桌面时明确 skipped
 │   └── measure_startup.swift     # 量「启动到窗口出现」的脚本
 ├── screens/                      # 真机截图：01-empty … 05-m2-compressed，06/07-m3-*，08-m4-settings（M4）
 ├── dist/                         # 当前 bundle.sh 的产物：AnyPic.app、AnyPic-0.6.0.dmg
@@ -668,9 +695,10 @@ anypic-v2/
     ├── compress.rs              # 核心管线：嗅探、解码、缩放 / 美化、自动质量、目标体积；仅压缩时保留原图
     ├── ssim.rs                  # SSIM：灰度、高斯窗、Lanczos、Prepared 缓存与内容矩形行视图
     ├── queue.rs                 # 队列：扩展名过滤、文件夹展开、去重、上限、导出命名防覆盖
-    ├── paths.rs                 # ~/Pictures/AnyPic、时间戳、shot-/paste- 文件名、同秒去重、不覆盖写入
+    ├── paths.rs                 # Pictures/AnyPic（Windows Known Folder）、本地时间戳、同秒去重、不覆盖
     ├── clipboard.rs             # 压缩结果 → PNG 字节 / ClipboardImage；粘贴的 PNG 落盘
-    ├── capture.rs               # screencapture 截主屏、Bitmap::from_png、按像素矩形裁剪 RGBA → PNG 保存
+    ├── capture.rs               # 平台分发、BGRX 纯像素 / 预算检查、裁剪 RGBA → PNG 保存
+    ├── capture/windows.rs       # Windows 主屏 GDI、top-down DIB、句柄 RAII 与不透明 RGBA
     ├── selection.rs             # overlay 几何：LogicalRect / PixelRect、from_drag、to_pixel_rect
     └── thumb.rs                 # 缩略图（M3）：center_crop、render、round_corners、load、Pool（2 worker + epoch）
 ```

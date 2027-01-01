@@ -85,6 +85,19 @@ AnyPic 重写为 **Rust + CPUI**（Winc 同款：立即模式、CPU 渲染、无
 
 0.7.0 尚未正式发布。按用户后续明确要求，增加 GitHub Actions 分支推送 CI：在 Intel / Apple Silicon 的原生 macOS runner 上检查、打包并上传带版本与校验文件的 DMG 开发构建，提交推送开发分支以触发流程。0.6.0 文档保留为历史材料，本地 `dist/` 候选包不覆盖；不自动创建远程 PR、合并、打 tag 或正式发布。实际验证结果见 README 的 M6 记录，CI 自动检查不等同于原生前台、实际剪贴板或首次下载安装验收。
 
+## 0.7.0 Windows 增量交付（2027-01-01）
+
+用户追加要求 Windows 版本，在同一 0.7.0 开发版补齐：
+
+- Windows x64 原生 GUI exe 与便携 ZIP；目标 Windows 10 / 11，CI 使用原生 MSVC Windows runner。首版不增加安装器、Windows ARM、注册表关联、自动更新或正式签名 / 发布。
+- 主显示器原生 GDI 截图，复用既有逻辑坐标→物理像素框选、原始 PNG 保存 / 自动复制；checked 尺寸、可失败分配及 DIB + RGBA 合计 256 MiB 工作缓冲预算，不是总 RSS 限制。
+- Pictures Known Folder 支持重定向，APPDATA 配置沿用，Windows 本地时间命名不依赖 `/bin/date` 或 `HOME`。快捷键沿用 CPUI 平台抽象，Windows 为 Ctrl+V / Ctrl+Alt+S。
+- 只新增当前锁文件已有版本的 `windows-sys` Windows 直接依赖，不升级既有依赖，不改美化、队列 / worker 协议和压缩合约。
+- 独立 Windows CI：格式、原生回归测试、严格 Clippy、静态 CRT release、真实 PE / imports / ZIP / 校验检查，上传 ZIP + SHA-256 + 构建信息。桌面可用时对解压 exe 做隔离启动冒烟，不可用时明确 skipped；不声称截图 / 剪贴板或所有 Windows 客户端已真机验收。
+- 保留现有 Intel / Apple Silicon macOS CI 和本地 0.6.0 候选；按用户请求提交推送开发分支触发构建，不自动创建 PR、合并、打 tag 或发布 GitHub Release。
+
+使用、构建和验证边界见 `docs/WINDOWS.md`。实际 CI 成功与产物以对应提交的运行记录为准。
+
 ## 参考
 
 - CPUI 0.4.3 用法与坑：`../cpui-spike/README.md`（已跑通截图 overlay）
