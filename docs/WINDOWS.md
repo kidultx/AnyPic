@@ -1,13 +1,15 @@
-# AnyPic 0.7.0 · Windows x64 开发版
+# AnyPic 0.8.0 · Windows x64 开发版
 
-这是 Rust + CPUI 原生桌面版，提供 **Windows x64 便携 ZIP**，不是安装器或正式 GitHub Release。目标平台为 Windows 10 / 11 x64；GitHub CI 使用 Windows Server 2025 runner，不能代替两个客户端系统的全部真机验收。
+这是 Rust + CPUI 原生桌面版，Windows 分发形式为 **x64 便携 ZIP**，不是安装器或正式 GitHub Release。目标平台为 Windows 10 / 11 x64；GitHub CI 使用 Windows Server 2025 runner，不能代替两个客户端系统的全部真机验收。
+
+**0.8.0 是开发分支构建，不是正式 Release。** 本期按用户要求提交推送，触发现有 Windows 原生 CI 和便携 ZIP 打包；只有对应提交的运行实际成功并上传附件后才能下载。以下名称以该提交的产物为准，不能用 0.7.0 的历史构建与启动冒烟替代本期验证；本期范围和本机检查见 [0.8.0 开发说明](releases/0.8.0.md)。
 
 ## 下载与运行
 
-1. 在 GitHub Actions 找到所需提交的 **Windows CI**，确认构建成功。
-2. 下载 **Artifacts → `AnyPic-0.7.0-Windows-x86_64`**。GitHub 可能要求登录，产物保留 30 天。
+1. 在 GitHub Actions 找到包含 0.8.0 代码的所需提交及其 **Windows CI**，确认实际构建成功；没有对应成功记录时，不要把旧版包当作 0.8.0。
+2. 下载 **Artifacts → `AnyPic-0.8.0-Windows-x86_64`**。GitHub 可能要求登录，产物保留 30 天。
 3. 解压 GitHub 的附件 ZIP，得到：
-   - `AnyPic-0.7.0-Windows-x86_64.zip`：应用便携包；
+   - `AnyPic-0.8.0-Windows-x86_64.zip`：应用便携包；
    - `SHA256SUMS-Windows-x86_64.txt`：便携包的 SHA-256；
    - `BUILD-INFO-Windows-x86_64.txt`：源提交、工具链、架构、签名及实际启动冒烟状态。
 4. 核对内层便携包的校验和，然后将它解压到一个**新的目录**。不要覆盖唯一的旧版或回退副本。
@@ -16,11 +18,11 @@
 附件目录中可用 PowerShell 检查（以下检查 / 解压命令不要求 PowerShell 7）：
 
 ```powershell
-$zip = '.\AnyPic-0.7.0-Windows-x86_64.zip'
+$zip = '.\AnyPic-0.8.0-Windows-x86_64.zip'
 $expected = ((Get-Content -LiteralPath '.\SHA256SUMS-Windows-x86_64.txt' -TotalCount 1) -split '\s+')[0]
 $actual = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash
 if ($actual -ne $expected) { throw 'SHA-256 校验失败，停止运行' }
-Expand-Archive -LiteralPath $zip -DestinationPath '.\AnyPic-0.7.0-Windows-x86_64'
+Expand-Archive -LiteralPath $zip -DestinationPath '.\AnyPic-0.8.0-Windows-x86_64'
 ```
 
 运行应用不需要 Rust、PowerShell 7 或 WebView2。构建使用静态 CRT，打包检查会拒绝额外 VC runtime DLL 依赖；Windows 系统 DLL 仍由操作系统提供。
@@ -35,6 +37,10 @@ Expand-Archive -LiteralPath $zip -DestinationPath '.\AnyPic-0.7.0-Windows-x86_64
 - 文件名：`shot-YYYYMMDD-HHMMSS.png` / `paste-YYYYMMDD-HHMMSS.png`，使用本地时间；同秒保存自动编号，不覆盖旧图。
 - 配置：`%APPDATA%\AnyPic\settings.json`。记住压缩、导出、美化参数及两个截图开关；队列和未导出的内存结果不跨重启恢复。
 - 美化默认关闭。开启后只作用于处理结果，复制 / 导出共用同一成品；原始截图及「截图后复制到剪贴板」仍是无美化的原始 PNG。
+- 点击缩略图打开轻量预览。完成项显示完整成品，其它项显示当前原文件并标明状态；不做分割线、并排或原图 / 成品切换。支持适应窗口 / 100%、滚轮缩放、拖动平移、上一张 / 下一张、左右键和 Esc / 遮罩关闭；100% 是一图像像素对应一设备像素。
+- 预览内「复制成品 / 导出当前」复用完整已编码结果，不重新压缩，也不交付屏幕上缩放 / 裁切后的像素。未完成项不能复制 / 导出；预览失败不改变成功结果，单项导出不修改其它项。
+- 预览期间已有压缩 / 导出可继续，但添加、粘贴、选择器返回、参数修改和截图热键被模态阻挡。打开 / 关闭 / 切图作废未提交复制，旧 worker 收尾后可以重新复制；已接受的导出继续完成。
+- 预览只支持 JPEG / PNG，拒绝 APNG；输入 64 MiB、单边 16,384 px、显式原生 + RGBA 工作缓冲 256 MiB，保留 RGBA 缓存两张且合计 128 MiB。这些不是进程 RSS 上限；过大时提示错误，不丢弃已有成品。
 - 仅 JPEG / PNG，透明源请求 JPG 仍回退 PNG；不保证目标体积必定达标。只支持主显示器截图，没有多屏选择、托盘、文件关联、自动更新或单实例保护。
 
 ## Windows 本地构建
@@ -62,6 +68,8 @@ cargo +1.101.0 build --release --locked --target x86_64-pc-windows-msvc
 本地打包默认**不启动应用**。`-Smoke` / `smoke-windows.ps1` 仅供 Windows GitHub Actions runner 使用，避免打包操作占用真实用户桌面。
 
 ## 验证边界
+
+本期 macOS 本机 219 项测试、严格 Clippy 和 release 通过；Windows MSVC target 的普通 / 静态 CRT `cargo check` 与严格 Clippy 通过。**这些 Windows 检查均在 Mac 上执行，不是原生 Windows 测试、链接 exe 或运行。** 本期提交推送触发现有远程 CI，下面描述的是工作流的验证范围；实际结果必须查看对应提交。
 
 - 原生 Windows CI 执行锁定依赖的回归测试、严格 Clippy、release 构建和 ZIP 验证，不是只在 Mac 上跨编译。
 - CI 在输入桌面可用时启动**解压后的 exe**，传入自造 PNG，隔离 APPDATA 并关闭截图热键 / 自动复制，检查窗口创建、响应及正常关闭。无可用桌面时明确记录 `SKIPPED`；包的构建信息给出实际状态，不把跳过算成 GUI 通过。

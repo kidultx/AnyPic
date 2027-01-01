@@ -1,4 +1,4 @@
-//! AnyPic v2 (M6): screenshot compression with optional card styling and remembered settings.
+//! AnyPic v2 (M7): screenshot compression, card styling and lightweight result preview.
 //!
 //! - Queue: add via the file dialog, by dropping files / folders onto the window, by pasting an
 //!   image from the clipboard (⌘V), or by taking a screenshot (「截图」 button or the global hot
@@ -41,6 +41,7 @@ mod compress;
 mod frame;
 mod paths;
 mod prefs;
+mod preview;
 mod queue;
 mod selection;
 mod ssim;
@@ -65,6 +66,7 @@ use selection::{LogicalRect, to_pixel_rect};
 const ADD_DIALOG: &str = "anypic-add-images";
 const EXPORT_DIR_DIALOG: &str = "anypic-export-folder";
 const FRAME_DIALOG: &str = "anypic-card-settings";
+const PREVIEW_DIALOG: &str = "anypic-image-preview";
 /// Bundle identifier (`Info.plist` CFBundleIdentifier); the system also knows global shortcuts
 /// by it.
 const APP_ID: &str = "com.anypic.desktop";
@@ -76,6 +78,7 @@ const HIDE_SETTLE: Duration = Duration::from_millis(180);
 /// `App::paint` tag for the overlay's screenshot and selection layer.
 const PAINT_OVERLAY: u32 = 1;
 const PAINT_FRAME_PREVIEW: u32 = 2;
+const PAINT_IMAGE_PREVIEW: u32 = 3;
 /// Opacity of the dark mask outside the selection.
 const DIM_ALPHA: f32 = 0.45;
 /// Height of one queue row: the 48 pt thumbnail plus 8 pt above and below. The list is virtual
@@ -149,7 +152,14 @@ enum CompressScope {
 }
 
 #[derive(Clone, Copy)]
+enum ExportScope {
+    All,
+    Item(u64),
+}
+
+#[derive(Clone, Copy)]
 enum RowAction {
+    Preview(u64),
     Copy(u64),
     Retry(u64),
     Remove(u64),
@@ -325,6 +335,8 @@ enum Stage {
         total: usize,
         remaining: usize,
         destination: String,
+        /// Original queue indices submitted by this operation, protected by the busy lock.
+        indices: Vec<usize>,
     },
     Exported,
 }
@@ -390,6 +402,17 @@ enum FrameDialogAction {
     Cancel,
 }
 
+#[derive(Clone, Copy)]
+enum PreviewAction {
+    Previous,
+    Next,
+    Fit,
+    Actual,
+    Copy,
+    Export,
+    Close,
+}
+
 struct AnyPicApp {
     items: Vec<Item>,
     // Settings controls' backing state uses stable semantic values.
@@ -405,6 +428,14 @@ struct AnyPicApp {
     frame_draft: Option<FrameDraft>,
     /// Only the fixed illustrative sample is cached, never a decoded full-sized queue image.
     frame_preview: Option<FramePreview>,
+    preview: preview::Controller,
+    preview_colors: (Color, Color),
+    preview_open_pending: bool,
+    preview_close_pending: bool,
+    preview_navigation_frame: Option<Duration>,
+    /// Include closing/fading native panels in app-level input guards.
+    modal_visible: bool,
+    modal_frame: Option<Duration>,
     /// Snapshot of `settings()` last frame; a difference means the user changed a control and
     /// existing results are stale.
     last_settings: Settings,
@@ -480,6 +511,13 @@ impl AnyPicApp {
             frame_options: frame::Options::default(),
             frame_draft: None,
             frame_preview: None,
+            preview: preview::Controller::default(),
+            preview_colors: (Color::hex(0xf4f4f6), Color::hex(0xe3e3e8)),
+            preview_open_pending: false,
+            preview_close_pending: false,
+            preview_navigation_frame: None,
+            modal_visible: false,
+            modal_frame: None,
             last_settings: initial,
             dest_kind: DestKind::Beside,
             dest_folder: None,
@@ -1157,7 +1195,7 @@ impl AnyPicApp {
     /// and capture the main display, then opens the overlay. Shared by the 「截图」 button and
     /// the global hot key.
     fn start_capture(&mut self, ui: &mut Ui<'_>) {
-        if !matches!(self.shot, ShotPhase::Idle) || self.busy() || self.frame_draft.is_some() {
+        if !matches!(self.shot, ShotPhase::Idle) || self.busy() || self.modal_active() {
             return;
         }
         let target = TargetMonitor::primary(ui);
@@ -1407,6 +1445,8 @@ impl AnyPicApp {
             return;
         }
         self.invalidate_copy();
+        self.close_preview();
+        self.preview.close();
         self.last_settings = self.settings();
         for item in &mut self.items {
             if !matches!(item.status, Status::Pending) {
@@ -1425,6 +1465,8 @@ impl AnyPicApp {
             return;
         }
         self.invalidate_copy();
+        self.close_preview();
+        self.preview.close();
         self.items.clear();
         // Queued and in-flight thumbnail decodes belong to rows that are gone now.
         self.thumb_queue.clear();
@@ -1451,6 +1493,14 @@ impl AnyPicApp {
         {
             self.invalidate_copy();
         }
+        if self
+            .preview
+            .current()
+            .is_some_and(|current| current.id == id)
+        {
+            self.close_preview();
+        }
+        self.preview.forget(id);
         let item = self.items.remove(index);
         self.thumb_queue.retain(|(job_id, _)| *job_id != id);
         // In-flight thumbnails use IDs, so they can finish safely without cancelling other rows.
@@ -1527,18 +1577,26 @@ impl AnyPicApp {
     }
 
     fn start_export(&mut self, waker: Waker) {
+        self.start_export_scope(ExportScope::All, waker);
+    }
+
+    fn start_export_scope(&mut self, scope: ExportScope, waker: Waker) -> bool {
         if self.busy() || !self.can_export() {
-            return;
+            return false;
         }
         let destination = match self.dest_kind {
             DestKind::Beside => "原图旁（后缀 -anypic）".to_owned(),
             DestKind::Folder => match &self.dest_folder {
                 Some(dir) => dir.display().to_string(),
-                None => return,
+                None => return false,
             },
         };
         let mut jobs: Vec<(usize, PathBuf, String, Arc<Output>)> = Vec::new();
+        // Enumerate before filtering: replies retain the original vector index, not a view index.
         for (index, item) in self.items.iter().enumerate() {
+            if matches!(scope, ExportScope::Item(id) if item.id != id) {
+                continue;
+            }
             let Status::Done(output) = &item.status else {
                 continue;
             };
@@ -1554,10 +1612,11 @@ impl AnyPicApp {
             jobs.push((index, dir, file_name, Arc::clone(output)));
         }
         if jobs.is_empty() {
-            return;
+            return false;
         }
-        for (index, ..) in &jobs {
-            self.items[*index].exported = Exported::No;
+        let indices: Vec<usize> = jobs.iter().map(|(index, ..)| *index).collect();
+        for &index in &indices {
+            self.items[index].exported = Exported::No;
         }
         let total = jobs.len();
         let (tx, rx) = mpsc::channel::<ExportDone>();
@@ -1576,8 +1635,10 @@ impl AnyPicApp {
             total,
             remaining: total,
             destination,
+            indices,
         };
         self.notice = None;
+        true
     }
 
     /// Applies finished background work (called from `App::update` whenever the worker wakes us).
@@ -1640,11 +1701,17 @@ impl AnyPicApp {
                 total,
                 mut remaining,
                 destination,
+                indices,
             } => {
                 let mut disconnected = false;
                 loop {
                     match rx.try_recv() {
                         Ok(done) => {
+                            if !indices.contains(&done.index)
+                                || !matches!(self.items[done.index].exported, Exported::No)
+                            {
+                                continue;
+                            }
                             remaining = remaining.saturating_sub(1);
                             self.items[done.index].exported = match done.result {
                                 Ok(path) => Exported::Yes(path),
@@ -1662,10 +1729,9 @@ impl AnyPicApp {
                     }
                 }
                 if disconnected && remaining > 0 {
-                    for item in &mut self.items {
-                        if matches!(item.status, Status::Done(_))
-                            && matches!(item.exported, Exported::No)
-                        {
+                    for &index in &indices {
+                        let item = &mut self.items[index];
+                        if matches!(item.exported, Exported::No) {
                             item.exported = Exported::Failed("导出线程意外退出".to_owned());
                         }
                     }
@@ -1673,9 +1739,11 @@ impl AnyPicApp {
                 }
                 if remaining == 0 {
                     self.stage = Stage::Exported;
+                    // A single-item export may leave pending rows. Keep their Compress action.
+                    self.reconcile_queue_stage();
                     let (mut ok, mut failed) = (0usize, 0usize);
-                    for item in &self.items {
-                        match item.exported {
+                    for &index in &indices {
+                        match self.items[index].exported {
                             Exported::Yes(_) => ok += 1,
                             Exported::Failed(_) => failed += 1,
                             Exported::No => {}
@@ -1692,6 +1760,7 @@ impl AnyPicApp {
                         total,
                         remaining,
                         destination,
+                        indices,
                     };
                 }
             }
@@ -1805,7 +1874,7 @@ impl AnyPicApp {
     }
 
     fn open_frame_settings(&mut self) -> bool {
-        if self.busy() || !matches!(self.shot, ShotPhase::Idle) || self.frame_draft.is_some() {
+        if self.busy() || !matches!(self.shot, ShotPhase::Idle) || self.modal_active() {
             return false;
         }
         self.frame_draft = Some(self.current_frame_draft());
@@ -1857,15 +1926,17 @@ impl AnyPicApp {
         });
     }
 
-    fn frame_dialog_ui(&mut self, ui: &mut Ui<'_>) {
+    fn frame_dialog_ui(&mut self, ui: &mut Ui<'_>) -> bool {
         let mut draft = self
             .frame_draft
             .unwrap_or_else(|| self.current_frame_draft());
         let busy = self.busy();
+        let mut handled = false;
         let action = ui
             .dialog(FRAME_DIALOG)
             .title("截图卡片美化")
             .children(|ui| {
+                handled = true;
                 let mut action = None;
                 ui.column().w_fill().gap(12).children(|ui| {
                     ui.switch(&mut draft.enabled, "启用卡片美化").disabled(busy);
@@ -1951,6 +2022,7 @@ impl AnyPicApp {
         if ui.dialog_dismissed(FRAME_DIALOG) {
             self.cancel_frame_draft();
         }
+        handled
     }
 
     fn paint_frame_preview(&self, frame: &mut Frame<'_>, rect: Rect) {
@@ -1975,23 +2047,499 @@ impl AnyPicApp {
         frame.pixels_scaled(dest, w, h, bitmap.rgba(), rect.intersect(frame.bounds()));
     }
 
+    fn modal_active(&self) -> bool {
+        self.frame_draft.is_some() || self.preview.is_open() || self.modal_visible
+    }
+
+    fn modal_capture_warning(&self) -> String {
+        if self.frame_draft.is_some() {
+            "请先应用或取消美化设置，再截图。".to_owned()
+        } else {
+            "请先关闭预览或美化设置，再截图。".to_owned()
+        }
+    }
+
+    fn preview_source(&self, id: u64) -> Option<preview::Source> {
+        let item = self.items.iter().find(|item| item.id == id)?;
+        Some(match &item.status {
+            Status::Done(output) => preview::Source::Output(Arc::clone(output)),
+            _ => preview::Source::Original(item.path.clone()),
+        })
+    }
+
+    fn open_preview(&mut self, id: u64) -> bool {
+        if self.modal_active() || !matches!(self.shot, ShotPhase::Idle) {
+            return false;
+        }
+        let Some(source) = self.preview_source(id) else {
+            return false;
+        };
+        // Viewing supersedes an uncommitted clipboard intent, but its single-flight worker
+        // remains until it drains. A new explicit copy can then use the full current result.
+        self.invalidate_copy();
+        self.preview.select(id, source);
+        self.preview_open_pending = true;
+        true
+    }
+
+    fn close_preview(&mut self) {
+        if self.preview.is_open() {
+            self.invalidate_copy();
+            self.preview.close();
+            self.preview_close_pending = true;
+            self.preview_open_pending = false;
+        }
+    }
+
+    fn navigate_preview(&mut self, direction: isize) -> bool {
+        let Some(current) = self.preview.current() else {
+            return false;
+        };
+        let Some(index) = self.items.iter().position(|item| item.id == current.id) else {
+            self.close_preview();
+            return false;
+        };
+        let Some(next) = index
+            .checked_add_signed(direction)
+            .and_then(|next| self.items.get(next))
+        else {
+            return false;
+        };
+        let id = next.id;
+        let source = self.preview_source(id).expect("existing next item");
+        self.invalidate_copy();
+        self.preview.select(id, source)
+    }
+
+    fn sync_preview(&mut self) {
+        if let Some(current) = self.preview.current() {
+            let id = current.id;
+            match self.preview_source(id) {
+                Some(source) => {
+                    if self.preview.select(id, source) {
+                        self.invalidate_copy();
+                    }
+                }
+                None => self.close_preview(),
+            }
+        }
+        // Queue status has already been applied; an old Original cannot masquerade as Done.
+        self.preview.poll();
+    }
+
+    fn preview_action(&mut self, action: PreviewAction, waker: Waker) {
+        let Some(id) = self.preview.current().map(|current| current.id) else {
+            return;
+        };
+        match action {
+            PreviewAction::Previous => {
+                self.navigate_preview(-1);
+            }
+            PreviewAction::Next => {
+                self.navigate_preview(1);
+            }
+            PreviewAction::Fit => {
+                self.preview.view.fit();
+                self.preview.drag = None;
+            }
+            PreviewAction::Actual => {
+                self.preview.view.actual();
+                self.preview.drag = None;
+            }
+            PreviewAction::Copy => {
+                self.start_copy(id, waker);
+            }
+            PreviewAction::Export => {
+                self.start_export_scope(ExportScope::Item(id), waker);
+            }
+            PreviewAction::Close => self.close_preview(),
+        }
+    }
+
+    fn preview_dialog_ui(&mut self, ui: &mut Ui<'_>) -> bool {
+        let opening = std::mem::take(&mut self.preview_open_pending);
+        if opening {
+            ui.open_dialog(PREVIEW_DIALOG);
+        }
+        if std::mem::take(&mut self.preview_close_pending) {
+            ui.close_dialog(PREVIEW_DIALOG);
+        }
+        let current = self.preview.current().cloned();
+        let window_height = ui.window_size().1;
+        let area_height = (window_height - 315.0).clamp(120.0, 480.0);
+        let index = current
+            .as_ref()
+            .and_then(|current| self.items.iter().position(|item| item.id == current.id));
+        let active = current.is_some() && ui.is_dialog_open(PREVIEW_DIALOG);
+        let item = index.map(|index| &self.items[index]);
+        let finished = item.is_some_and(|item| matches!(item.status, Status::Done(_)));
+        let can_export = finished && !self.busy() && self.can_export();
+        let copying = self.copy_task.is_some();
+        let exporting = matches!(self.stage, Stage::Exporting { .. });
+        let mut handled = false;
+        let result = ui
+            .dialog(PREVIEW_DIALOG)
+            .title("图片预览")
+            .children_with_viewport(|ui, panel_clip| {
+                handled = true;
+                let mut action = None;
+                self.preview_colors = (ui.theme().muted, ui.theme().border);
+                ui.column().w_fill().gap(10).children(|ui| {
+                    if let Some(item) = item {
+                        ui.text(truncate_middle(&item.name, 65))
+                            .font_medium()
+                            .w_fill()
+                            .truncate()
+                            .tooltip(item.path.display().to_string());
+                        let info = preview_info(item, current.as_ref());
+                        let details = preview_result_details(item);
+                        let tooltip = details.as_ref().map_or_else(
+                            || info.clone(),
+                            |details| {
+                                format!(
+                                    "{info} · {details} · 导入体积 {}",
+                                    format_bytes(item.original_bytes)
+                                )
+                            },
+                        );
+                        ui.text(&info)
+                            .text_sm()
+                            .muted()
+                            .w_fill()
+                            .truncate()
+                            .tooltip(&tooltip);
+                        if let Some(details) = details {
+                            ui.text(details)
+                                .text_sm()
+                                .muted()
+                                .w_fill()
+                                .truncate()
+                                .tooltip(&tooltip);
+                        }
+                    }
+                    ui.row().w_fill().gap(8).items_center().children(|ui| {
+                        if ui.key("preview-fit", |ui| {
+                            let response = ui
+                                .button("适应窗口")
+                                .outline()
+                                .small()
+                                .disabled(!active)
+                                .response();
+                            preview_control_clicked(ui, response, &mut action)
+                        }) {
+                            action = Some(PreviewAction::Fit);
+                        }
+                        if ui.key("preview-actual", |ui| {
+                            let response = ui
+                                .button("100%")
+                                .outline()
+                                .small()
+                                .disabled(!active)
+                                .response();
+                            preview_control_clicked(ui, response, &mut action)
+                        }) {
+                            action = Some(PreviewAction::Actual);
+                        }
+                        ui.text("滚轮缩放 · 拖动平移").text_sm().muted();
+                    });
+                    let image = current.as_ref().and_then(|current| match &current.state {
+                        preview::LoadState::Ready(image) => Some(Arc::clone(image)),
+                        _ => None,
+                    });
+                    let revision = self.preview.generation().rotate_left(13)
+                        ^ u64::from(image.is_some())
+                        ^ self.preview.view.revision();
+                    let area = ui.key("preview-viewport", |ui| {
+                        ui.custom_area(PAINT_IMAGE_PREVIEW, Sizing::FILL, area_height)
+                            .revision(revision)
+                            .track_pointer()
+                            .keys(&[Key::Left, Key::Right])
+                            .aria_label("图片预览视口")
+                            .response()
+                    });
+                    if opening {
+                        ui.focus_on_open(&area);
+                    }
+                    if active {
+                        if ui.key_pressed_on(&area, Key::Left) || ui.key_pressed(Key::Left) {
+                            action = Some(PreviewAction::Previous);
+                        } else if ui.key_pressed_on(&area, Key::Right) || ui.key_pressed(Key::Right)
+                        {
+                            action = Some(PreviewAction::Next);
+                        }
+                        if let Some(image) = &image {
+                            ui.grab(&area);
+                            let rect = area.rect();
+                            let clip = panel_clip.map(|clip| rect.intersect(clip));
+                            let valid = rect.w > 0.0
+                                && rect.h > 0.0
+                                && clip.is_some_and(|clip| clip.w > 0.0 && clip.h > 0.0);
+                            let input = ui.input();
+                            let pointer = input.pointer;
+                            let (pressed, released, down, cancel, scroll) = (
+                                input.pressed,
+                                input.released,
+                                input.down,
+                                input.cancel,
+                                input.scroll,
+                            );
+                            let inside = valid
+                                && pointer.is_some_and(|pointer| {
+                                    clip.is_some_and(|clip| point_inside(clip, pointer))
+                                });
+                            let viewport = preview::Viewport {
+                                width: f64::from(rect.w),
+                                height: f64::from(rect.h),
+                                dpp: f64::from(ui.scale_factor()),
+                            };
+                            if inside
+                                && area.hovered()
+                                && scroll != 0.0
+                                && let Some(pointer) = pointer
+                            {
+                                self.preview.view.wheel(
+                                    image.size(),
+                                    viewport,
+                                    (pointer.0 - rect.x, pointer.1 - rect.y),
+                                    scroll,
+                                );
+                                ui.request_repaint();
+                            }
+                            if pressed && area.pressed() && inside {
+                                self.preview.drag = pointer;
+                            }
+                            if valid
+                                && down
+                                && let (Some(previous), Some(pointer)) =
+                                    (self.preview.drag, pointer)
+                            {
+                                self.preview.view.pan(
+                                    image.size(),
+                                    viewport,
+                                    (pointer.0 - previous.0, pointer.1 - previous.1),
+                                );
+                                self.preview.drag = Some(pointer);
+                                ui.request_repaint();
+                            }
+                            if released || cancel || !down {
+                                self.preview.drag = None;
+                            }
+                            if area.hovered() || self.preview.drag.is_some() {
+                                ui.set_cursor(CursorIcon::Move);
+                            }
+                            if let Some(zoom) = self.preview.view.zoom(image.size(), viewport) {
+                                ui.text(format!(
+                                    "{:.0}% · {} × {} px",
+                                    zoom * 100.0,
+                                    image.width,
+                                    image.height
+                                ))
+                                .text_sm()
+                                .muted();
+                            }
+                        }
+                    }
+                    match current.as_ref().map(|current| &current.state) {
+                        Some(preview::LoadState::Loading) => {
+                            ui.text("正在后台加载图片…").text_sm().muted();
+                        }
+                        Some(preview::LoadState::Failed(error)) => {
+                            let danger = ui.theme().danger;
+                            ui.text(error).text_sm().text_color(danger).w_fill();
+                        }
+                        _ => {}
+                    }
+                    ui.row()
+                        .w_fill()
+                        .gap(8)
+                        .items_center()
+                        .justify_between()
+                        .children(|ui| {
+                            ui.row().gap(6).items_center().children(|ui| {
+                                if ui.key("preview-previous", |ui| {
+                                    let response = ui
+                                        .button("上一张")
+                                        .outline()
+                                        .small()
+                                        .disabled(!active || index.is_none_or(|index| index == 0))
+                                        .response();
+                                    preview_control_clicked(ui, response, &mut action)
+                                }) {
+                                    action = Some(PreviewAction::Previous);
+                                }
+                                ui.text(format!(
+                                    "{} / {}",
+                                    index.map_or(0, |index| index + 1),
+                                    self.items.len()
+                                ))
+                                .text_sm()
+                                .muted();
+                                if ui.key("preview-next", |ui| {
+                                    let response = ui
+                                        .button("下一张")
+                                        .outline()
+                                        .small()
+                                        .disabled(
+                                            !active
+                                                || index.is_none_or(|index| {
+                                                    index + 1 >= self.items.len()
+                                                }),
+                                        )
+                                        .response();
+                                    preview_control_clicked(ui, response, &mut action)
+                                }) {
+                                    action = Some(PreviewAction::Next);
+                                }
+                            });
+                            ui.row().gap(6).children(|ui| {
+                                if ui.key("preview-copy", |ui| {
+                                    let response = ui
+                                        .button(if copying {
+                                            "复制中…"
+                                        } else {
+                                            "复制成品"
+                                        })
+                                        .outline()
+                                        .small()
+                                        .disabled(!active || !finished || copying)
+                                        .response();
+                                    preview_control_clicked(ui, response, &mut action)
+                                }) {
+                                    action = Some(PreviewAction::Copy);
+                                }
+                                if ui.key("preview-export", |ui| {
+                                    let response = ui
+                                        .button(if exporting {
+                                            "导出中…"
+                                        } else {
+                                            "导出当前"
+                                        })
+                                        .primary()
+                                        .small()
+                                        .disabled(!active || !can_export)
+                                        .response();
+                                    preview_control_clicked(ui, response, &mut action)
+                                }) {
+                                    action = Some(PreviewAction::Export);
+                                }
+                                if ui.key("preview-close", |ui| {
+                                    let response = ui
+                                        .button("关闭")
+                                        .ghost()
+                                        .small()
+                                        .disabled(!active)
+                                        .response();
+                                    preview_control_clicked(ui, response, &mut action)
+                                }) {
+                                    action = Some(PreviewAction::Close);
+                                }
+                            });
+                        });
+                    if let Some(notice) = &self.notice {
+                        let message = match notice {
+                            Notice::Info(message) | Notice::Warn(message) => message,
+                        };
+                        ui.text(message)
+                            .text_sm()
+                            .w_fill()
+                            .truncate()
+                            .tooltip(message);
+                    }
+                });
+                action
+            });
+        // Declaring a dialog handles Escape/scrim before returning its action; never act on a
+        // fading child tree, or on input in the same pass that dismissed the modal.
+        if ui.dialog_dismissed(PREVIEW_DIALOG) {
+            self.close_preview();
+        } else if let Some(action) = result.flatten()
+            && active
+        {
+            if matches!(action, PreviewAction::Previous | PreviewAction::Next) {
+                if self.preview_navigation_frame == Some(ui.elapsed()) {
+                    return handled;
+                }
+                self.preview_navigation_frame = Some(ui.elapsed());
+            }
+            self.preview_action(action, ui.waker());
+            if !self.preview.is_open() {
+                ui.close_dialog(PREVIEW_DIALOG);
+            }
+            ui.request_repaint();
+        }
+        handled
+    }
+
+    fn paint_image_preview(&self, frame: &mut Frame<'_>, rect: Rect) {
+        let Some(current) = self.preview.current() else {
+            return;
+        };
+        let preview::LoadState::Ready(image) = &current.state else {
+            return;
+        };
+        let viewport = preview::Viewport {
+            width: f64::from(rect.w),
+            height: f64::from(rect.h),
+            dpp: f64::from(frame.scale()),
+        };
+        let Some((x, y, width, height)) = self.preview.view.destination(image.size(), viewport)
+        else {
+            return;
+        };
+        let clip = rect.intersect(frame.bounds());
+        let destination = Rect::new(rect.x + x, rect.y + y, width, height);
+        let image_clip = destination.intersect(clip);
+        frame.within(clip, |frame| {
+            frame.rect(rect, self.preview_colors.0);
+            // Transparency belongs to the image, not the surrounding letterbox. Paint only
+            // visible tiles, even when the zoomed destination extends far beyond the viewport.
+            frame.within(image_clip, |frame| {
+                let tile = 12.0;
+                for row in 0..(image_clip.h / tile).ceil() as usize {
+                    for col in 0..(image_clip.w / tile).ceil() as usize {
+                        if (row + col) % 2 == 0 {
+                            frame.rect(
+                                Rect::new(
+                                    image_clip.x + col as f32 * tile,
+                                    image_clip.y + row as f32 * tile,
+                                    tile,
+                                    tile,
+                                ),
+                                self.preview_colors.1,
+                            );
+                        }
+                    }
+                }
+            });
+            frame.pixels_scaled(destination, image.width, image.height, &image.rgba, clip);
+        });
+    }
+
     fn main_ui(&mut self, ui: &mut Ui<'_>) {
         self.begin_copy_frame(ui);
+        self.sync_preview();
         let busy = self.busy();
-        if self.frame_draft.is_none() {
+        if self.modal_active()
+            || ui.is_dialog_open(PREVIEW_DIALOG)
+            || ui.is_dialog_open(FRAME_DIALOG)
+        {
+            self.modal_frame = Some(ui.elapsed());
+        }
+        let modal_blocked = self.modal_active() || self.modal_frame == Some(ui.elapsed());
+        if !modal_blocked {
             self.take_inputs(ui, busy);
         }
 
-        // Modal drafts must not be bypassed by app-level paste / global hot-key handling.
+        // Modal and closing/fading panels cannot be bypassed by raw app-level input.
         if std::mem::take(&mut self.hotkey_pending) {
-            if self.frame_draft.is_none() {
+            if !modal_blocked {
                 self.start_capture(ui);
             } else {
-                self.notice = Some(Notice::Warn("请先应用或取消美化设置，再截图。".to_owned()));
+                self.notice = Some(Notice::Warn(self.modal_capture_warning()));
             }
         }
         // ⌘V: paste the clipboard image into the queue.
-        if self.frame_draft.is_none() && ui.shortcut_pressed(Shortcut::command('v')) {
+        if !modal_blocked && ui.shortcut_pressed(Shortcut::command('v')) {
             if busy {
                 self.notice = Some(Notice::Warn(
                     "正在压缩 / 导出，完成后再添加新的图片。".to_owned(),
@@ -2005,47 +2553,52 @@ impl AnyPicApp {
         // leave the placeholder up until something else woke the app.
         self.pump_thumbnails(ui.waker());
 
-        ui.column().fill().p(20).gap(12).children(|ui| {
-            // Header: title on the left, screenshot + add buttons on the right.
-            ui.row()
-                .w_fill()
-                .items_center()
-                .justify_between()
-                .gap(12)
-                .children(|ui| {
-                    ui.column().w_fill().gap(2).children(|ui| {
-                        ui.heading("AnyPic");
-                        ui.text(self.header_hint())
-                            .text_sm()
-                            .muted()
-                            .w_fill()
-                            .truncate()
-                            .tooltip(self.header_hint());
-                    });
-                    ui.row().gap(8).items_center().children(|ui| {
-                        let shooting = !matches!(self.shot, ShotPhase::Idle);
-                        if ui
-                            .button("截图")
-                            .outline()
-                            .disabled(busy || shooting)
-                            .tooltip(self.shot_button_tooltip())
-                            .clicked()
-                        {
-                            self.start_capture(ui);
-                        }
-                        if ui.button("添加图片…").outline().disabled(busy).clicked() {
-                            let dialog = FileDialog::open_files()
-                                .title("添加图片")
-                                .filter("图片 (JPEG / PNG)", &["jpg", "jpeg", "png"]);
-                            ui.show_file_dialog(ADD_DIALOG, dialog);
-                        }
-                        let frame_label = if self.frame_enabled {
-                            "美化：开"
-                        } else {
-                            "美化…"
-                        };
-                        if ui.key("frame-open", |ui| {
-                            ui.button(frame_label)
+        ui.column()
+            .fill()
+            .p(20)
+            .gap(12)
+            .disabled(modal_blocked)
+            .children(|ui| {
+                // Header: title on the left, screenshot + add buttons on the right.
+                ui.row()
+                    .w_fill()
+                    .items_center()
+                    .justify_between()
+                    .gap(12)
+                    .children(|ui| {
+                        ui.column().w_fill().gap(2).children(|ui| {
+                            ui.heading("AnyPic");
+                            ui.text(self.header_hint())
+                                .text_sm()
+                                .muted()
+                                .w_fill()
+                                .truncate()
+                                .tooltip(self.header_hint());
+                        });
+                        ui.row().gap(8).items_center().children(|ui| {
+                            let shooting = !matches!(self.shot, ShotPhase::Idle);
+                            if ui
+                                .button("截图")
+                                .outline()
+                                .disabled(busy || shooting)
+                                .tooltip(self.shot_button_tooltip())
+                                .clicked()
+                            {
+                                self.start_capture(ui);
+                            }
+                            if ui.button("添加图片…").outline().disabled(busy).clicked() {
+                                let dialog = FileDialog::open_files()
+                                    .title("添加图片")
+                                    .filter("图片 (JPEG / PNG)", &["jpg", "jpeg", "png"]);
+                                ui.show_file_dialog(ADD_DIALOG, dialog);
+                            }
+                            let frame_label = if self.frame_enabled {
+                                "美化：开"
+                            } else {
+                                "美化…"
+                            };
+                            if ui.key("frame-open", |ui| {
+                                ui.button(frame_label)
                                 .outline()
                                 .w(90)
                                 .disabled(busy || shooting)
@@ -2053,118 +2606,119 @@ impl AnyPicApp {
                                     "设置纯色背景、留白、圆角和边框；仅作用于处理后的复制 / 导出",
                                 )
                                 .clicked()
-                        }) && self.open_frame_settings()
-                        {
-                            ui.open_dialog(FRAME_DIALOG);
-                        }
-                    });
-                });
-
-            // Settings card.
-            let border = ui.theme().border;
-            ui.card().children(|ui| {
-                ui.column().w_fill().gap(12).children(|ui| {
-                    ui.row().w_fill().gap(20).items_start().children(|ui| {
-                        ui.column().gap(6).children(|ui| {
-                            ui.text("输出格式").text_sm().muted();
-                            ui.select(&mut self.format, FORMAT_OPTIONS)
-                                .w(150)
-                                .disabled_options(&[OutputFormat::Webp])
-                                .disabled(busy);
-                        });
-                        ui.column().gap(6).children(|ui| {
-                            ui.text("缩放").text_sm().muted();
-                            ui.select(&mut self.resize_edge, RESIZE_OPTIONS)
-                                .w(140)
-                                .disabled(busy);
-                        });
-                        ui.column().gap(6).children(|ui| {
-                            ui.text("目标体积").text_sm().muted();
-                            let before = self.target_choice;
-                            ui.select(&mut self.target_choice, TARGET_OPTIONS)
-                                .w(130)
-                                .disabled(busy);
-                            if before != self.target_choice {
-                                self.select_target(self.target_choice);
+                            }) && self.open_frame_settings()
+                            {
+                                ui.open_dialog(FRAME_DIALOG);
                             }
                         });
                     });
 
-                    if self.target_choice == TargetChoice::Custom {
-                        ui.row().w_fill().gap(8).items_center().children(|ui| {
-                            ui.text("自定义目标").text_sm().muted();
-                            let submitted = ui
-                                .text_input(&mut self.custom_target_input)
-                                .placeholder("正整数")
-                                .w(110)
-                                .disabled(busy)
-                                .submitted();
-                            ui.text("KB").text_sm().muted();
-                            let apply =
-                                ui.button("应用").outline().small().disabled(busy).clicked();
-                            if submitted || apply {
-                                self.apply_custom_target();
-                            }
-                            let current = if self.target_kib == 0 {
-                                "当前：关闭".to_owned()
-                            } else {
-                                format!("当前：{} KB", self.target_kib)
-                            };
-                            ui.text(current)
-                                .text_sm()
-                                .muted()
-                                .tooltip("应用或按 Enter 后生效；1 KB = 1024 字节");
-                        });
-                        if let Some(error) = &self.custom_target_error {
-                            let danger = ui.theme().danger;
-                            ui.text(error).text_sm().text_color(danger);
-                        }
-                    }
-
-                    ui.container(cpui::Style::default().w_fill().h(1).bg(border));
-
-                    ui.row()
-                        .w_fill()
-                        .gap(10)
-                        .items_center()
-                        .disabled(busy)
-                        .children(|ui| {
-                            ui.text("导出到").text_sm().muted();
-                            ui.segmented(&mut self.dest_kind).small().children(|group| {
-                                group.item(DestKind::Beside, "原图旁（文件名加 -anypic）");
-                                group.item(DestKind::Folder, "指定文件夹");
+                // Settings card.
+                let border = ui.theme().border;
+                ui.card().children(|ui| {
+                    ui.column().w_fill().gap(12).children(|ui| {
+                        ui.row().w_fill().gap(20).items_start().children(|ui| {
+                            ui.column().gap(6).children(|ui| {
+                                ui.text("输出格式").text_sm().muted();
+                                ui.select(&mut self.format, FORMAT_OPTIONS)
+                                    .w(150)
+                                    .disabled_options(&[OutputFormat::Webp])
+                                    .disabled(busy);
                             });
-                            if self.dest_kind == DestKind::Folder {
-                                if ui
-                                    .button("选择文件夹…")
-                                    .outline()
-                                    .small()
-                                    .disabled(busy)
-                                    .clicked()
-                                {
-                                    let dialog = FileDialog::open_folder().title("选择导出文件夹");
-                                    ui.show_file_dialog(EXPORT_DIR_DIALOG, dialog);
+                            ui.column().gap(6).children(|ui| {
+                                ui.text("缩放").text_sm().muted();
+                                ui.select(&mut self.resize_edge, RESIZE_OPTIONS)
+                                    .w(140)
+                                    .disabled(busy);
+                            });
+                            ui.column().gap(6).children(|ui| {
+                                ui.text("目标体积").text_sm().muted();
+                                let before = self.target_choice;
+                                ui.select(&mut self.target_choice, TARGET_OPTIONS)
+                                    .w(130)
+                                    .disabled(busy);
+                                if before != self.target_choice {
+                                    self.select_target(self.target_choice);
                                 }
-                                match &self.dest_folder {
-                                    Some(dir) => {
-                                        ui.text(dir.display())
-                                            .text_sm()
-                                            .muted()
-                                            .truncate()
-                                            .tooltip(dir.display().to_string());
-                                    }
-                                    None => {
-                                        ui.text("尚未选择").text_sm().muted();
-                                    }
-                                };
-                            }
+                            });
                         });
 
-                    ui.container(cpui::Style::default().w_fill().h(1).bg(border));
+                        if self.target_choice == TargetChoice::Custom {
+                            ui.row().w_fill().gap(8).items_center().children(|ui| {
+                                ui.text("自定义目标").text_sm().muted();
+                                let submitted = ui
+                                    .text_input(&mut self.custom_target_input)
+                                    .placeholder("正整数")
+                                    .w(110)
+                                    .disabled(busy)
+                                    .submitted();
+                                ui.text("KB").text_sm().muted();
+                                let apply =
+                                    ui.button("应用").outline().small().disabled(busy).clicked();
+                                if submitted || apply {
+                                    self.apply_custom_target();
+                                }
+                                let current = if self.target_kib == 0 {
+                                    "当前：关闭".to_owned()
+                                } else {
+                                    format!("当前：{} KB", self.target_kib)
+                                };
+                                ui.text(current)
+                                    .text_sm()
+                                    .muted()
+                                    .tooltip("应用或按 Enter 后生效；1 KB = 1024 字节");
+                            });
+                            if let Some(error) = &self.custom_target_error {
+                                let danger = ui.theme().danger;
+                                ui.text(error).text_sm().text_color(danger);
+                            }
+                        }
 
-                    // The two switches that are saved between runs (see `prefs`).
-                    ui.row().w_fill().gap(24).items_center().children(|ui| {
-                        ui.row().gap(8).items_center().children(|ui| {
+                        ui.container(cpui::Style::default().w_fill().h(1).bg(border));
+
+                        ui.row()
+                            .w_fill()
+                            .gap(10)
+                            .items_center()
+                            .disabled(busy)
+                            .children(|ui| {
+                                ui.text("导出到").text_sm().muted();
+                                ui.segmented(&mut self.dest_kind).small().children(|group| {
+                                    group.item(DestKind::Beside, "原图旁（文件名加 -anypic）");
+                                    group.item(DestKind::Folder, "指定文件夹");
+                                });
+                                if self.dest_kind == DestKind::Folder {
+                                    if ui
+                                        .button("选择文件夹…")
+                                        .outline()
+                                        .small()
+                                        .disabled(busy)
+                                        .clicked()
+                                    {
+                                        let dialog =
+                                            FileDialog::open_folder().title("选择导出文件夹");
+                                        ui.show_file_dialog(EXPORT_DIR_DIALOG, dialog);
+                                    }
+                                    match &self.dest_folder {
+                                        Some(dir) => {
+                                            ui.text(dir.display())
+                                                .text_sm()
+                                                .muted()
+                                                .truncate()
+                                                .tooltip(dir.display().to_string());
+                                        }
+                                        None => {
+                                            ui.text("尚未选择").text_sm().muted();
+                                        }
+                                    };
+                                }
+                            });
+
+                        ui.container(cpui::Style::default().w_fill().h(1).bg(border));
+
+                        // The two switches that are saved between runs (see `prefs`).
+                        ui.row().w_fill().gap(24).items_center().children(|ui| {
+                            ui.row().gap(8).items_center().children(|ui| {
                             let shortcut = self.shot_shortcut;
                             let shortcut_tip = if self.shot_shortcut_enabled {
                                 format!(
@@ -2183,176 +2737,196 @@ impl AnyPicApp {
                                 self.shot_shortcut_switched(open_shot_shortcut, ui.waker());
                             }
                         });
-                        if ui
-                            .switch(&mut self.shot_copy_to_clipboard, "截图后复制到剪贴板")
-                            .tooltip(
-                                "截图保存并加入队列后，把这张 PNG 放到系统剪贴板，可以直接粘贴",
-                            )
-                            .changed()
-                        {
-                            self.save_prefs();
-                        }
-                    });
+                            if ui
+                                .switch(&mut self.shot_copy_to_clipboard, "截图后复制到剪贴板")
+                                .tooltip(
+                                    "截图保存并加入队列后，把这张 PNG 放到系统剪贴板，可以直接粘贴",
+                                )
+                                .changed()
+                            {
+                                self.save_prefs();
+                            }
+                        });
 
-                    let hint = if self.frame_enabled {
-                        frame_format_hint(self.format)
-                    } else {
-                        format_hint(self.format)
-                    };
-                    ui.text(hint).text_sm().muted();
-                });
-            });
-
-            if self.settings() != self.last_settings {
-                self.on_settings_changed();
-            }
-
-            // Queue: empty drop zone, or the virtual list of rows.
-            let hovering = ui.files_hovering();
-            if self.items.is_empty() {
-                ui.column()
-                    .fill()
-                    .w_fill()
-                    .items_center()
-                    .justify_center()
-                    .gap(6)
-                    .rounded(10)
-                    .border(1, border)
-                    .border_dashed()
-                    .children(|ui| {
-                        if hovering {
-                            ui.text("松开鼠标，把图片 / 文件夹加入队列").font_medium();
+                        let hint = if self.frame_enabled {
+                            frame_format_hint(self.format)
                         } else {
-                            ui.text("把图片或文件夹拖到这里").font_medium();
-                            ui.text(self.empty_hint()).text_sm().muted();
+                            format_hint(self.format)
+                        };
+                        ui.text(hint).text_sm().muted();
+                    });
+                });
+
+                if self.settings() != self.last_settings {
+                    self.on_settings_changed();
+                }
+
+                // Queue: empty drop zone, or the virtual list of rows.
+                let hovering = ui.files_hovering();
+                if self.items.is_empty() {
+                    ui.column()
+                        .fill()
+                        .w_fill()
+                        .items_center()
+                        .justify_center()
+                        .gap(6)
+                        .rounded(10)
+                        .border(1, border)
+                        .border_dashed()
+                        .children(|ui| {
+                            if hovering {
+                                ui.text("松开鼠标，把图片 / 文件夹加入队列").font_medium();
+                            } else {
+                                ui.text("把图片或文件夹拖到这里").font_medium();
+                                ui.text(self.empty_hint()).text_sm().muted();
+                            }
+                        });
+                } else {
+                    ui.card().fill().w_fill().children(|ui| {
+                        if hovering {
+                            ui.text("松开鼠标，把新文件加入队列").text_sm().muted();
+                        }
+                        let mut actions = Vec::new();
+                        {
+                            let items = &self.items;
+                            let copying = self.copy_task.as_ref().map(|task| task.item_id);
+                            ui.list(items.len())
+                                .row_height(ROW_HEIGHT)
+                                .fill()
+                                .row_key(|index| items[index].id)
+                                .show(|ui, index| {
+                                    if let Some(action) = item_row(ui, &items[index], busy, copying)
+                                    {
+                                        actions.push(action);
+                                    }
+                                });
+                        }
+                        // Never mutate the virtual list while it is borrowing its rows. Actions
+                        // carry stable IDs, and handlers re-check busy state and row existence.
+                        for action in actions {
+                            if self.modal_active() {
+                                break;
+                            }
+                            match action {
+                                RowAction::Preview(id) => {
+                                    if self.open_preview(id) {
+                                        self.modal_frame = Some(ui.elapsed());
+                                    }
+                                }
+                                RowAction::Copy(id) => {
+                                    self.start_copy(id, ui.waker());
+                                }
+                                RowAction::Retry(id) => {
+                                    self.start_compress_scope(
+                                        CompressScope::FailedItem(id),
+                                        ui.waker(),
+                                    );
+                                }
+                                RowAction::Remove(id) => {
+                                    self.remove_item(id);
+                                }
+                            }
                         }
                     });
-            } else {
-                ui.card().fill().w_fill().children(|ui| {
-                    if hovering {
-                        ui.text("松开鼠标，把新文件加入队列").text_sm().muted();
-                    }
-                    let mut actions = Vec::new();
-                    {
-                        let items = &self.items;
-                        let copying = self.copy_task.as_ref().map(|task| task.item_id);
-                        ui.list(items.len())
-                            .row_height(ROW_HEIGHT)
-                            .fill()
-                            .row_key(|index| items[index].id)
-                            .show(|ui, index| {
-                                if let Some(action) = item_row(ui, &items[index], busy, copying) {
-                                    actions.push(action);
-                                }
-                            });
-                    }
-                    // Never mutate the virtual list while it is borrowing its rows. Actions
-                    // carry stable IDs, and handlers re-check busy state and row existence.
-                    for action in actions {
-                        match action {
-                            RowAction::Copy(id) => {
-                                self.start_copy(id, ui.waker());
-                            }
-                            RowAction::Retry(id) => {
-                                self.start_compress_scope(
-                                    CompressScope::FailedItem(id),
-                                    ui.waker(),
-                                );
-                            }
-                            RowAction::Remove(id) => {
-                                self.remove_item(id);
-                            }
-                        }
-                    }
-                });
-            }
+                }
 
-            if let Some(notice) = &self.notice {
-                match notice {
-                    Notice::Info(message) => {
-                        ui.text(message).text_sm().muted();
-                    }
-                    Notice::Warn(message) => {
-                        ui.alert(message).warning();
+                if let Some(notice) = &self.notice {
+                    match notice {
+                        Notice::Info(message) => {
+                            ui.text(message).text_sm().muted();
+                        }
+                        Notice::Warn(message) => {
+                            ui.alert(message).warning();
+                        }
                     }
                 }
-            }
 
-            if let Stage::Compressing {
-                total, remaining, ..
-            } = &self.stage
-            {
-                let fraction = (total - remaining) as f64 / (*total).max(1) as f64;
-                ui.progress(fraction);
-            }
+                if let Stage::Compressing {
+                    total, remaining, ..
+                } = &self.stage
+                {
+                    let fraction = (total - remaining) as f64 / (*total).max(1) as f64;
+                    ui.progress(fraction);
+                }
 
-            // Footer: row actions above may just have started a retry.
-            let busy = self.busy();
-            let summary = self.footer_summary();
-            let pending = self.pending_count();
-            let failed = self.failed_count();
-            let can_export = self.can_export();
-            let has_items = !self.items.is_empty();
-            let is_idle = matches!(self.stage, Stage::Idle);
-            let is_ready = matches!(self.stage, Stage::Done | Stage::Exported);
-            let loading = busy;
-            let (label, enabled) = match &self.stage {
-                Stage::Idle => ("压缩", pending > 0),
-                Stage::Compressing { .. } => ("压缩中…", false),
-                Stage::Done | Stage::Exported => ("导出", can_export),
-                Stage::Exporting { .. } => ("导出中…", false),
-            };
-            ui.row()
-                .w_fill()
-                .items_center()
-                .justify_between()
-                .gap(12)
-                .children(|ui| {
-                    ui.text(summary)
-                        .text_sm()
-                        .muted()
-                        .truncate()
-                        .tooltip(self.footer_summary());
-                    ui.row().gap(8).items_center().children(|ui| {
-                        if failed > 0
-                            && ui.key("retry-failed", |ui| {
-                                ui.button(format!("重试失败（{failed}）"))
-                                    .outline()
-                                    .small()
-                                    .disabled(busy)
-                                    .clicked()
-                            })
-                        {
-                            self.start_compress_scope(CompressScope::Failed, ui.waker());
-                        }
-                        if has_items
-                            && !busy
-                            && ui.key("clear-queue", |ui| {
-                                ui.button("清空").ghost().small().clicked()
-                            })
-                        {
-                            self.clear_queue();
-                        }
-                        if ui.key("primary-action", |ui| {
-                            ui.button(label)
-                                .primary()
-                                .large()
-                                .w(132)
-                                .disabled(!enabled)
-                                .loading(loading)
-                                .clicked()
-                        }) {
-                            let waker = ui.waker();
-                            if is_idle {
-                                self.start_compress(waker);
-                            } else if is_ready {
-                                self.start_export(waker);
+                // Footer: row actions above may just have started a retry or opened preview.
+                let busy = self.busy();
+                let modal_blocked = modal_blocked || self.modal_active();
+                let summary = self.footer_summary();
+                let pending = self.pending_count();
+                let failed = self.failed_count();
+                let can_export = self.can_export();
+                let has_items = !self.items.is_empty();
+                let is_idle = matches!(self.stage, Stage::Idle);
+                let is_ready = matches!(self.stage, Stage::Done | Stage::Exported);
+                let loading = busy;
+                let (label, enabled) = match &self.stage {
+                    Stage::Idle => ("压缩", pending > 0),
+                    Stage::Compressing { .. } => ("压缩中…", false),
+                    Stage::Done | Stage::Exported => ("导出", can_export),
+                    Stage::Exporting { .. } => ("导出中…", false),
+                };
+                ui.row()
+                    .w_fill()
+                    .items_center()
+                    .justify_between()
+                    .gap(12)
+                    .disabled(modal_blocked)
+                    .children(|ui| {
+                        ui.text(summary)
+                            .text_sm()
+                            .muted()
+                            .truncate()
+                            .tooltip(self.footer_summary());
+                        ui.row().gap(8).items_center().children(|ui| {
+                            if failed > 0
+                                && ui.key("retry-failed", |ui| {
+                                    ui.button(format!("重试失败（{failed}）"))
+                                        .outline()
+                                        .small()
+                                        .disabled(busy)
+                                        .clicked()
+                                })
+                            {
+                                self.start_compress_scope(CompressScope::Failed, ui.waker());
                             }
-                        }
+                            if has_items
+                                && !busy
+                                && ui.key("clear-queue", |ui| {
+                                    ui.button("清空").ghost().small().clicked()
+                                })
+                            {
+                                self.clear_queue();
+                            }
+                            if ui.key("primary-action", |ui| {
+                                ui.button(label)
+                                    .primary()
+                                    .large()
+                                    .w(132)
+                                    .disabled(!enabled)
+                                    .loading(loading)
+                                    .clicked()
+                            }) {
+                                let waker = ui.waker();
+                                if is_idle {
+                                    self.start_compress(waker);
+                                } else if is_ready {
+                                    self.start_export(waker);
+                                }
+                            }
+                        });
                     });
-                });
-        });
-        self.frame_dialog_ui(ui);
+            });
+        let was_visible = self.modal_visible;
+        let frame_visible = self.frame_dialog_ui(ui);
+        let preview_visible = self.preview_dialog_ui(ui);
+        self.modal_visible = frame_visible || preview_visible;
+        if self.modal_visible {
+            self.modal_frame = Some(ui.elapsed());
+        } else if was_visible {
+            ui.request_repaint();
+        }
+        self.preview.pump(ui.waker());
         self.sync_prefs();
         self.request_folder_check(ui.waker());
         // Input-bearing frames defer submission entirely, including their later UI passes.
@@ -2375,6 +2949,8 @@ impl App for AnyPicApp {
             self.paint_overlay(frame, rect);
         } else if tag == PAINT_FRAME_PREVIEW {
             self.paint_frame_preview(frame, rect);
+        } else if tag == PAINT_IMAGE_PREVIEW {
+            self.paint_image_preview(frame, rect);
         }
     }
 
@@ -2382,6 +2958,8 @@ impl App for AnyPicApp {
         self.pump_thumbnails(app.waker());
         self.drain_thumbs();
         self.drain_workers();
+        self.sync_preview();
+        self.preview.pump(app.waker());
         self.drain_copy();
         self.drain_folder_check();
 
@@ -2393,10 +2971,8 @@ impl App for AnyPicApp {
                 match event {
                     ShortcutEvent::Pressed(shortcut) if shortcut == self.shot_shortcut => {
                         if matches!(self.shot, ShotPhase::Idle) {
-                            if self.frame_draft.is_some() {
-                                self.notice = Some(Notice::Warn(
-                                    "请先应用或取消美化设置，再截图。".to_owned(),
-                                ));
+                            if self.modal_active() {
+                                self.notice = Some(Notice::Warn(self.modal_capture_warning()));
                             } else if self.busy() {
                                 self.notice = Some(Notice::Warn(
                                     "正在压缩 / 导出，完成后再截图。".to_owned(),
@@ -2527,6 +3103,94 @@ fn parse_target_kib(text: &str) -> Result<u64, String> {
     Ok(kib)
 }
 
+/// Arrow replay after Tab goes only to the focused widget in CPUI, not the app key stream.
+/// Read it from every preview control as well as the viewport, without stealing Tab or Enter.
+fn preview_control_clicked(
+    ui: &Ui<'_>,
+    response: cpui::Response,
+    action: &mut Option<PreviewAction>,
+) -> bool {
+    if ui.key_pressed_on(&response, Key::Left) {
+        *action = Some(PreviewAction::Previous);
+    } else if ui.key_pressed_on(&response, Key::Right) {
+        *action = Some(PreviewAction::Next);
+    }
+    response.clicked()
+}
+
+fn point_inside(rect: Rect, point: (f32, f32)) -> bool {
+    point.0.is_finite()
+        && point.1.is_finite()
+        && point.0 >= rect.x
+        && point.1 >= rect.y
+        && point.0 < rect.x + rect.w
+        && point.1 < rect.y + rect.h
+}
+
+fn preview_info(item: &Item, current: Option<&preview::Current>) -> String {
+    if let Status::Done(output) = &item.status {
+        let codec = match output.codec {
+            Codec::Jpeg => "JPEG",
+            Codec::Png => "PNG",
+        };
+        format!(
+            "成品 · {codec} · {} × {} px · {}",
+            output.width,
+            output.height,
+            format_bytes(output.bytes.len() as u64),
+        )
+    } else {
+        let mut text = match &item.status {
+            Status::Pending => "原图 · 待压缩".to_owned(),
+            Status::Working => "原图 · 压缩中…".to_owned(),
+            Status::Failed(error) => format!("原图 · 压缩失败：{error}"),
+            Status::Done(_) => unreachable!(),
+        };
+        if let Some(preview::Current {
+            state: preview::LoadState::Ready(image),
+            ..
+        }) = current
+        {
+            let codec = match image.codec {
+                Codec::Jpeg => "JPEG",
+                Codec::Png => "PNG",
+            };
+            text.push_str(&format!(
+                " · {codec} · {} × {} px · {}",
+                image.width,
+                image.height,
+                format_bytes(image.encoded_bytes)
+            ));
+        }
+        text
+    }
+}
+
+fn preview_result_details(item: &Item) -> Option<String> {
+    let Status::Done(output) = &item.status else {
+        return None;
+    };
+    let mut flags = Vec::new();
+    if output.frame_applied {
+        flags.push("已美化");
+    }
+    if output.kept_original {
+        flags.push("未压小");
+    }
+    if output.target_missed {
+        flags.push("未达目标");
+    }
+    if output.alpha_to_png {
+        flags.push("透明 → PNG");
+    }
+    let change = format!(
+        "{}（相对导入）",
+        size_change(item.original_bytes, output.bytes.len() as u64)
+    );
+    flags.push(&change);
+    Some(flags.join(" · "))
+}
+
 fn item_detail(item: &Item) -> String {
     let original = format_bytes(item.original_bytes);
     match &item.status {
@@ -2595,7 +3259,17 @@ fn item_row(ui: &mut Ui<'_>, item: &Item, busy: bool, copying: Option<u64>) -> O
         .gap(12)
         .items_center()
         .children(|ui| {
-            item_thumb(ui, item);
+            let (_, thumbnail) = ui.key("preview-item", |ui| {
+                ui.column()
+                    .size(thumb::WIDTH, thumb::HEIGHT)
+                    .children_with_response(|ui| item_thumb(ui, item))
+            });
+            if thumbnail.hovered() {
+                ui.set_cursor(CursorIcon::Pointer);
+            }
+            if thumbnail.clicked() {
+                action = Some(RowAction::Preview(item.id));
+            }
             // One flexible text column: long names and results truncate instead of pushing the
             // fixed-size actions under the scrollbar. Full details and quality remain in tooltips.
             ui.column().w_fill().gap(3).children(|ui| {
@@ -3623,6 +4297,7 @@ mod tests {
             total: 1,
             remaining: 1,
             destination: "test".to_owned(),
+            indices: vec![0],
         };
         assert!(!app.remove_item(id));
         app.clear_queue();
@@ -3805,6 +4480,22 @@ mod tests {
         ctx.frame(target, app);
     }
 
+    fn labeled_control_rect(ctx: &cpui::Context, label: &str) -> Rect {
+        let tree = ctx.accessibility();
+        let (_, node) = tree
+            .nodes
+            .iter()
+            .find(|(_, node)| node.label() == Some(label) && node.bounds().is_some())
+            .unwrap_or_else(|| panic!("no visible control {label:?}"));
+        let bounds = node.bounds().unwrap();
+        Rect::new(
+            bounds.x0 as f32,
+            bounds.y0 as f32,
+            (bounds.x1 - bounds.x0) as f32,
+            (bounds.y1 - bounds.y0) as f32,
+        )
+    }
+
     fn labeled_control_center(ctx: &cpui::Context, label: &str) -> (f32, f32) {
         let tree = ctx.accessibility();
         let (_, node) = tree
@@ -3892,6 +4583,917 @@ mod tests {
             })
             .collect();
         save_card_qa_png(name, snapshot.width, snapshot.height, &rgba);
+    }
+
+    fn preview_ui_fixture(tag: &str) -> (PathBuf, AnyPicApp, Arc<Output>) {
+        let dir = temp_dir(tag);
+        let source = dir.join("preview-source.png");
+        let pixels = image::RgbaImage::from_fn(800, 500, |x, y| {
+            let color = if x < 160 || y < 80 {
+                [20, 184, 166, 255]
+            } else if x > 640 || y > 420 {
+                [244, 114, 182, 255]
+            } else {
+                [79, 70, 229, 255]
+            };
+            image::Rgba(color)
+        });
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(pixels)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        std::fs::write(&source, png.into_inner()).unwrap();
+        let mut app = AnyPicApp::new();
+        app.add_paths(std::slice::from_ref(&source));
+        app.thumb_queue.clear();
+        app.items[0].thumb = Thumb::Ready(thumb::load(&source).unwrap());
+        app.frame_enabled = true;
+        app.last_settings = app.settings();
+        let output = Arc::new(compress::compress_file(&source, &app.settings()).unwrap());
+        app.items[0].status = Status::Done(Arc::clone(&output));
+        app.stage = Stage::Done;
+        (dir, app, output)
+    }
+
+    fn open_preview_frame(
+        ctx: &mut cpui::Context,
+        target: &mut cpui::Offscreen,
+        app: &mut AnyPicApp,
+        id: u64,
+    ) {
+        assert!(app.open_preview(id));
+        // Hold the worker with a channel instead of racing or sleeping for a synthetic decode.
+        let tx = app.preview.hold_decode();
+        let source = match &app.preview.current().unwrap().source {
+            preview::Source::Output(output) => output.bytes.clone(),
+            preview::Source::Original(path) => std::fs::read(path).unwrap(),
+        };
+        tx.send(preview::decode(&source)).unwrap();
+        ctx.frame(target, app);
+        ctx.frame(target, app);
+    }
+
+    fn save_preview_qa_frame(name: &str, target: &cpui::Offscreen) {
+        use std::io::Write as _;
+        let Some(dir) = std::env::var_os("ANYPIC_M7_SNAPSHOTS") else {
+            return;
+        };
+        let snapshot = target.snapshot();
+        let rgba: Vec<u8> = snapshot
+            .pixels
+            .iter()
+            .flat_map(|pixel| {
+                [
+                    (pixel >> 16) as u8,
+                    (pixel >> 8) as u8,
+                    *pixel as u8,
+                    (pixel >> 24) as u8,
+                ]
+            })
+            .collect();
+        let bytes = cpui_render::png::encode(snapshot.width, snapshot.height, &rgba);
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(PathBuf::from(dir).join(format!("{name}.png")))
+            .unwrap();
+        file.write_all(&bytes).unwrap();
+    }
+
+    #[test]
+    fn preview_shows_actual_framed_output_in_minimum_regular_and_hidpi_cpui_frames() {
+        for (width, height, dpp, mut theme, name) in [
+            (
+                640.0,
+                520.0,
+                1.0,
+                cpui::Theme::dark(),
+                "preview-minimum-dark",
+            ),
+            (
+                860.0,
+                680.0,
+                1.0,
+                cpui::Theme::light(),
+                "preview-regular-light",
+            ),
+            (860.0, 680.0, 2.0, cpui::Theme::dark(), "preview-hidpi-dark"),
+        ] {
+            theme.motion = 0.0;
+            let (dir, mut app, output) = preview_ui_fixture(name);
+            let mut target = cpui::Offscreen::new(width, height, dpp).unwrap();
+            let mut ctx = cpui::Context::new(theme);
+            ctx.frame(&mut target, &mut app);
+            let id = app.items[0].id;
+            open_preview_frame(&mut ctx, &mut target, &mut app, id);
+            let current = app.preview.current().unwrap();
+            assert!(
+                matches!(&current.source, preview::Source::Output(saved) if Arc::ptr_eq(saved, &output))
+            );
+            let preview::LoadState::Ready(image) = &current.state else {
+                panic!("preview did not load")
+            };
+            assert_eq!(
+                image.rgba,
+                image::load_from_memory(&output.bytes)
+                    .unwrap()
+                    .to_rgba8()
+                    .into_raw()
+            );
+            assert_eq!(image.size(), (output.width, output.height));
+            let info = preview_info(&app.items[0], Some(current));
+            assert!(info.contains("成品") && info.contains("PNG") && !info.contains("已美化"));
+            let details = preview_result_details(&app.items[0]).unwrap();
+            assert!(details.contains("已美化") && details.contains("相对导入"));
+            for label in [
+                "适应窗口",
+                "100%",
+                "上一张",
+                "下一张",
+                "复制成品",
+                "导出当前",
+                "关闭",
+            ] {
+                let rect = labeled_control_rect(&ctx, label);
+                assert!(
+                    rect.x >= 0.0
+                        && rect.y >= 0.0
+                        && rect.x + rect.w <= width
+                        && rect.y + rect.h <= height,
+                    "{name}: {label} {rect:?}"
+                );
+            }
+            let viewport = labeled_control_rect(&ctx, "图片预览视口");
+            assert!(viewport.w > 200.0 && viewport.h >= 120.0);
+            let snapshot = target.snapshot();
+            assert_eq!(snapshot.width, (width * dpp) as u32);
+            assert_eq!(snapshot.height, (height * dpp) as u32);
+            let center = (((viewport.y + viewport.h / 2.0) * dpp) as usize
+                * snapshot.width as usize)
+                + ((viewport.x + viewport.w / 2.0) * dpp) as usize;
+            assert_eq!(
+                snapshot.pixels[center] & 0x00ff_ffff,
+                0x004f_46e5,
+                "blank/incorrect custom image paint: {name}"
+            );
+            let geometry = preview::Viewport {
+                width: f64::from(viewport.w),
+                height: f64::from(viewport.h),
+                dpp: f64::from(dpp),
+            };
+            let (x, y, _, _) = app
+                .preview
+                .view
+                .destination(image.size(), geometry)
+                .unwrap();
+            let (padding, adjacent) = if x >= 4.0 {
+                let point = (viewport.x + x / 2.0, viewport.y + viewport.h / 2.0);
+                (point, (point.0, point.1 + 12.0))
+            } else {
+                assert!(y >= 4.0, "fixture must have visible letterbox: {name}");
+                let point = (viewport.x + viewport.w / 2.0, viewport.y + y / 2.0);
+                (point, (point.0 + 12.0, point.1))
+            };
+            let muted = app.preview_colors.0;
+            let expected = ((muted.r * 255.0).round() as u32) << 16
+                | ((muted.g * 255.0).round() as u32) << 8
+                | (muted.b * 255.0).round() as u32;
+            for point in [padding, adjacent] {
+                let pixel =
+                    (point.1 * dpp) as usize * snapshot.width as usize + (point.0 * dpp) as usize;
+                assert_eq!(
+                    snapshot.pixels[pixel] & 0x00ff_ffff,
+                    expected,
+                    "transparency checker must not cover letterbox: {name}"
+                );
+            }
+            save_preview_qa_frame(name, &target);
+            click_labeled_control(&mut ctx, &mut target, &mut app, "100%");
+            let viewport = preview::Viewport {
+                width: f64::from(viewport.w),
+                height: f64::from(viewport.h),
+                dpp: f64::from(dpp),
+            };
+            assert_eq!(
+                app.preview
+                    .view
+                    .zoom((output.width, output.height), viewport),
+                Some(1.0)
+            );
+            click_labeled_control(&mut ctx, &mut target, &mut app, "关闭");
+            assert!(!app.preview.is_open());
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn thumbnail_click_opens_preview_for_every_thumbnail_state() {
+        for state in ["ready", "pending", "failed"] {
+            let (dir, mut app, output) = card_ui_fixture(&format!("preview-thumbnail-{state}"));
+            let mut theme = cpui::Theme::light();
+            theme.motion = 0.0;
+            let mut target = cpui::Offscreen::new(860.0, 680.0, 1.0).unwrap();
+            let mut ctx = cpui::Context::new(theme);
+            ctx.frame(&mut target, &mut app);
+            // The same tile geometry applies to all states; derive it from real accessibility
+            // bounds before replacing the decoration, never from platform-specific text offsets.
+            let point = labeled_control_center(&ctx, "缩略图：source.png");
+            app.items[0].thumb = match state {
+                "ready" => Thumb::Ready(thumb::load(&app.items[0].path).unwrap()),
+                "pending" => Thumb::Pending,
+                _ => Thumb::Failed,
+            };
+            ctx.frame(&mut target, &mut app);
+            click_frame(&mut ctx, &mut target, &mut app, point);
+            assert!(
+                app.preview.is_open(),
+                "thumbnail {state} did not open preview"
+            );
+            assert!(
+                matches!(&app.preview.current().unwrap().source, preview::Source::Output(saved) if Arc::ptr_eq(saved, &output))
+            );
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn preview_navigation_uses_stable_ids_and_never_wraps() {
+        let (dir, mut app, output) = card_ui_fixture("preview-navigation");
+        let extra = dir.join("pending.png");
+        write_png(&extra, [20, 80, 150, 255]);
+        app.add_paths(std::slice::from_ref(&extra));
+        app.thumb_queue.clear();
+        app.items.push(Item {
+            id: 100,
+            path: extra,
+            name: "failed.png".to_owned(),
+            original_bytes: 30,
+            status: Status::Failed("test failure".to_owned()),
+            exported: Exported::No,
+            thumb: Thumb::Failed,
+        });
+        let first = app.items[0].id;
+        assert!(app.open_preview(first));
+        let tx = app.preview.hold_decode();
+        let before = app.copy_intent;
+        assert!(!app.navigate_preview(-1));
+        assert_eq!(app.copy_intent, before);
+        assert!(app.navigate_preview(1));
+        assert!(matches!(
+            app.preview.current().unwrap().source,
+            preview::Source::Original(_)
+        ));
+        assert!(app.navigate_preview(1));
+        assert_eq!(app.preview.current().unwrap().id, 100);
+        assert!(!app.navigate_preview(1));
+        tx.send(preview::decode(&output.bytes)).unwrap();
+        app.sync_preview();
+        assert!(matches!(
+            app.preview.current().unwrap().state,
+            preview::LoadState::Loading
+        ));
+        assert!(app.navigate_preview(-1) && app.navigate_preview(-1));
+        assert_eq!(app.preview.current().unwrap().id, first);
+        assert!(
+            matches!(&app.preview.current().unwrap().source, preview::Source::Output(saved) if Arc::ptr_eq(saved, &output))
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn preview_keyboard_wheel_and_drag_are_wired_in_real_cpui_frames() {
+        let (dir, mut app, output) = preview_ui_fixture("preview-interaction");
+        let extra = dir.join("second.png");
+        write_png(&extra, [10, 50, 90, 255]);
+        app.add_paths(std::slice::from_ref(&extra));
+        app.thumb_queue.clear();
+        let first = app.items[0].id;
+        let second = app.items[1].id;
+        let mut theme = cpui::Theme::light();
+        theme.motion = 0.0;
+        let mut target = cpui::Offscreen::new(860.0, 680.0, 1.0).unwrap();
+        let mut ctx = cpui::Context::new(theme);
+        ctx.frame(&mut target, &mut app);
+        open_preview_frame(&mut ctx, &mut target, &mut app, first);
+        let rect = labeled_control_rect(&ctx, "图片预览视口");
+        let viewport = preview::Viewport {
+            width: f64::from(rect.w),
+            height: f64::from(rect.h),
+            dpp: 1.0,
+        };
+        let before = app
+            .preview
+            .view
+            .zoom((output.width, output.height), viewport)
+            .unwrap();
+        ctx.input.pointer = Some((rect.x + rect.w / 2.0, rect.y + rect.h / 2.0));
+        ctx.frame(&mut target, &mut app);
+        ctx.input.scroll = -100.0;
+        ctx.frame(&mut target, &mut app);
+        assert!(
+            app.preview
+                .view
+                .zoom((output.width, output.height), viewport)
+                .unwrap()
+                > before
+        );
+        click_labeled_control(&mut ctx, &mut target, &mut app, "100%");
+        let before = app
+            .preview
+            .view
+            .destination((output.width, output.height), viewport)
+            .unwrap();
+        ctx.input.pointer = Some((rect.x + rect.w / 2.0, rect.y + rect.h / 2.0));
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        ctx.frame(&mut target, &mut app);
+        ctx.input.pointer = Some((rect.x + rect.w / 2.0 + 25.0, rect.y + rect.h / 2.0 + 15.0));
+        ctx.frame(&mut target, &mut app);
+        let after = app
+            .preview
+            .view
+            .destination((output.width, output.height), viewport)
+            .unwrap();
+        assert!((after.0 - before.0 - 25.0).abs() < 0.01);
+        assert!((after.1 - before.1 - 15.0).abs() < 0.01);
+        ctx.input.pointer = Some((0.0, 0.0));
+        ctx.input.down = false;
+        ctx.input.released = true;
+        ctx.frame(&mut target, &mut app);
+        assert!(app.preview.drag.is_none());
+        ctx.input.push_key(Key::Right);
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(app.preview.current().unwrap().id, second);
+        ctx.input.push_key(Key::Left);
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(app.preview.current().unwrap().id, first);
+        click_labeled_control(&mut ctx, &mut target, &mut app, "适应窗口");
+        assert_eq!(
+            app.preview
+                .view
+                .zoom((output.width, output.height), viewport),
+            preview::View::default().zoom((output.width, output.height), viewport),
+            "Fit restores the initial geometry after manual zoom and navigation"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn preview_dismissal_blocks_same_frame_inputs_and_cannot_replay_drops() {
+        for dismissal in ["escape", "scrim", "button"] {
+            let (dir, mut app, _) = card_ui_fixture(&format!("preview-dismiss-{dismissal}"));
+            let extra = dir.join("dropped.png");
+            write_png(&extra, [11, 22, 33, 255]);
+            let initial_prefs = std::fs::read(dir.join("settings.json")).unwrap();
+            let mut theme = cpui::Theme::light();
+            theme.motion = 0.0;
+            let mut target = cpui::Offscreen::new(860.0, 680.0, 1.0).unwrap();
+            let mut ctx = cpui::Context::new(theme);
+            ctx.frame(&mut target, &mut app);
+            let id = app.items[0].id;
+            open_preview_frame(&mut ctx, &mut target, &mut app, id);
+            ctx.input.dropped.push(extra.clone());
+            ctx.input.push_shortcut(Shortcut::command('v'));
+            app.hotkey_pending = true;
+            let frame = ctx.frame(&mut target, &mut app);
+            assert!(frame.clipboard_image.is_none());
+            assert_eq!(app.items.len(), 1);
+            assert!(!app.hotkey_pending && matches!(app.shot, ShotPhase::Idle));
+            assert!(!app.open_frame_settings());
+            ctx.input.dropped.push(extra);
+            ctx.input.push_shortcut(Shortcut::command('v'));
+            match dismissal {
+                "escape" => {
+                    ctx.input.push_key(Key::Escape);
+                    ctx.frame(&mut target, &mut app);
+                }
+                "scrim" => click_frame(&mut ctx, &mut target, &mut app, (2.0, 2.0)),
+                _ => click_labeled_control(&mut ctx, &mut target, &mut app, "关闭"),
+            }
+            assert!(!app.preview.is_open());
+            ctx.frame(&mut target, &mut app);
+            ctx.frame(&mut target, &mut app);
+            assert_eq!(app.items.len(), 1);
+            assert_eq!(
+                std::fs::read(dir.join("settings.json")).unwrap(),
+                initial_prefs
+            );
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn preview_file_dialog_results_are_blocked_without_replaying_after_close() {
+        fn dialog_request_id(key: &'static str) -> cpui::Id {
+            struct Probe(&'static str);
+            impl App for Probe {
+                fn ui(&mut self, ui: &mut Ui<'_>) {
+                    ui.show_file_dialog(self.0, FileDialog::open_files());
+                }
+            }
+            // The offscreen host returns the real CPUI request ID; it never opens a system picker.
+            let mut ctx = cpui::Context::new(cpui::Theme::light());
+            let mut target = cpui::Offscreen::new(640.0, 520.0, 1.0).unwrap();
+            ctx.frame(&mut target, &mut Probe(key))
+                .file_dialog
+                .expect("probe must request a file dialog")
+                .0
+        }
+
+        for key in [ADD_DIALOG, EXPORT_DIR_DIALOG] {
+            let request_id = dialog_request_id(key);
+            for phase in ["normal", "open", "dismiss"] {
+                let (dir, mut app, _) = card_ui_fixture(&format!("preview-picker-{key}-{phase}"));
+                let extra = dir.join("selected.png");
+                write_png(&extra, [11, 22, 33, 255]);
+                let export_dir = dir.join("selected-folder");
+                std::fs::create_dir(&export_dir).unwrap();
+                let chosen = if key == ADD_DIALOG {
+                    extra
+                } else {
+                    export_dir.clone()
+                };
+                let initial_prefs = std::fs::read(dir.join("settings.json")).unwrap();
+                let mut theme = cpui::Theme::light();
+                theme.motion = 0.0;
+                let mut ctx = cpui::Context::new(theme);
+                let mut target = cpui::Offscreen::new(860.0, 680.0, 1.0).unwrap();
+                ctx.frame(&mut target, &mut app);
+                if phase != "normal" {
+                    let id = app.items[0].id;
+                    open_preview_frame(&mut ctx, &mut target, &mut app, id);
+                }
+                ctx.input.file_dialog = Some((request_id, vec![chosen]));
+                if phase == "dismiss" {
+                    ctx.input.push_key(Key::Escape);
+                }
+                let frame = ctx.frame(&mut target, &mut app);
+                assert!(frame.file_dialog.is_none() && frame.clipboard_image.is_none());
+                if phase == "normal" {
+                    // Positive controls prove these IDs reach the real production result handlers.
+                    if key == ADD_DIALOG {
+                        assert_eq!(app.items.len(), 2);
+                    } else {
+                        assert_eq!(app.dest_kind, DestKind::Beside);
+                        assert_eq!(app.dest_folder.as_ref(), Some(&export_dir));
+                    }
+                } else {
+                    if phase == "open" {
+                        assert!(app.preview.is_open());
+                        click_labeled_control(&mut ctx, &mut target, &mut app, "关闭");
+                    }
+                    assert!(!app.preview.is_open());
+                    ctx.frame(&mut target, &mut app);
+                    ctx.frame(&mut target, &mut app);
+                    assert_eq!(app.items.len(), 1);
+                    assert_eq!(app.dest_kind, DestKind::Beside);
+                    assert!(app.dest_folder.is_none());
+                    assert_eq!(
+                        std::fs::read(dir.join("settings.json")).unwrap(),
+                        initial_prefs
+                    );
+                }
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
+    }
+
+    #[test]
+    fn preview_fadeout_blocks_raw_input_until_the_native_panel_is_gone() {
+        let (dir, mut app, output) = card_ui_fixture("preview-fadeout");
+        let extra = dir.join("dropped.png");
+        write_png(&extra, [11, 22, 33, 255]);
+        let initial_prefs = std::fs::read(dir.join("settings.json")).unwrap();
+        let theme = cpui::Theme::light();
+        assert!(theme.motion > 0.0);
+        let mut ctx = cpui::Context::new(theme);
+        let mut target = cpui::Offscreen::new(860.0, 680.0, 1.0).unwrap();
+        let mut clock = std::time::Instant::now();
+        let mut frame =
+            |ctx: &mut cpui::Context, target: &mut cpui::Offscreen, app: &mut AnyPicApp| {
+                clock += Duration::from_millis(17);
+                ctx.input.time = Some(clock);
+                ctx.frame(target, app)
+            };
+        frame(&mut ctx, &mut target, &mut app);
+        let id = app.items[0].id;
+        assert!(app.open_preview(id));
+        app.preview
+            .hold_decode()
+            .send(preview::decode(&output.bytes))
+            .unwrap();
+        for _ in 0..40 {
+            frame(&mut ctx, &mut target, &mut app);
+        }
+        assert!(app.preview.is_open() && app.modal_visible);
+        ctx.input.push_key(Key::Escape);
+        frame(&mut ctx, &mut target, &mut app);
+        assert!(!app.preview.is_open());
+        assert!(
+            app.modal_visible,
+            "must exercise a real nonzero closing transition"
+        );
+        assert!(!app.open_frame_settings());
+        ctx.input.dropped.push(extra.clone());
+        ctx.input.push_shortcut(Shortcut::command('v'));
+        ctx.input.push_key(Key::Right);
+        app.hotkey_pending = true;
+        let closing = frame(&mut ctx, &mut target, &mut app);
+        assert!(closing.clipboard_image.is_none());
+        assert_eq!(app.items.len(), 1);
+        assert!(!app.hotkey_pending && matches!(app.shot, ShotPhase::Idle));
+        assert!(
+            app.modal_visible,
+            "input must arrive while the panel is still fading"
+        );
+        for _ in 0..90 {
+            frame(&mut ctx, &mut target, &mut app);
+            if !app.modal_visible {
+                break;
+            }
+        }
+        assert!(
+            !app.modal_visible,
+            "controlled time must finish the native transition"
+        );
+        frame(&mut ctx, &mut target, &mut app);
+        assert_eq!(app.items.len(), 1, "closing input must not replay later");
+        assert_eq!(
+            std::fs::read(dir.join("settings.json")).unwrap(),
+            initial_prefs
+        );
+        ctx.input.dropped.push(extra);
+        frame(&mut ctx, &mut target, &mut app);
+        assert_eq!(
+            app.items.len(),
+            2,
+            "fresh input works after the modal disappears"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn preview_source_invalidation_rejects_late_results_and_closes_deleted_items() {
+        for invalidation in ["settings", "clear", "remove", "completed"] {
+            let (dir, mut app, output) =
+                card_ui_fixture(&format!("preview-invalidation-{invalidation}"));
+            app.items[0].status = Status::Pending;
+            let id = app.items[0].id;
+            assert!(app.open_preview(id));
+            let tx = app.preview.hold_decode();
+            match invalidation {
+                "settings" => {
+                    app.format = OutputFormat::Jpg;
+                    app.on_settings_changed();
+                }
+                "clear" => app.clear_queue(),
+                "remove" => {
+                    assert!(app.remove_item(id));
+                    app.add_paths(&[dir.join("source.png")]);
+                }
+                _ => {
+                    app.items[0].status = Status::Done(Arc::clone(&output));
+                }
+            }
+            tx.send(preview::decode(&output.bytes)).unwrap();
+            app.sync_preview();
+            if invalidation == "completed" {
+                assert!(matches!(
+                    app.preview.current().unwrap().state,
+                    preview::LoadState::Loading
+                ));
+                assert!(
+                    matches!(&app.preview.current().unwrap().source, preview::Source::Output(saved) if Arc::ptr_eq(saved, &output))
+                );
+            } else {
+                assert!(!app.preview.is_open());
+            }
+            assert!(dir.join("source.png").exists());
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn preview_buttons_copy_and_export_the_full_result_not_the_zoomed_pixels() {
+        let (dir, mut app, output) = preview_ui_fixture("preview-delivery-buttons");
+        let id = app.items[0].id;
+        let mut theme = cpui::Theme::light();
+        theme.motion = 0.0;
+        let mut target = cpui::Offscreen::new(860.0, 680.0, 1.0).unwrap();
+        let mut ctx = cpui::Context::new(theme);
+        ctx.frame(&mut target, &mut app);
+        open_preview_frame(&mut ctx, &mut target, &mut app, id);
+        click_labeled_control(&mut ctx, &mut target, &mut app, "100%");
+        click_labeled_control(&mut ctx, &mut target, &mut app, "复制成品");
+        assert!(
+            app.copy_task.is_some(),
+            "preview Copy did not start the shared worker"
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while app.copy_task.is_some() {
+            app.drain_copy();
+            assert!(
+                std::time::Instant::now() < deadline,
+                "copy worker did not finish"
+            );
+            std::thread::yield_now();
+        }
+        assert!(app.pending_copy.is_some());
+        let result = ctx.frame(&mut target, &mut app);
+        let copied = result
+            .clipboard_image
+            .expect("copy did not reach an input-free offscreen frame");
+        assert_eq!(copied.png(), output.bytes, "not the full encoded PNG");
+        assert_eq!(copied.size(), (output.width, output.height));
+        click_labeled_control(&mut ctx, &mut target, &mut app, "导出当前");
+        assert!(
+            matches!(&app.stage, Stage::Exporting { total: 1, indices, .. } if indices == &[0])
+        );
+        let extra = dir.join("next.png");
+        // Export is an accepted action: closing the preview does not cancel writing the result.
+        click_labeled_control(&mut ctx, &mut target, &mut app, "关闭");
+        finish_workers(&mut app);
+        let Exported::Yes(path) = &app.items[0].exported else {
+            panic!("preview export failed")
+        };
+        assert_eq!(std::fs::read(path).unwrap(), output.bytes);
+        assert!(app.items[0].path.exists() && !extra.exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn preview_navigation_in_a_tab_and_arrow_frame_does_not_commit_old_copy() {
+        let (dir, mut app, output) = card_ui_fixture("preview-copy-multipass");
+        let extra = dir.join("next.png");
+        write_png(&extra, [30, 60, 90, 255]);
+        app.add_paths(&[extra]);
+        app.thumb_queue.clear();
+        let first = app.items[0].id;
+        let second = app.items[1].id;
+        let mut theme = cpui::Theme::light();
+        theme.motion = 0.0;
+        let mut target = cpui::Offscreen::new(860.0, 680.0, 1.0).unwrap();
+        let mut ctx = cpui::Context::new(theme);
+        ctx.frame(&mut target, &mut app);
+        open_preview_frame(&mut ctx, &mut target, &mut app, first);
+        let tx = fake_copy(&mut app, first);
+        tx.send(copy_done(output.bytes.clone())).unwrap();
+        app.drain_copy();
+        ctx.input.push_key(Key::Tab);
+        ctx.input.push_key(Key::Right);
+        let result = ctx.frame(&mut target, &mut app);
+        assert!(result.clipboard_image.is_none());
+        assert_eq!(app.preview.current().unwrap().id, second);
+        assert!(app.pending_copy.is_none());
+        assert!(ctx.frame(&mut target, &mut app).clipboard_image.is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn thumbnail_open_invalidates_running_and_deferred_copies_then_allows_a_new_copy() {
+        for completed in [false, true] {
+            let (dir, mut app, output) = card_ui_fixture(&format!("preview-open-copy-{completed}"));
+            let id = app.items[0].id;
+            let mut theme = cpui::Theme::light();
+            theme.motion = 0.0;
+            let mut target = cpui::Offscreen::new(860.0, 680.0, 1.0).unwrap();
+            let mut ctx = cpui::Context::new(theme);
+            ctx.frame(&mut target, &mut app);
+            let tx = fake_copy(&mut app, id);
+            let old_intent = app.copy_intent;
+            if completed {
+                tx.send(copy_done(output.bytes.clone())).unwrap();
+                app.drain_copy();
+                assert!(app.pending_copy.is_some());
+            }
+            // Use the actual thumbnail click. The completed result must not commit in an
+            // earlier pass of the opening frame, and a running receiver must not be dropped.
+            let point = labeled_control_center(&ctx, "缩略图：source.png");
+            ctx.input.pointer = Some(point);
+            ctx.input.down = true;
+            ctx.input.pressed = true;
+            assert!(ctx.frame(&mut target, &mut app).clipboard_image.is_none());
+            ctx.input.down = false;
+            ctx.input.released = true;
+            assert!(ctx.frame(&mut target, &mut app).clipboard_image.is_none());
+            assert!(app.preview.is_open());
+            assert_ne!(app.copy_intent, old_intent);
+            assert!(app.pending_copy.is_none());
+            if !completed {
+                assert!(app.copy_task.is_some());
+                assert!(!app.start_copy(id, Waker::new(|| {})));
+                tx.send(copy_done(output.bytes.clone())).unwrap();
+                app.drain_copy();
+            }
+            assert!(app.copy_task.is_none() && app.pending_copy.is_none());
+            assert!(ctx.frame(&mut target, &mut app).clipboard_image.is_none());
+            // Once the old worker is drained, a fresh copy uses the existing production worker
+            // and commits exactly once to an input-free offscreen frame, not the system clipboard.
+            assert!(app.start_copy(id, Waker::new(|| {})));
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while app.copy_task.is_some() {
+                app.drain_copy();
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "copy worker did not finish"
+                );
+                std::thread::yield_now();
+            }
+            let copied = ctx
+                .frame(&mut target, &mut app)
+                .clipboard_image
+                .expect("fresh copy did not commit after the old receiver drained");
+            assert_eq!(copied.png(), output.bytes);
+            assert_eq!(copied.size(), (output.width, output.height));
+            assert!(ctx.frame(&mut target, &mut app).clipboard_image.is_none());
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn preview_copy_navigation_and_close_invalidate_but_keep_single_flight_worker() {
+        for action in ["navigate", "close"] {
+            let (dir, mut app, output) = card_ui_fixture(&format!("preview-copy-{action}"));
+            let extra = dir.join("second.png");
+            write_png(&extra, [5, 10, 15, 255]);
+            app.add_paths(&[extra]);
+            app.thumb_queue.clear();
+            let id = app.items[0].id;
+            assert!(app.open_preview(id));
+            let tx = fake_copy(&mut app, id);
+            match action {
+                "navigate" => {
+                    assert!(app.navigate_preview(1));
+                }
+                _ => app.close_preview(),
+            }
+            assert!(app.copy_task.is_some());
+            assert!(!app.start_copy(id, Waker::new(|| {})));
+            tx.send(copy_done(output.bytes.clone())).unwrap();
+            app.drain_copy();
+            assert!(app.copy_task.is_none());
+            assert!(app.take_pending_copy().is_none());
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn preview_and_single_item_delivery_use_output_even_without_source_file() {
+        for format in [OutputFormat::Png, OutputFormat::Jpg] {
+            let (dir, mut app, _) = preview_ui_fixture(&format!("preview-no-source-{format:?}"));
+            app.format = format;
+            app.last_settings = app.settings();
+            let output =
+                Arc::new(compress::compress_file(&app.items[0].path, &app.settings()).unwrap());
+            app.items[0].status = Status::Done(Arc::clone(&output));
+            let id = app.items[0].id;
+            std::fs::remove_file(&app.items[0].path).unwrap();
+            assert!(app.open_preview(id));
+            let tx = app.preview.hold_decode();
+            tx.send(preview::decode(&output.bytes)).unwrap();
+            app.sync_preview();
+            let preview::LoadState::Ready(image) = &app.preview.current().unwrap().state else {
+                panic!("output preview failed")
+            };
+            let copied = clipboard::clipboard_image(&output).unwrap();
+            let clipboard_pixels = image::load_from_memory(copied.png())
+                .unwrap()
+                .to_rgba8()
+                .into_raw();
+            assert_eq!(image.rgba, clipboard_pixels);
+            assert_eq!(image.size(), copied.size());
+            if output.codec == Codec::Png {
+                assert_eq!(copied.png(), output.bytes);
+            }
+            assert!(app.start_export_scope(ExportScope::Item(id), Waker::new(|| {})));
+            finish_workers(&mut app);
+            let Exported::Yes(path) = &app.items[0].exported else {
+                panic!("output export failed")
+            };
+            assert_eq!(std::fs::read(path).unwrap(), output.bytes);
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn single_item_export_preserves_pending_action_and_other_results() {
+        let (dir, mut app, output) = card_ui_fixture("single-export");
+        for (name, status) in [("pending.png", false), ("done.png", true)] {
+            let path = dir.join(name);
+            write_png(&path, [10, 20, 30, 255]);
+            app.add_paths(&[path]);
+            if status {
+                app.items.last_mut().unwrap().status = Status::Done(Arc::clone(&output));
+            }
+        }
+        let id = app.items[2].id;
+        assert!(!app.start_export_scope(ExportScope::Item(app.items[1].id), Waker::new(|| {})));
+        assert!(!app.start_export_scope(ExportScope::Item(999), Waker::new(|| {})));
+        assert!(app.start_export_scope(ExportScope::Item(id), Waker::new(|| {})));
+        assert!(
+            matches!(&app.stage, Stage::Exporting { total: 1, indices, .. } if indices == &[2])
+        );
+        assert!(!app.remove_item(app.items[0].id));
+        finish_workers(&mut app);
+        assert!(matches!(app.stage, Stage::Idle));
+        assert!(matches!(app.items[0].exported, Exported::No));
+        assert!(matches!(app.items[1].status, Status::Pending));
+        let Exported::Yes(path) = &app.items[2].exported else {
+            panic!("wrong export index")
+        };
+        assert_eq!(std::fs::read(path).unwrap(), output.bytes);
+        assert!(
+            matches!(&app.notice, Some(Notice::Info(message)) if message.starts_with("已导出 1 张"))
+        );
+        let mut target = cpui::Offscreen::new(860.0, 680.0, 1.0).unwrap();
+        let mut ctx = cpui::Context::new(cpui::Theme::light());
+        ctx.frame(&mut target, &mut app);
+        assert!(labeled_control_rect(&ctx, "压缩").w > 0.0);
+        app.start_export(Waker::new(|| {}));
+        finish_workers(&mut app);
+        assert!(
+            matches!(app.items[0].exported, Exported::Yes(_)) && matches!(app.stage, Stage::Idle)
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn single_item_export_disconnect_only_marks_submitted_index() {
+        let (dir, mut app, output) = card_ui_fixture("single-export-disconnect");
+        for name in ["second.png", "third.png"] {
+            let path = dir.join(name);
+            write_png(&path, [10, 20, 30, 255]);
+            app.add_paths(&[path]);
+            app.items.last_mut().unwrap().status = Status::Done(Arc::clone(&output));
+        }
+        app.items[0].exported = Exported::Yes(dir.join("previous.png"));
+        let (tx, rx) = mpsc::channel();
+        app.stage = Stage::Exporting {
+            rx,
+            total: 1,
+            remaining: 1,
+            destination: "test".to_owned(),
+            indices: vec![2],
+        };
+        drop(tx);
+        app.drain_workers();
+        assert!(matches!(app.items[0].exported, Exported::Yes(_)));
+        assert!(matches!(app.items[1].exported, Exported::No));
+        assert!(
+            matches!(&app.items[2].exported, Exported::Failed(message) if message.contains("线程"))
+        );
+        assert!(
+            matches!(&app.notice, Some(Notice::Warn(message)) if message.starts_with("已导出 0 张，1 张失败"))
+        );
+        assert!(app.items.iter().all(
+            |item| matches!(&item.status, Status::Done(saved) if Arc::ptr_eq(saved, &output))
+        ));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn preview_completion_during_compression_is_safe_and_copy_stays_input_guarded() {
+        let (dir, mut app, output) = card_ui_fixture("preview-busy-completion");
+        let id = app.items[0].id;
+        app.items[0].status = Status::Working;
+        let (tx, rx) = mpsc::channel();
+        app.stage = Stage::Compressing {
+            rx,
+            total: 1,
+            remaining: 1,
+        };
+        assert!(app.open_preview(id));
+        let preview_tx = app.preview.hold_decode();
+        tx.send(JobDone {
+            index: 0,
+            result: Ok((*output).clone()),
+        })
+        .unwrap();
+        preview_tx.send(preview::decode(&output.bytes)).unwrap();
+        app.drain_workers();
+        app.sync_preview();
+        assert!(matches!(
+            app.preview.current().unwrap().source,
+            preview::Source::Output(_)
+        ));
+        assert!(matches!(
+            app.preview.current().unwrap().state,
+            preview::LoadState::Loading
+        ));
+        assert!(!app.busy());
+        let copy_tx = fake_copy(&mut app, id);
+        copy_tx.send(copy_done(output.bytes.clone())).unwrap();
+        app.drain_copy();
+        let mut target = cpui::Offscreen::new(860.0, 680.0, 1.0).unwrap();
+        let mut theme = cpui::Theme::light();
+        theme.motion = 0.0;
+        let mut ctx = cpui::Context::new(theme);
+        ctx.input.push_key(Key::Escape);
+        let frame = ctx.frame(&mut target, &mut app);
+        assert!(frame.clipboard_image.is_none());
+        assert!(!app.preview.is_open());
+        assert!(ctx.frame(&mut target, &mut app).clipboard_image.is_none());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -4391,6 +5993,7 @@ mod tests {
             total: 1,
             remaining: 1,
             destination: "test".to_owned(),
+            indices: vec![0],
         };
         tx.send(ExportDone {
             index: 0,
@@ -4588,6 +6191,7 @@ mod tests {
             total: 1,
             remaining: 1,
             destination: "test".to_owned(),
+            indices: vec![0],
         };
         assert!(!app.apply_frame_draft());
         assert!(app.frame_draft.is_some() && !app.frame_enabled);
