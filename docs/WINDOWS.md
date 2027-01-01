@@ -1,15 +1,15 @@
-# AnyPic 0.8.0 · Windows x64 开发版
+# AnyPic 0.9.0 · Windows x64 开发版
 
 这是 Rust + CPUI 原生桌面版，Windows 分发形式为 **x64 便携 ZIP**，不是安装器或正式 GitHub Release。目标平台为 Windows 10 / 11 x64；GitHub CI 使用 Windows Server 2025 runner，不能代替两个客户端系统的全部真机验收。
 
-**0.8.0 是开发分支构建，不是正式 Release。** 本期按用户要求提交推送，触发现有 Windows 原生 CI 和便携 ZIP 打包；只有对应提交的运行实际成功并上传附件后才能下载。以下名称以该提交的产物为准，不能用 0.7.0 的历史构建与启动冒烟替代本期验证；本期范围和本机检查见 [0.8.0 开发说明](releases/0.8.0.md)。
+**0.9.0 是开发版，不是正式 Release。** 本次按用户明确要求提交推送开发分支，触发现有 Windows 原生 CI 和便携 ZIP 构建；实际结果与附件以对应提交的 Actions 运行记录为准。下面是该运行成功后的下载步骤，不能将 0.8.0 / 0.7.0 历史包或启动冒烟当作本期验证；范围和本机检查见 [0.9.0 开发说明](releases/0.9.0.md)。
 
 ## 下载与运行
 
-1. 在 GitHub Actions 找到包含 0.8.0 代码的所需提交及其 **Windows CI**，确认实际构建成功；没有对应成功记录时，不要把旧版包当作 0.8.0。
-2. 下载 **Artifacts → `AnyPic-0.8.0-Windows-x86_64`**。GitHub 可能要求登录，产物保留 30 天。
+1. 在 GitHub Actions 找到包含 0.9.0 代码的所需提交及其 **Windows CI**，确认实际构建成功；没有对应成功记录时，不要把旧版包当作 0.9.0。
+2. 下载 **Artifacts → `AnyPic-0.9.0-Windows-x86_64`**。GitHub 可能要求登录，产物保留 30 天。
 3. 解压 GitHub 的附件 ZIP，得到：
-   - `AnyPic-0.8.0-Windows-x86_64.zip`：应用便携包；
+   - `AnyPic-0.9.0-Windows-x86_64.zip`：应用便携包；
    - `SHA256SUMS-Windows-x86_64.txt`：便携包的 SHA-256；
    - `BUILD-INFO-Windows-x86_64.txt`：源提交、工具链、架构、签名及实际启动冒烟状态。
 4. 核对内层便携包的校验和，然后将它解压到一个**新的目录**。不要覆盖唯一的旧版或回退副本。
@@ -18,11 +18,11 @@
 附件目录中可用 PowerShell 检查（以下检查 / 解压命令不要求 PowerShell 7）：
 
 ```powershell
-$zip = '.\AnyPic-0.8.0-Windows-x86_64.zip'
+$zip = '.\AnyPic-0.9.0-Windows-x86_64.zip'
 $expected = ((Get-Content -LiteralPath '.\SHA256SUMS-Windows-x86_64.txt' -TotalCount 1) -split '\s+')[0]
 $actual = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash
 if ($actual -ne $expected) { throw 'SHA-256 校验失败，停止运行' }
-Expand-Archive -LiteralPath $zip -DestinationPath '.\AnyPic-0.8.0-Windows-x86_64'
+Expand-Archive -LiteralPath $zip -DestinationPath '.\AnyPic-0.9.0-Windows-x86_64'
 ```
 
 运行应用不需要 Rust、PowerShell 7 或 WebView2。构建使用静态 CRT，打包检查会拒绝额外 VC runtime DLL 依赖；Windows 系统 DLL 仍由操作系统提供。
@@ -32,7 +32,7 @@ Expand-Archive -LiteralPath $zip -DestinationPath '.\AnyPic-0.8.0-Windows-x86_64
 ## 使用与文件位置
 
 - 截图：点击「截图」或按 **Ctrl+Alt+S**；隐藏主窗口后，冻结主显示器画面并框选，Esc / 右键取消。Windows 使用原生 GDI，不调用 macOS 的截图程序或 PowerShell 截屏。
-- 粘贴图片：**Ctrl+V**；原始 PNG 落盘并入队。剪贴板文件引用不在范围内。
+- 粘贴图片：焦点不在文本输入框时按 **Ctrl+V**，原始 PNG 落盘并入队。搜索中的文本粘贴 / Ctrl+A 只操作文本；同帧 Tab / 指针切换或移出后恢复搜索焦点时不抢读图像，也不自动重放图片粘贴，焦点稳定后可重新按粘贴。剪贴板文件引用不在范围内。
 - 原始截图 / 粘贴文件：系统 **Pictures 已知文件夹 / `AnyPic`**，尊重 OneDrive / 用户重定向，不要求 `HOME`。默认通常是 `%USERPROFILE%\Pictures\AnyPic`，重定向后可能不同。
 - 文件名：`shot-YYYYMMDD-HHMMSS.png` / `paste-YYYYMMDD-HHMMSS.png`，使用本地时间；同秒保存自动编号，不覆盖旧图。
 - 配置：`%APPDATA%\AnyPic\settings.json`。记住压缩、导出、美化参数及两个截图开关；队列和未导出的内存结果不跨重启恢复。
@@ -42,6 +42,15 @@ Expand-Archive -LiteralPath $zip -DestinationPath '.\AnyPic-0.8.0-Windows-x86_64
 - 预览期间已有压缩 / 导出可继续，但添加、粘贴、选择器返回、参数修改和截图热键被模态阻挡。打开 / 关闭 / 切图作废未提交复制，旧 worker 收尾后可以重新复制；已接受的导出继续完成。
 - 预览只支持 JPEG / PNG，拒绝 APNG；输入 64 MiB、单边 16,384 px、显式原生 + RGBA 工作缓冲 256 MiB，保留 RGBA 缓存两张且合计 128 MiB。这些不是进程 RSS 上限；过大时提示错误，不丢弃已有成品。
 - 仅 JPEG / PNG，透明源请求 JPG 仍回退 PNG；不保证目标体积必定达标。只支持主显示器截图，没有多屏选择、托盘、文件关联、自动更新或单实例保护。
+
+## 多选、筛选与批量操作
+
+- 原生行级复选框可用 Tab / Space，缩略图独立打开预览；「全选可见」选择全部搜索 / 筛选匹配项，不限于屏幕里那几行。
+- 搜索文件名并使用全部 / 待处理 / 已完成 / 压缩失败 / 导出失败筛选；导出失败仍是成功成品。手动更改查询 / 筛选清选择，后台完成则保留选择并显示隐藏数量。
+- 压缩所选处理 Pending / Failed；重试所选只处理压缩 Failed；导出所选处理全部 Done，包含已导出或导出失败项，不重新压缩。按钮给出可处理数，提示记录成功 / 失败 / 跳过。
+- 任务点击时冻结选择，之后改变筛选 / 选择不改已提交任务；未选结果、原文件和导出状态不变。忙时可查找 / 勾选，但不能开始处理或修改队列结构。
+- 移出所选需确认数量和少量文件名；只移出队列，不删除原图、截图 / 粘贴文件或导出文件。取消 / Esc / 遮罩保留队列与选择，首帧和淡出不能泄漏底层输入。
+- 预览仍按完整队列切图；底部原有全队列按钮不受筛选限制。选择 / 查询 / 筛选不保存，参数变化仍使全队列结果失效但保留有效选择。
 
 ## Windows 本地构建
 
@@ -69,7 +78,7 @@ cargo +1.101.0 build --release --locked --target x86_64-pc-windows-msvc
 
 ## 验证边界
 
-本期 macOS 本机 219 项测试、严格 Clippy 和 release 通过；Windows MSVC target 的普通 / 静态 CRT `cargo check` 与严格 Clippy 通过。**这些 Windows 检查均在 Mac 上执行，不是原生 Windows 测试、链接 exe 或运行。** 本期提交推送触发现有远程 CI，下面描述的是工作流的验证范围；实际结果必须查看对应提交。
+本期 macOS 本机 **254 项测试**、严格 Clippy 和 release 通过；Windows MSVC target 的普通 / 静态 CRT `cargo check` 与严格 Clippy 通过。**这些 Windows 检查均在 Mac 上执行，不是原生 Windows 测试、链接 exe 或运行。** 本机验证后按用户要求提交推送，触发 0.9.0 远程 CI；下面描述该工作流的验证范围，实际原生测试、打包和启动冒烟结果必须查看对应提交的运行记录。
 
 - 原生 Windows CI 执行锁定依赖的回归测试、严格 Clippy、release 构建和 ZIP 验证，不是只在 Mac 上跨编译。
 - CI 在输入桌面可用时启动**解压后的 exe**，传入自造 PNG，隔离 APPDATA 并关闭截图热键 / 自动复制，检查窗口创建、响应及正常关闭。无可用桌面时明确记录 `SKIPPED`；包的构建信息给出实际状态，不把跳过算成 GUI 通过。

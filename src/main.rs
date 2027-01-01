@@ -1,4 +1,4 @@
-//! AnyPic v2 (M7): screenshot compression, card styling and lightweight result preview.
+//! AnyPic v2 (M8): screenshot compression, result preview and selected batch operations.
 //!
 //! - Queue: add via the file dialog, by dropping files / folders onto the window, by pasting an
 //!   image from the clipboard (⌘V), or by taking a screenshot (「截图」 button or the global hot
@@ -43,6 +43,7 @@ mod paths;
 mod prefs;
 mod preview;
 mod queue;
+mod queue_view;
 mod selection;
 mod ssim;
 mod thumb;
@@ -67,6 +68,7 @@ const ADD_DIALOG: &str = "anypic-add-images";
 const EXPORT_DIR_DIALOG: &str = "anypic-export-folder";
 const FRAME_DIALOG: &str = "anypic-card-settings";
 const PREVIEW_DIALOG: &str = "anypic-image-preview";
+const REMOVE_DIALOG: &str = "anypic-remove-selected";
 /// Bundle identifier (`Info.plist` CFBundleIdentifier); the system also knows global shortcuts
 /// by it.
 const APP_ID: &str = "com.anypic.desktop";
@@ -145,24 +147,46 @@ const TARGET_OPTIONS: &[(TargetChoice, &str)] = &[
 /// A normal batch preserves M4's unfinished-item behavior; explicit retries never include pending
 /// rows. Both paths share the same worker and result channel.
 #[derive(Clone, Copy)]
-enum CompressScope {
+enum CompressScope<'a> {
     Unfinished,
     Failed,
     FailedItem(u64),
+    Selected(&'a [u64]),
+    FailedSelected(&'a [u64]),
 }
 
 #[derive(Clone, Copy)]
-enum ExportScope {
+enum ExportScope<'a> {
     All,
     Item(u64),
+    Selected(&'a [u64]),
 }
 
 #[derive(Clone, Copy)]
 enum RowAction {
+    Select(u64, bool),
     Preview(u64),
     Copy(u64),
     Retry(u64),
     Remove(u64),
+}
+
+#[derive(Clone, Copy)]
+enum BatchAction {
+    Compress,
+    Retry,
+    Export,
+    Remove,
+}
+
+struct RemoveDraft {
+    entries: Vec<(u64, String)>,
+}
+
+#[derive(Clone, Copy)]
+enum RemoveAction {
+    Confirm,
+    Cancel,
 }
 
 #[derive(Debug)]
@@ -328,6 +352,10 @@ enum Stage {
         rx: Receiver<JobDone>,
         total: usize,
         remaining: usize,
+        /// Original indices, never filtered-view positions; structure is locked while busy.
+        indices: Vec<usize>,
+        /// Selection size frozen at submission; None for existing all / single-item actions.
+        selected: Option<usize>,
     },
     Done,
     Exporting {
@@ -337,6 +365,7 @@ enum Stage {
         destination: String,
         /// Original queue indices submitted by this operation, protected by the busy lock.
         indices: Vec<usize>,
+        selected: Option<usize>,
     },
     Exported,
 }
@@ -413,8 +442,42 @@ enum PreviewAction {
     Close,
 }
 
+fn selection_suffix(selected: Option<usize>, submitted: usize) -> String {
+    selected.map_or_else(String::new, |selected| {
+        format!(
+            " · 本次已选 {selected} 张，跳过 {} 张",
+            selected.saturating_sub(submitted)
+        )
+    })
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static PASTE_IMAGE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Keep keyboard-paste routing tests away from the host clipboard even if routing regresses.
+fn clipboard_image_for_paste(ui: &Ui<'_>) -> Option<ClipboardImage> {
+    #[cfg(not(test))]
+    {
+        ui.clipboard_image()
+    }
+    #[cfg(test)]
+    {
+        let _ = ui;
+        PASTE_IMAGE_READS.with(|reads| reads.set(reads.get() + 1));
+        None
+    }
+}
+
 struct AnyPicApp {
     items: Vec<Item>,
+    queue_view: queue_view::View,
+    remove_draft: Option<RemoveDraft>,
+    remove_open_pending: bool,
+    remove_open_frame: Option<Duration>,
+    remove_close_pending: bool,
+    focus_search_pending: bool,
     // Settings controls' backing state uses stable semantic values.
     format: OutputFormat,
     resize_edge: u32,
@@ -480,6 +543,8 @@ struct AnyPicApp {
     pending_copy: Option<PendingCopy>,
     /// A frame can contain multiple UI passes; an input-bearing frame stays blocked in all of them.
     copy_frame: Option<CopyFrame>,
+    /// Focus-changing input may be replayed to an editor only in a later UI pass.
+    paste_transition_frame: Option<Duration>,
     /// Next item id (see [`Item::id`]).
     next_id: u64,
     /// Bumped by `clear_queue`: thumbnail jobs from before are then skipped undecoded.
@@ -501,6 +566,12 @@ impl AnyPicApp {
         let shot_shortcut = Shortcut::parse(SHOT_SHORTCUT_TEXT).expect("valid default shortcut");
         Self {
             items: Vec::new(),
+            queue_view: queue_view::View::default(),
+            remove_draft: None,
+            remove_open_pending: false,
+            remove_open_frame: None,
+            remove_close_pending: false,
+            focus_search_pending: false,
             format: initial.format,
             resize_edge: 0,
             target_kib: 0,
@@ -541,6 +612,7 @@ impl AnyPicApp {
             copy_intent: 0,
             pending_copy: None,
             copy_frame: None,
+            paste_transition_frame: None,
             next_id: 1,
             thumb_epoch: Arc::new(AtomicU64::new(0)),
             thumb_queue: Vec::new(),
@@ -908,7 +980,7 @@ impl AnyPicApp {
     fn paste_from_clipboard(&mut self, ui: &Ui<'_>) {
         // The clipboard is read only on the user's paste action, as CPUI asks: reading it every
         // frame is slow and can prompt on other platforms.
-        let Some(image) = ui.clipboard_image() else {
+        let Some(image) = clipboard_image_for_paste(ui) else {
             self.notice = Some(Notice::Info("剪贴板里没有图片".to_owned()));
             return;
         };
@@ -1468,6 +1540,8 @@ impl AnyPicApp {
         self.close_preview();
         self.preview.close();
         self.items.clear();
+        self.queue_view.clear_selection();
+        self.close_remove_confirmation();
         // Queued and in-flight thumbnail decodes belong to rows that are gone now.
         self.thumb_queue.clear();
         self.thumb_epoch.fetch_add(1, Ordering::Relaxed);
@@ -1502,6 +1576,13 @@ impl AnyPicApp {
         }
         self.preview.forget(id);
         let item = self.items.remove(index);
+        self.queue_view.set_selected(id, false);
+        if let Some(draft) = &mut self.remove_draft {
+            draft.entries.retain(|(entry_id, _)| *entry_id != id);
+            if draft.entries.is_empty() {
+                self.close_remove_confirmation();
+            }
+        }
         self.thumb_queue.retain(|(job_id, _)| *job_id != id);
         // In-flight thumbnails use IDs, so they can finish safely without cancelling other rows.
         self.reconcile_queue_stage();
@@ -1529,8 +1610,15 @@ impl AnyPicApp {
         self.start_compress_scope(CompressScope::Unfinished, waker);
     }
 
-    fn start_compress_scope(&mut self, scope: CompressScope, waker: Waker) -> bool {
-        if self.busy() || !matches!(self.shot, ShotPhase::Idle) {
+    fn start_compress_scope(&mut self, scope: CompressScope<'_>, waker: Waker) -> bool {
+        let selected = match scope {
+            CompressScope::Selected(ids) | CompressScope::FailedSelected(ids) => Some(ids.len()),
+            _ => None,
+        };
+        if self.busy()
+            || !matches!(self.shot, ShotPhase::Idle)
+            || (selected.is_some() && self.modal_active())
+        {
             return false;
         }
         let jobs: Vec<(usize, PathBuf)> = self
@@ -1545,10 +1633,22 @@ impl AnyPicApp {
                 CompressScope::FailedItem(id) => {
                     item.id == id && matches!(item.status, Status::Failed(_))
                 }
+                CompressScope::Selected(ids) => {
+                    ids.contains(&item.id)
+                        && matches!(item.status, Status::Pending | Status::Failed(_))
+                }
+                CompressScope::FailedSelected(ids) => {
+                    ids.contains(&item.id) && matches!(item.status, Status::Failed(_))
+                }
             })
             .map(|(index, item)| (index, item.path.clone()))
             .collect();
         if jobs.is_empty() {
+            if let Some(selected) = selected {
+                self.notice = Some(Notice::Info(format!(
+                    "已选 {selected} 张 · 本次可处理 0 张，跳过 {selected} 张"
+                )));
+            }
             return false;
         }
         for (index, _) in &jobs {
@@ -1557,6 +1657,7 @@ impl AnyPicApp {
         }
         let settings = self.settings();
         let total = jobs.len();
+        let indices = jobs.iter().map(|(index, _)| *index).collect();
         let (tx, rx) = mpsc::channel::<JobDone>();
         std::thread::spawn(move || {
             for (index, path) in jobs {
@@ -1571,6 +1672,8 @@ impl AnyPicApp {
             rx,
             total,
             remaining: total,
+            indices,
+            selected,
         };
         self.notice = None;
         true
@@ -1580,8 +1683,16 @@ impl AnyPicApp {
         self.start_export_scope(ExportScope::All, waker);
     }
 
-    fn start_export_scope(&mut self, scope: ExportScope, waker: Waker) -> bool {
-        if self.busy() || !self.can_export() {
+    fn start_export_scope(&mut self, scope: ExportScope<'_>, waker: Waker) -> bool {
+        let selected = match scope {
+            ExportScope::Selected(ids) => Some(ids.len()),
+            _ => None,
+        };
+        if self.busy()
+            || !self.can_export()
+            || (selected.is_some()
+                && (self.modal_active() || !matches!(self.shot, ShotPhase::Idle)))
+        {
             return false;
         }
         let destination = match self.dest_kind {
@@ -1594,7 +1705,12 @@ impl AnyPicApp {
         let mut jobs: Vec<(usize, PathBuf, String, Arc<Output>)> = Vec::new();
         // Enumerate before filtering: replies retain the original vector index, not a view index.
         for (index, item) in self.items.iter().enumerate() {
-            if matches!(scope, ExportScope::Item(id) if item.id != id) {
+            let included = match scope {
+                ExportScope::All => true,
+                ExportScope::Item(id) => item.id == id,
+                ExportScope::Selected(ids) => ids.contains(&item.id),
+            };
+            if !included {
                 continue;
             }
             let Status::Done(output) = &item.status else {
@@ -1612,6 +1728,11 @@ impl AnyPicApp {
             jobs.push((index, dir, file_name, Arc::clone(output)));
         }
         if jobs.is_empty() {
+            if let Some(selected) = selected {
+                self.notice = Some(Notice::Info(format!(
+                    "已选 {selected} 张 · 本次可处理 0 张，跳过 {selected} 张"
+                )));
+            }
             return false;
         }
         let indices: Vec<usize> = jobs.iter().map(|(index, ..)| *index).collect();
@@ -1636,6 +1757,7 @@ impl AnyPicApp {
             remaining: total,
             destination,
             indices,
+            selected,
         };
         self.notice = None;
         true
@@ -1649,21 +1771,27 @@ impl AnyPicApp {
                 rx,
                 total,
                 mut remaining,
+                indices,
+                selected,
             } => {
                 let mut disconnected = false;
                 loop {
                     match rx.try_recv() {
                         Ok(done) => {
-                            remaining = remaining.saturating_sub(1);
-                            match done.result {
-                                Ok(output) => {
-                                    self.items[done.index].status = Status::Done(Arc::new(output))
-                                }
-                                Err(error) => {
-                                    self.items[done.index].status =
-                                        Status::Failed(error.to_string())
-                                }
+                            if !indices.contains(&done.index) {
+                                continue;
                             }
+                            let Some(item) = self.items.get_mut(done.index) else {
+                                continue;
+                            };
+                            if !matches!(item.status, Status::Working) {
+                                continue;
+                            }
+                            remaining = remaining.saturating_sub(1);
+                            item.status = match done.result {
+                                Ok(output) => Status::Done(Arc::new(output)),
+                                Err(error) => Status::Failed(error.to_string()),
+                            };
                             if remaining == 0 {
                                 break;
                             }
@@ -1676,24 +1804,42 @@ impl AnyPicApp {
                     }
                 }
                 if disconnected && remaining > 0 {
-                    for item in &mut self.items {
-                        if matches!(item.status, Status::Working) {
+                    for &index in &indices {
+                        if let Some(item) = self.items.get_mut(index)
+                            && matches!(item.status, Status::Working)
+                        {
                             item.status = Status::Failed("压缩线程意外退出".to_owned());
                         }
                     }
                     remaining = 0;
                 }
-                self.stage = if remaining == 0 {
-                    Stage::Idle
+                if remaining == 0 {
+                    self.stage = Stage::Idle;
+                    self.reconcile_queue_stage();
+                    if selected.is_some() {
+                        let (mut ok, mut failed) = (0, 0);
+                        for &index in &indices {
+                            match self.items[index].status {
+                                Status::Done(_) => ok += 1,
+                                Status::Failed(_) => failed += 1,
+                                _ => {}
+                            }
+                        }
+                        let suffix = selection_suffix(selected, total);
+                        self.notice = Some(if failed == 0 {
+                            Notice::Info(format!("已压缩 {ok} 张{suffix}"))
+                        } else {
+                            Notice::Warn(format!("已压缩 {ok} 张，{failed} 张失败{suffix}"))
+                        });
+                    }
                 } else {
-                    Stage::Compressing {
+                    self.stage = Stage::Compressing {
                         rx,
                         total,
                         remaining,
-                    }
-                };
-                if remaining == 0 {
-                    self.reconcile_queue_stage();
+                        indices,
+                        selected,
+                    };
                 }
             }
             Stage::Exporting {
@@ -1702,18 +1848,23 @@ impl AnyPicApp {
                 mut remaining,
                 destination,
                 indices,
+                selected,
             } => {
                 let mut disconnected = false;
                 loop {
                     match rx.try_recv() {
                         Ok(done) => {
-                            if !indices.contains(&done.index)
-                                || !matches!(self.items[done.index].exported, Exported::No)
-                            {
+                            if !indices.contains(&done.index) {
+                                continue;
+                            }
+                            let Some(item) = self.items.get_mut(done.index) else {
+                                continue;
+                            };
+                            if !matches!(item.exported, Exported::No) {
                                 continue;
                             }
                             remaining = remaining.saturating_sub(1);
-                            self.items[done.index].exported = match done.result {
+                            item.exported = match done.result {
                                 Ok(path) => Exported::Yes(path),
                                 Err(error) => Exported::Failed(error),
                             };
@@ -1749,10 +1900,13 @@ impl AnyPicApp {
                             Exported::No => {}
                         }
                     }
+                    let suffix = selection_suffix(selected, total);
                     self.notice = Some(if failed == 0 {
-                        Notice::Info(format!("已导出 {ok} 张 → {destination}"))
+                        Notice::Info(format!("已导出 {ok} 张{suffix} → {destination}"))
                     } else {
-                        Notice::Warn(format!("已导出 {ok} 张，{failed} 张失败 → {destination}"))
+                        Notice::Warn(format!(
+                            "已导出 {ok} 张，{failed} 张失败{suffix} → {destination}"
+                        ))
                     });
                 } else {
                     self.stage = Stage::Exporting {
@@ -1761,6 +1915,7 @@ impl AnyPicApp {
                         remaining,
                         destination,
                         indices,
+                        selected,
                     };
                 }
             }
@@ -2048,12 +2203,17 @@ impl AnyPicApp {
     }
 
     fn modal_active(&self) -> bool {
-        self.frame_draft.is_some() || self.preview.is_open() || self.modal_visible
+        self.frame_draft.is_some()
+            || self.preview.is_open()
+            || self.remove_draft.is_some()
+            || self.modal_visible
     }
 
     fn modal_capture_warning(&self) -> String {
         if self.frame_draft.is_some() {
             "请先应用或取消美化设置，再截图。".to_owned()
+        } else if self.remove_draft.is_some() {
+            "请先确认或取消移出所选，再截图。".to_owned()
         } else {
             "请先关闭预览或美化设置，再截图。".to_owned()
         }
@@ -2515,13 +2675,329 @@ impl AnyPicApp {
         });
     }
 
+    fn queue_facts(&self) -> impl Iterator<Item = queue_view::Facts<'_>> {
+        self.items.iter().map(|item| queue_view::Facts {
+            id: item.id,
+            name: &item.name,
+            kind: match item.status {
+                Status::Pending => queue_view::Kind::Pending,
+                Status::Working => queue_view::Kind::Working,
+                Status::Done(_) => queue_view::Kind::Done,
+                Status::Failed(_) => queue_view::Kind::Failed,
+            },
+            export_failed: matches!(item.exported, Exported::Failed(_)),
+        })
+    }
+
+    fn open_remove_confirmation(&mut self) -> bool {
+        if self.busy() || self.modal_active() || !matches!(self.shot, ShotPhase::Idle) {
+            return false;
+        }
+        let entries: Vec<_> = self
+            .items
+            .iter()
+            .filter(|item| self.queue_view.is_selected(item.id))
+            .map(|item| (item.id, item.name.clone()))
+            .collect();
+        if entries.is_empty() {
+            return false;
+        }
+        self.remove_draft = Some(RemoveDraft { entries });
+        self.remove_open_pending = true;
+        true
+    }
+
+    fn close_remove_confirmation(&mut self) {
+        if self.remove_draft.take().is_some() || self.remove_open_pending {
+            self.remove_open_pending = false;
+            self.remove_close_pending = true;
+        }
+    }
+
+    fn confirm_remove(&mut self) -> bool {
+        if self.busy() || !matches!(self.shot, ShotPhase::Idle) {
+            return false;
+        }
+        let Some(draft) = self.remove_draft.take() else {
+            return false;
+        };
+        self.remove_open_pending = false;
+        self.remove_close_pending = true;
+        self.focus_search_pending = true;
+        let total = draft.entries.len();
+        let mut removed = 0;
+        for (id, _) in draft.entries {
+            removed += usize::from(self.remove_item(id));
+        }
+        self.notice = Some(Notice::Info(format!(
+            "已移出队列 {removed} 张 · 跳过 {} 张（文件未删除）",
+            total - removed
+        )));
+        removed > 0
+    }
+
+    fn remove_dialog_ui(&mut self, ui: &mut Ui<'_>) -> bool {
+        let opening = std::mem::take(&mut self.remove_open_pending);
+        if opening {
+            self.remove_open_frame = Some(ui.elapsed());
+            ui.open_dialog(REMOVE_DIALOG);
+            ui.request_repaint();
+        }
+        if std::mem::take(&mut self.remove_close_pending) {
+            ui.close_dialog(REMOVE_DIALOG);
+        }
+        let active = self.remove_draft.is_some() && ui.is_dialog_open(REMOVE_DIALOG);
+        let can_confirm = active && self.remove_open_frame != Some(ui.elapsed()) && !self.busy();
+        let mut handled = false;
+        let result = ui
+            .dialog(REMOVE_DIALOG)
+            .title("移出所选图片？")
+            .children(|ui| {
+                handled = true;
+                let mut action = None;
+                ui.column().w_fill().gap(10).children(|ui| {
+                    if let Some(draft) = &self.remove_draft {
+                        ui.text(format!("从队列移出 {} 张图片", draft.entries.len()))
+                            .font_medium();
+                        for (_, name) in draft.entries.iter().take(3) {
+                            ui.text(name).text_sm().w_fill().truncate().tooltip(name);
+                        }
+                        if draft.entries.len() > 3 {
+                            ui.text(format!("…另 {} 张", draft.entries.len() - 3))
+                                .text_sm()
+                                .muted();
+                        }
+                    }
+                    ui.text("只移出队列，不删除原图、截图 / 粘贴文件或已导出的文件。")
+                        .text_sm()
+                        .w_fill();
+                    ui.row().w_fill().gap(8).justify_end().children(|ui| {
+                        let cancel = ui.key("remove-cancel", |ui| {
+                            ui.button("取消").outline().disabled(!active).response()
+                        });
+                        ui.focus_on_open(&cancel);
+                        if cancel.clicked() {
+                            action = Some(RemoveAction::Cancel);
+                        }
+                        if ui.key("remove-confirm", |ui| {
+                            ui.button("确认移出")
+                                .primary()
+                                .disabled(!can_confirm)
+                                .clicked()
+                        }) {
+                            action = Some(RemoveAction::Confirm);
+                        }
+                    });
+                });
+                action
+            });
+        // Dismissal wins over actions; faded child trees may render but must never mutate state.
+        if ui.dialog_dismissed(REMOVE_DIALOG) {
+            self.close_remove_confirmation();
+        } else if let Some(action) = result.flatten()
+            && active
+        {
+            match action {
+                RemoveAction::Confirm if can_confirm => {
+                    self.confirm_remove();
+                }
+                RemoveAction::Cancel => self.close_remove_confirmation(),
+                _ => {}
+            }
+            if self.remove_draft.is_none() {
+                ui.close_dialog(REMOVE_DIALOG);
+                self.remove_close_pending = false;
+            }
+            ui.request_repaint();
+        }
+        handled
+    }
+
+    /// Declare the editable input before checking the unclaimed application paste shortcut.
+    fn queue_controls_ui(&mut self, ui: &mut Ui<'_>, compact: bool, modal_blocked: bool) -> bool {
+        self.queue_view
+            .retain_ids(self.items.iter().map(|item| item.id));
+        let mut pasted = false;
+        let blocked = modal_blocked || self.modal_active();
+        ui.column()
+            .w_fill()
+            .gap(6)
+            .disabled(blocked)
+            .children(|ui| {
+                ui.row().w_fill().gap(8).items_center().children(|ui| {
+                    let mut query = self.queue_view.query().to_owned();
+                    let response = ui.key("queue-search", |ui| {
+                        ui.text_input(&mut query)
+                            .placeholder("搜索文件名")
+                            .aria_label("搜索队列文件名")
+                            .w_fill()
+                            .response()
+                    });
+                    pasted = response.pasted();
+                    self.queue_view.set_query(query);
+                    if self.focus_search_pending && !blocked {
+                        ui.focus(&response);
+                        self.focus_search_pending = false;
+                    }
+                    let mut filter = self.queue_view.filter();
+                    let options =
+                        queue_view::Filter::ALL.map(|filter| (filter, filter.to_string()));
+                    ui.key("queue-filter", |ui| {
+                        ui.select(&mut filter, &options)
+                            .w(130)
+                            .aria_label("队列状态筛选");
+                    });
+                    self.queue_view.set_filter(filter);
+                    if ui.key("queue-reset-filter", |ui| {
+                        ui.button("清除")
+                            .ghost()
+                            .small()
+                            .aria_label("清除搜索和筛选")
+                            .disabled(
+                                self.queue_view.query().is_empty()
+                                    && filter == queue_view::Filter::All,
+                            )
+                            .clicked()
+                    }) {
+                        self.queue_view.set_query("");
+                        self.queue_view.set_filter(queue_view::Filter::All);
+                    }
+                    let counts = self.queue_view.counts(self.queue_facts());
+                    ui.text(format!("可见 {} / 共 {}", counts.visible, counts.total))
+                        .text_sm()
+                        .muted();
+                });
+                ui.row().w_fill().gap(6).items_center().children(|ui| {
+                    let visible = self.queue_view.visible_indices(self.queue_facts());
+                    let visible_ids: Vec<_> =
+                        visible.iter().map(|&index| self.items[index].id).collect();
+                    let (mut all, some) = self
+                        .queue_view
+                        .visible_selection(visible_ids.iter().copied());
+                    if ui.key("queue-select-visible", |ui| {
+                        ui.checkbox(&mut all, "全选可见")
+                            .aria_label("全选当前可见结果")
+                            .indeterminate(some)
+                            .disabled(visible_ids.is_empty())
+                            .changed()
+                    }) {
+                        self.queue_view.set_visible_selected(visible_ids, all);
+                    }
+                    let counts = self.queue_view.counts(self.queue_facts());
+                    let selected_text = if counts.hidden_selected == 0 {
+                        format!("已选 {}", counts.selected)
+                    } else {
+                        format!("已选 {} · 隐藏 {}", counts.selected, counts.hidden_selected)
+                    };
+                    ui.text(&selected_text)
+                        .text_sm()
+                        .muted()
+                        .w_fill()
+                        .truncate()
+                        .tooltip(&selected_text);
+                    if ui.key("queue-clear-selection", |ui| {
+                        ui.button("取消选择")
+                            .ghost()
+                            .small()
+                            .disabled(counts.selected == 0)
+                            .clicked()
+                    }) {
+                        self.queue_view.clear_selection();
+                    }
+                    let blocked =
+                        self.busy() || self.modal_active() || !matches!(self.shot, ShotPhase::Idle);
+                    let mut action = None;
+                    for (key, label, eligible, next) in [
+                        (
+                            "batch-compress",
+                            if compact { "压缩" } else { "压缩所选" },
+                            counts.compressible,
+                            BatchAction::Compress,
+                        ),
+                        (
+                            "batch-retry",
+                            if compact { "重试" } else { "重试所选" },
+                            counts.retryable,
+                            BatchAction::Retry,
+                        ),
+                        (
+                            "batch-export",
+                            if compact { "导出" } else { "导出所选" },
+                            counts.exportable,
+                            BatchAction::Export,
+                        ),
+                        (
+                            "batch-remove",
+                            if compact { "移出" } else { "移出所选" },
+                            counts.selected,
+                            BatchAction::Remove,
+                        ),
+                    ] {
+                        let tooltip = format!(
+                            "{label}：已选 {} 张，可处理 {eligible} 张，跳过 {} 张（含隐藏选择）",
+                            counts.selected,
+                            counts.selected.saturating_sub(eligible)
+                        );
+                        if ui.key(key, |ui| {
+                            ui.button(format!("{label} {eligible}"))
+                                .outline()
+                                .small()
+                                .disabled(
+                                    blocked
+                                        || eligible == 0
+                                        || (matches!(next, BatchAction::Export)
+                                            && !self.can_export()),
+                                )
+                                .tooltip(tooltip)
+                                .clicked()
+                        }) {
+                            action = Some(next);
+                        }
+                    }
+                    if let Some(action) = action {
+                        let ids = self.queue_view.selected_ids();
+                        match action {
+                            BatchAction::Compress => {
+                                self.start_compress_scope(
+                                    CompressScope::Selected(&ids),
+                                    ui.waker(),
+                                );
+                            }
+                            BatchAction::Retry => {
+                                self.start_compress_scope(
+                                    CompressScope::FailedSelected(&ids),
+                                    ui.waker(),
+                                );
+                            }
+                            BatchAction::Export => {
+                                self.start_export_scope(ExportScope::Selected(&ids), ui.waker());
+                            }
+                            BatchAction::Remove => {
+                                if self.open_remove_confirmation() {
+                                    self.modal_frame = Some(ui.elapsed());
+                                }
+                            }
+                        }
+                        ui.request_repaint();
+                    }
+                });
+            });
+        pasted
+    }
+
     fn main_ui(&mut self, ui: &mut Ui<'_>) {
         self.begin_copy_frame(ui);
+        // Pointer, Tab and restored search focus can settle after this pass. Never read an image
+        // during that transition; this guard survives all passes, even after pending focus clears.
+        if ui.input().pressed || ui.input().keys.contains(&Key::Tab) || self.focus_search_pending {
+            self.paste_transition_frame = Some(ui.elapsed());
+        }
         self.sync_preview();
         let busy = self.busy();
         if self.modal_active()
             || ui.is_dialog_open(PREVIEW_DIALOG)
             || ui.is_dialog_open(FRAME_DIALOG)
+            || ui.is_dialog_open(REMOVE_DIALOG)
         {
             self.modal_frame = Some(ui.elapsed());
         }
@@ -2538,25 +3014,12 @@ impl AnyPicApp {
                 self.notice = Some(Notice::Warn(self.modal_capture_warning()));
             }
         }
-        // ⌘V: paste the clipboard image into the queue.
-        if !modal_blocked && ui.shortcut_pressed(Shortcut::command('v')) {
-            if busy {
-                self.notice = Some(Notice::Warn(
-                    "正在压缩 / 导出，完成后再添加新的图片。".to_owned(),
-                ));
-            } else {
-                self.paste_from_clipboard(ui);
-            }
-        }
-        // Rows added by this frame's drops, dialog, paste or screenshot get their thumbnail job
-        // now: a frame does not run `App::update` after it, so waiting for the next update would
-        // leave the placeholder up until something else woke the app.
-        self.pump_thumbnails(ui.waker());
-
+        let (width, height) = ui.window_size();
+        let compact = width < 740.0 || height < 600.0;
         ui.column()
             .fill()
-            .p(20)
-            .gap(12)
+            .p(if compact { 14 } else { 20 })
+            .gap(if compact { 8 } else { 12 })
             .disabled(modal_blocked)
             .children(|ui| {
                 // Header: title on the left, screenshot + add buttons on the right.
@@ -2616,109 +3079,121 @@ impl AnyPicApp {
                 // Settings card.
                 let border = ui.theme().border;
                 ui.card().children(|ui| {
-                    ui.column().w_fill().gap(12).children(|ui| {
-                        ui.row().w_fill().gap(20).items_start().children(|ui| {
-                            ui.column().gap(6).children(|ui| {
-                                ui.text("输出格式").text_sm().muted();
-                                ui.select(&mut self.format, FORMAT_OPTIONS)
-                                    .w(150)
-                                    .disabled_options(&[OutputFormat::Webp])
-                                    .disabled(busy);
-                            });
-                            ui.column().gap(6).children(|ui| {
-                                ui.text("缩放").text_sm().muted();
-                                ui.select(&mut self.resize_edge, RESIZE_OPTIONS)
-                                    .w(140)
-                                    .disabled(busy);
-                            });
-                            ui.column().gap(6).children(|ui| {
-                                ui.text("目标体积").text_sm().muted();
-                                let before = self.target_choice;
-                                ui.select(&mut self.target_choice, TARGET_OPTIONS)
-                                    .w(130)
-                                    .disabled(busy);
-                                if before != self.target_choice {
-                                    self.select_target(self.target_choice);
-                                }
-                            });
-                        });
-
-                        if self.target_choice == TargetChoice::Custom {
-                            ui.row().w_fill().gap(8).items_center().children(|ui| {
-                                ui.text("自定义目标").text_sm().muted();
-                                let submitted = ui
-                                    .text_input(&mut self.custom_target_input)
-                                    .placeholder("正整数")
-                                    .w(110)
-                                    .disabled(busy)
-                                    .submitted();
-                                ui.text("KB").text_sm().muted();
-                                let apply =
-                                    ui.button("应用").outline().small().disabled(busy).clicked();
-                                if submitted || apply {
-                                    self.apply_custom_target();
-                                }
-                                let current = if self.target_kib == 0 {
-                                    "当前：关闭".to_owned()
-                                } else {
-                                    format!("当前：{} KB", self.target_kib)
-                                };
-                                ui.text(current)
-                                    .text_sm()
-                                    .muted()
-                                    .tooltip("应用或按 Enter 后生效；1 KB = 1024 字节");
-                            });
-                            if let Some(error) = &self.custom_target_error {
-                                let danger = ui.theme().danger;
-                                ui.text(error).text_sm().text_color(danger);
-                            }
-                        }
-
-                        ui.container(cpui::Style::default().w_fill().h(1).bg(border));
-
-                        ui.row()
-                            .w_fill()
-                            .gap(10)
-                            .items_center()
-                            .disabled(busy)
-                            .children(|ui| {
-                                ui.text("导出到").text_sm().muted();
-                                ui.segmented(&mut self.dest_kind).small().children(|group| {
-                                    group.item(DestKind::Beside, "原图旁（文件名加 -anypic）");
-                                    group.item(DestKind::Folder, "指定文件夹");
+                    ui.column()
+                        .w_fill()
+                        .gap(if compact { 8 } else { 12 })
+                        .children(|ui| {
+                            ui.row().w_fill().gap(20).items_start().children(|ui| {
+                                ui.column().gap(6).children(|ui| {
+                                    let hint = if self.frame_enabled {
+                                        frame_format_hint(self.format)
+                                    } else {
+                                        format_hint(self.format)
+                                    };
+                                    ui.text("输出格式").text_sm().muted().tooltip(hint);
+                                    ui.select(&mut self.format, FORMAT_OPTIONS)
+                                        .w(150)
+                                        .disabled_options(&[OutputFormat::Webp])
+                                        .disabled(busy);
                                 });
-                                if self.dest_kind == DestKind::Folder {
-                                    if ui
-                                        .button("选择文件夹…")
+                                ui.column().gap(6).children(|ui| {
+                                    ui.text("缩放").text_sm().muted();
+                                    ui.select(&mut self.resize_edge, RESIZE_OPTIONS)
+                                        .w(140)
+                                        .disabled(busy);
+                                });
+                                ui.column().gap(6).children(|ui| {
+                                    ui.text("目标体积").text_sm().muted();
+                                    let before = self.target_choice;
+                                    ui.select(&mut self.target_choice, TARGET_OPTIONS)
+                                        .w(130)
+                                        .disabled(busy);
+                                    if before != self.target_choice {
+                                        self.select_target(self.target_choice);
+                                    }
+                                });
+                            });
+
+                            if self.target_choice == TargetChoice::Custom {
+                                ui.row().w_fill().gap(8).items_center().children(|ui| {
+                                    ui.text("自定义目标").text_sm().muted();
+                                    let submitted = ui
+                                        .text_input(&mut self.custom_target_input)
+                                        .placeholder("正整数")
+                                        .w(110)
+                                        .disabled(busy)
+                                        .submitted();
+                                    ui.text("KB").text_sm().muted();
+                                    let apply = ui
+                                        .button("应用")
                                         .outline()
                                         .small()
                                         .disabled(busy)
-                                        .clicked()
-                                    {
-                                        let dialog =
-                                            FileDialog::open_folder().title("选择导出文件夹");
-                                        ui.show_file_dialog(EXPORT_DIR_DIALOG, dialog);
+                                        .clicked();
+                                    if submitted || apply {
+                                        self.apply_custom_target();
                                     }
-                                    match &self.dest_folder {
-                                        Some(dir) => {
-                                            ui.text(dir.display())
-                                                .text_sm()
-                                                .muted()
-                                                .truncate()
-                                                .tooltip(dir.display().to_string());
-                                        }
-                                        None => {
-                                            ui.text("尚未选择").text_sm().muted();
-                                        }
+                                    let current = if self.target_kib == 0 {
+                                        "当前：关闭".to_owned()
+                                    } else {
+                                        format!("当前：{} KB", self.target_kib)
                                     };
+                                    ui.text(current)
+                                        .text_sm()
+                                        .muted()
+                                        .tooltip("应用或按 Enter 后生效；1 KB = 1024 字节");
+                                });
+                                if let Some(error) = &self.custom_target_error {
+                                    let danger = ui.theme().danger;
+                                    ui.text(error).text_sm().text_color(danger);
                                 }
-                            });
+                            }
 
-                        ui.container(cpui::Style::default().w_fill().h(1).bg(border));
+                            ui.container(cpui::Style::default().w_fill().h(1).bg(border));
 
-                        // The two switches that are saved between runs (see `prefs`).
-                        ui.row().w_fill().gap(24).items_center().children(|ui| {
-                            ui.row().gap(8).items_center().children(|ui| {
+                            ui.row()
+                                .w_fill()
+                                .gap(10)
+                                .items_center()
+                                .disabled(busy)
+                                .children(|ui| {
+                                    ui.text("导出到").text_sm().muted();
+                                    ui.segmented(&mut self.dest_kind).small().children(|group| {
+                                        group.item(DestKind::Beside, "原图旁（文件名加 -anypic）");
+                                        group.item(DestKind::Folder, "指定文件夹");
+                                    });
+                                    if self.dest_kind == DestKind::Folder {
+                                        if ui
+                                            .button("选择文件夹…")
+                                            .outline()
+                                            .small()
+                                            .disabled(busy)
+                                            .clicked()
+                                        {
+                                            let dialog =
+                                                FileDialog::open_folder().title("选择导出文件夹");
+                                            ui.show_file_dialog(EXPORT_DIR_DIALOG, dialog);
+                                        }
+                                        match &self.dest_folder {
+                                            Some(dir) => {
+                                                ui.text(dir.display())
+                                                    .text_sm()
+                                                    .muted()
+                                                    .truncate()
+                                                    .tooltip(dir.display().to_string());
+                                            }
+                                            None => {
+                                                ui.text("尚未选择").text_sm().muted();
+                                            }
+                                        };
+                                    }
+                                });
+
+                            ui.container(cpui::Style::default().w_fill().h(1).bg(border));
+
+                            // The two switches that are saved between runs (see `prefs`).
+                            ui.row().w_fill().gap(24).items_center().children(|ui| {
+                                ui.row().gap(8).items_center().children(|ui| {
                             let shortcut = self.shot_shortcut;
                             let shortcut_tip = if self.shot_shortcut_enabled {
                                 format!(
@@ -2737,7 +3212,7 @@ impl AnyPicApp {
                                 self.shot_shortcut_switched(open_shot_shortcut, ui.waker());
                             }
                         });
-                            if ui
+                                if ui
                                 .switch(&mut self.shot_copy_to_clipboard, "截图后复制到剪贴板")
                                 .tooltip(
                                     "截图保存并加入队列后，把这张 PNG 放到系统剪贴板，可以直接粘贴",
@@ -2746,22 +3221,45 @@ impl AnyPicApp {
                             {
                                 self.save_prefs();
                             }
-                        });
+                            });
 
-                        let hint = if self.frame_enabled {
-                            frame_format_hint(self.format)
-                        } else {
-                            format_hint(self.format)
-                        };
-                        ui.text(hint).text_sm().muted();
-                    });
+                            let hint = if self.frame_enabled {
+                                frame_format_hint(self.format)
+                            } else {
+                                format_hint(self.format)
+                            };
+                            if !compact {
+                                ui.text(hint).text_sm().muted();
+                            }
+                        });
                 });
 
                 if self.settings() != self.last_settings {
                     self.on_settings_changed();
                 }
 
-                // Queue: empty drop zone, or the virtual list of rows.
+                let search_pasted = self.queue_controls_ui(ui, compact, modal_blocked);
+                // Inputs claim their text paste first, including focus changes within this frame.
+                if !modal_blocked
+                    && !self.modal_active()
+                    && !search_pasted
+                    && self.paste_transition_frame != Some(ui.elapsed())
+                    && ui.shortcut_pressed(Shortcut::command('v'))
+                {
+                    if self.busy() {
+                        self.notice = Some(Notice::Warn(
+                            "正在压缩 / 导出，完成后再添加新的图片。".to_owned(),
+                        ));
+                    } else {
+                        self.paste_from_clipboard(ui);
+                    }
+                }
+                // New rows still submit thumbnail work in the frame that added them.
+                self.pump_thumbnails(ui.waker());
+
+                // Filtering is an original-index view; workers and preview retain the full queue.
+                let visible = self.queue_view.visible_indices(self.queue_facts());
+                let busy = self.busy();
                 let hovering = ui.files_hovering();
                 if self.items.is_empty() {
                     ui.column()
@@ -2790,16 +3288,35 @@ impl AnyPicApp {
                         {
                             let items = &self.items;
                             let copying = self.copy_task.as_ref().map(|task| task.item_id);
-                            ui.list(items.len())
-                                .row_height(ROW_HEIGHT)
-                                .fill()
-                                .row_key(|index| items[index].id)
-                                .show(|ui, index| {
-                                    if let Some(action) = item_row(ui, &items[index], busy, copying)
-                                    {
-                                        actions.push(action);
-                                    }
-                                });
+                            if visible.is_empty() {
+                                ui.column()
+                                    .fill()
+                                    .items_center()
+                                    .justify_center()
+                                    .gap(6)
+                                    .children(|ui| {
+                                        ui.text("没有匹配图片").font_medium();
+                                        ui.text(
+                                            "调整文件名搜索或状态筛选；队列中的图片没有被移出。",
+                                        )
+                                        .text_sm()
+                                        .muted();
+                                    });
+                            } else {
+                                ui.list(visible.len())
+                                    .row_height(ROW_HEIGHT)
+                                    .fill()
+                                    .row_key(|view_index| items[visible[view_index]].id)
+                                    .show(|ui, view_index| {
+                                        let item = &items[visible[view_index]];
+                                        let selected = self.queue_view.is_selected(item.id);
+                                        if let Some(action) =
+                                            item_row(ui, item, selected, busy, copying)
+                                        {
+                                            actions.push(action);
+                                        }
+                                    });
+                            }
                         }
                         // Never mutate the virtual list while it is borrowing its rows. Actions
                         // carry stable IDs, and handlers re-check busy state and row existence.
@@ -2808,6 +3325,10 @@ impl AnyPicApp {
                                 break;
                             }
                             match action {
+                                RowAction::Select(id, selected) => {
+                                    self.queue_view.set_selected(id, selected);
+                                    ui.request_repaint();
+                                }
                                 RowAction::Preview(id) => {
                                     if self.open_preview(id) {
                                         self.modal_frame = Some(ui.elapsed());
@@ -2920,7 +3441,8 @@ impl AnyPicApp {
         let was_visible = self.modal_visible;
         let frame_visible = self.frame_dialog_ui(ui);
         let preview_visible = self.preview_dialog_ui(ui);
-        self.modal_visible = frame_visible || preview_visible;
+        let remove_visible = self.remove_dialog_ui(ui);
+        self.modal_visible = frame_visible || preview_visible || remove_visible;
         if self.modal_visible {
             self.modal_frame = Some(ui.elapsed());
         } else if was_visible {
@@ -3229,7 +3751,13 @@ fn item_detail(item: &Item) -> String {
     }
 }
 
-fn item_row(ui: &mut Ui<'_>, item: &Item, busy: bool, copying: Option<u64>) -> Option<RowAction> {
+fn item_row(
+    ui: &mut Ui<'_>,
+    item: &Item,
+    mut selected: bool,
+    busy: bool,
+    copying: Option<u64>,
+) -> Option<RowAction> {
     let danger = ui.theme().danger;
     let mut action = None;
     let detail = item_detail(item);
@@ -3259,6 +3787,13 @@ fn item_row(ui: &mut Ui<'_>, item: &Item, busy: bool, copying: Option<u64>) -> O
         .gap(12)
         .items_center()
         .children(|ui| {
+            if ui.key("select-item", |ui| {
+                ui.checkbox(&mut selected, "")
+                    .aria_label(format!("选择 {}", item.name))
+                    .changed()
+            }) {
+                action = Some(RowAction::Select(item.id, selected));
+            }
             let (_, thumbnail) = ui.key("preview-item", |ui| {
                 ui.column()
                     .size(thumb::WIDTH, thumb::HEIGHT)
@@ -4284,6 +4819,8 @@ mod tests {
             rx,
             total: 1,
             remaining: 1,
+            indices: vec![0],
+            selected: None,
         };
         assert!(!app.remove_item(id));
         app.clear_queue();
@@ -4298,6 +4835,7 @@ mod tests {
             remaining: 1,
             destination: "test".to_owned(),
             indices: vec![0],
+            selected: None,
         };
         assert!(!app.remove_item(id));
         app.clear_queue();
@@ -4634,8 +5172,16 @@ mod tests {
     }
 
     fn save_preview_qa_frame(name: &str, target: &cpui::Offscreen) {
+        save_offscreen_qa_frame("ANYPIC_M7_SNAPSHOTS", name, target);
+    }
+
+    fn save_queue_qa_frame(name: &str, target: &cpui::Offscreen) {
+        save_offscreen_qa_frame("ANYPIC_M8_SNAPSHOTS", name, target);
+    }
+
+    fn save_offscreen_qa_frame(env: &str, name: &str, target: &cpui::Offscreen) {
         use std::io::Write as _;
-        let Some(dir) = std::env::var_os("ANYPIC_M7_SNAPSHOTS") else {
+        let Some(dir) = std::env::var_os(env) else {
             return;
         };
         let snapshot = target.snapshot();
@@ -4658,6 +5204,1129 @@ mod tests {
             .open(PathBuf::from(dir).join(format!("{name}.png")))
             .unwrap();
         file.write_all(&bytes).unwrap();
+    }
+
+    fn batch_ui_fixture(tag: &str) -> (PathBuf, AnyPicApp, Arc<Output>) {
+        let (dir, mut app, output) = card_ui_fixture(tag);
+        for (name, kind) in [
+            ("alpha-shot.PNG", queue_view::Kind::Pending),
+            ("beta-broken.png", queue_view::Kind::Failed),
+            ("gamma-ready.png", queue_view::Kind::Done),
+            ("delta-pending.png", queue_view::Kind::Pending),
+            ("epsilon-broken.png", queue_view::Kind::Failed),
+        ] {
+            let path = dir.join(name);
+            write_png(&path, [30, 60, 90, 255]);
+            app.add_paths(&[path]);
+            let item = app.items.last_mut().unwrap();
+            item.status = match kind {
+                queue_view::Kind::Done => Status::Done(Arc::clone(&output)),
+                queue_view::Kind::Failed => {
+                    Status::Failed("previous compression failure".to_owned())
+                }
+                _ => Status::Pending,
+            };
+            item.thumb = Thumb::Ready(thumb::load(&item.path).unwrap());
+        }
+        app.items[3].exported = Exported::Failed("previous export failure".to_owned());
+        app.thumb_queue.clear();
+        (dir, app, output)
+    }
+
+    std::thread_local! {
+        static BATCH_CLOCK: std::cell::Cell<std::time::Instant> = std::cell::Cell::new(std::time::Instant::now());
+    }
+
+    fn batch_frame(
+        ctx: &mut cpui::Context,
+        target: &mut cpui::Offscreen,
+        app: &mut AnyPicApp,
+    ) -> cpui::FrameOutput {
+        let clock = BATCH_CLOCK.with(|clock| {
+            let next = clock.get().max(std::time::Instant::now()) + Duration::from_millis(17);
+            clock.set(next);
+            next
+        });
+        ctx.input.time = Some(clock);
+        ctx.frame(target, app)
+    }
+
+    fn batch_click_point(
+        ctx: &mut cpui::Context,
+        target: &mut cpui::Offscreen,
+        app: &mut AnyPicApp,
+        point: (f32, f32),
+    ) -> cpui::FrameOutput {
+        ctx.input.pointer = Some(point);
+        ctx.input.down = true;
+        ctx.input.pressed = true;
+        assert!(batch_frame(ctx, target, app).clipboard_image.is_none());
+        ctx.input.down = false;
+        ctx.input.released = true;
+        batch_frame(ctx, target, app)
+    }
+
+    fn batch_click(
+        ctx: &mut cpui::Context,
+        target: &mut cpui::Offscreen,
+        app: &mut AnyPicApp,
+        label: &str,
+    ) -> cpui::FrameOutput {
+        let point = labeled_control_center(ctx, label);
+        batch_click_point(ctx, target, app, point)
+    }
+
+    fn finish_batch_workers(app: &mut AnyPicApp) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while app.busy() {
+            app.drain_workers();
+            assert!(
+                std::time::Instant::now() < deadline,
+                "batch worker did not finish"
+            );
+            std::thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn batch_search_and_native_selection_keep_original_row_ids() {
+        let (dir, mut app, _) = batch_ui_fixture("batch-search-selection");
+        let ids: Vec<_> = app.items.iter().map(|item| item.id).collect();
+        let mut theme = cpui::Theme::light();
+        theme.motion = 0.0;
+        let mut ctx = cpui::Context::new(theme);
+        let mut target = cpui::Offscreen::new(860.0, 680.0, 1.0).unwrap();
+        batch_frame(&mut ctx, &mut target, &mut app);
+        batch_click(&mut ctx, &mut target, &mut app, "搜索队列文件名");
+        ctx.input.text = "ALPHA".to_owned();
+        batch_frame(&mut ctx, &mut target, &mut app);
+        assert_eq!(app.queue_view.visible_indices(app.queue_facts()), vec![1]);
+        batch_click(&mut ctx, &mut target, &mut app, "选择 alpha-shot.PNG");
+        assert_eq!(app.queue_view.selected_ids(), vec![ids[1]]);
+        assert!(
+            !app.preview.is_open(),
+            "checkbox must not open the thumbnail"
+        );
+        ctx.input.push_key(Key::Space);
+        batch_frame(&mut ctx, &mut target, &mut app);
+        assert!(app.queue_view.selected_ids().is_empty());
+        ctx.input.push_key(Key::Space);
+        batch_frame(&mut ctx, &mut target, &mut app);
+        assert_eq!(app.queue_view.selected_ids(), vec![ids[1]]);
+        batch_click(&mut ctx, &mut target, &mut app, "清除搜索和筛选");
+        assert!(app.queue_view.selected_ids().is_empty());
+        batch_click(&mut ctx, &mut target, &mut app, "全选当前可见结果");
+        assert_eq!(app.queue_view.selected_ids(), ids);
+        batch_frame(&mut ctx, &mut target, &mut app);
+        save_queue_qa_frame("queue-selected-light", &target);
+        batch_click(&mut ctx, &mut target, &mut app, "选择 source.png");
+        assert_eq!(
+            app.queue_view.visible_selection(ids.iter().copied()),
+            (false, true)
+        );
+        batch_click(&mut ctx, &mut target, &mut app, "取消选择");
+        assert!(app.queue_view.selected_ids().is_empty());
+        assert_eq!(
+            app.items.iter().map(|item| item.id).collect::<Vec<_>>(),
+            ids
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn batch_native_status_filter_and_zero_matches_preserve_the_queue() {
+        let (dir, mut app, _) = batch_ui_fixture("batch-filter-zero");
+        let mut theme = cpui::Theme::light();
+        theme.motion = 0.0;
+        let mut ctx = cpui::Context::new(theme);
+        let mut target = cpui::Offscreen::new(860.0, 680.0, 1.0).unwrap();
+        batch_frame(&mut ctx, &mut target, &mut app);
+        batch_click(&mut ctx, &mut target, &mut app, "选择 source.png");
+        batch_click(&mut ctx, &mut target, &mut app, "队列状态筛选");
+        batch_click(&mut ctx, &mut target, &mut app, "已完成");
+        assert_eq!(app.queue_view.filter(), queue_view::Filter::Done);
+        assert_eq!(
+            app.queue_view.visible_indices(app.queue_facts()),
+            vec![0, 3]
+        );
+        assert!(app.queue_view.selected_ids().is_empty());
+        batch_click(&mut ctx, &mut target, &mut app, "搜索队列文件名");
+        ctx.input.text = "not-in-the-queue".to_owned();
+        batch_frame(&mut ctx, &mut target, &mut app);
+        assert!(app.queue_view.visible_indices(app.queue_facts()).is_empty());
+        assert!(
+            ctx.accessibility()
+                .nodes
+                .iter()
+                .any(|(_, node)| node.value() == Some("没有匹配图片"))
+        );
+        batch_click(&mut ctx, &mut target, &mut app, "全选当前可见结果");
+        assert!(app.queue_view.selected_ids().is_empty());
+        assert_eq!(app.items.len(), 6);
+        assert!(matches!(app.items[1].status, Status::Pending));
+        save_queue_qa_frame("queue-zero-matches-light", &target);
+        batch_click(&mut ctx, &mut target, &mut app, "清除搜索和筛选");
+        assert_eq!(
+            app.queue_view.visible_indices(app.queue_facts()),
+            vec![0, 1, 2, 3, 4, 5]
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn batch_search_owns_paste_select_all_and_same_frame_focus_input() {
+        for mode in ["focused", "tab", "pointer", "outside"] {
+            let (dir, mut app, _) = batch_ui_fixture(&format!("batch-paste-{mode}"));
+            let mut theme = cpui::Theme::light();
+            theme.motion = 0.0;
+            let mut ctx = cpui::Context::new(theme);
+            let mut target = cpui::Offscreen::new(860.0, 680.0, 1.0).unwrap();
+            batch_frame(&mut ctx, &mut target, &mut app);
+            PASTE_IMAGE_READS.with(|reads| reads.set(0));
+            match mode {
+                "focused" => {
+                    batch_click(&mut ctx, &mut target, &mut app, "搜索队列文件名");
+                }
+                "tab" => {
+                    batch_click(&mut ctx, &mut target, &mut app, "截图后复制到剪贴板");
+                    ctx.input.push_key(Key::Tab);
+                }
+                "pointer" => {
+                    ctx.input.pointer = Some(labeled_control_center(&ctx, "搜索队列文件名"));
+                    ctx.input.down = true;
+                    ctx.input.pressed = true;
+                }
+                _ => {
+                    batch_click(&mut ctx, &mut target, &mut app, "选择 source.png");
+                }
+            }
+            if mode != "outside" {
+                ctx.input.text = "GAMMA".to_owned();
+            }
+            ctx.input.push_shortcut(Shortcut::command('v'));
+            batch_frame(&mut ctx, &mut target, &mut app);
+            if mode == "pointer" {
+                ctx.input.down = false;
+                ctx.input.released = true;
+                batch_frame(&mut ctx, &mut target, &mut app);
+            }
+            assert_eq!(app.items.len(), 6);
+            if mode == "outside" {
+                assert_eq!(
+                    PASTE_IMAGE_READS.with(|reads| reads.get()),
+                    1,
+                    "positive control must reach the fake image reader"
+                );
+                assert!(app.queue_view.query().is_empty());
+            } else {
+                assert_eq!(
+                    PASTE_IMAGE_READS.with(|reads| reads.get()),
+                    0,
+                    "{mode} text paste escaped to the image reader"
+                );
+                assert_eq!(app.queue_view.query(), "GAMMA", "{mode}");
+                assert_eq!(app.queue_view.visible_indices(app.queue_facts()), vec![3]);
+                let id = app.items[3].id;
+                app.queue_view.set_selected(id, true);
+                ctx.input.push_shortcut(Shortcut::command('a'));
+                batch_frame(&mut ctx, &mut target, &mut app);
+                assert_eq!(
+                    app.queue_view.selected_ids(),
+                    vec![id],
+                    "text select-all changed queue selection"
+                );
+                ctx.input.text = "DELTA".to_owned();
+                batch_frame(&mut ctx, &mut target, &mut app);
+                assert_eq!(app.queue_view.query(), "DELTA");
+                assert!(app.queue_view.selected_ids().is_empty());
+            }
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn batch_remove_search_focus_transition_cannot_read_image_paste() {
+        for motion in [0.0, 1.0] {
+            for text_paste in [false, true] {
+                let (dir, mut app, _) =
+                    batch_ui_fixture(&format!("batch-remove-paste-{motion}-{text_paste}"));
+                let id = app.items[0].id;
+                app.queue_view.set_selected(id, true);
+                let mut theme = cpui::Theme::light();
+                theme.motion = motion;
+                let mut ctx = cpui::Context::new(theme);
+                let mut target = cpui::Offscreen::new(860.0, 680.0, 1.0).unwrap();
+                batch_frame(&mut ctx, &mut target, &mut app);
+                batch_click(&mut ctx, &mut target, &mut app, "移出所选 1");
+                for _ in 0..40 {
+                    batch_frame(&mut ctx, &mut target, &mut app);
+                }
+                batch_click(&mut ctx, &mut target, &mut app, "确认移出");
+                assert_eq!(app.items.len(), 5);
+                assert!(app.remove_draft.is_none());
+                for _ in 0..120 {
+                    if !app.modal_active() {
+                        break;
+                    }
+                    batch_frame(&mut ctx, &mut target, &mut app);
+                }
+                assert!(!app.modal_active());
+                assert!(
+                    app.focus_search_pending,
+                    "must exercise the first unblocked search-focus frame"
+                );
+                PASTE_IMAGE_READS.with(|reads| reads.set(0));
+                if text_paste {
+                    ctx.input.text = "GAMMA".to_owned();
+                }
+                ctx.input.push_shortcut(Shortcut::command('v'));
+                let frame = batch_frame(&mut ctx, &mut target, &mut app);
+                assert!(frame.clipboard_image.is_none());
+                assert_eq!(
+                    PASTE_IMAGE_READS.with(|reads| reads.get()),
+                    0,
+                    "programmatic focus leaked paste: motion={motion}, text={text_paste}"
+                );
+                assert!(!app.focus_search_pending);
+                assert_eq!(app.items.len(), 5);
+                assert!(dir.join("source.png").exists());
+
+                // Once search owns focus, a fresh text paste must work without reading an image.
+                ctx.input.text = "GAMMA".to_owned();
+                ctx.input.push_shortcut(Shortcut::command('v'));
+                batch_frame(&mut ctx, &mut target, &mut app);
+                assert_eq!(app.queue_view.query(), "GAMMA");
+                assert_eq!(PASTE_IMAGE_READS.with(|reads| reads.get()), 0);
+                assert_eq!(app.items.len(), 5);
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
+    }
+
+    #[test]
+    fn batch_selected_compression_preserves_others_and_freezes_statistics() {
+        let (dir, mut app, output) = batch_ui_fixture("batch-compress-subset");
+        let ids = [app.items[0].id, app.items[1].id, app.items[2].id, 999];
+        app.items[2].path = dir.join("missing.png");
+        assert!(app.start_compress_scope(CompressScope::Selected(&ids), Waker::new(|| {})));
+        assert!(
+            matches!(&app.stage, Stage::Compressing { total: 2, indices, selected: Some(4), .. } if indices == &[1, 2])
+        );
+        app.queue_view.set_query("delta");
+        app.queue_view.clear_selection();
+        finish_batch_workers(&mut app);
+        assert!(matches!(app.items[1].status, Status::Done(_)));
+        assert!(matches!(app.items[2].status, Status::Failed(_)));
+        assert!(matches!(app.items[4].status, Status::Pending));
+        assert!(
+            matches!(&app.items[5].status, Status::Failed(error) if error == "previous compression failure")
+        );
+        assert!(matches!(&app.items[0].status, Status::Done(saved) if Arc::ptr_eq(saved, &output)));
+        assert!(
+            matches!(&app.items[3].exported, Exported::Failed(error) if error == "previous export failure")
+        );
+        assert!(matches!(app.stage, Stage::Idle));
+        assert!(
+            matches!(&app.notice, Some(Notice::Warn(message)) if message.contains("已压缩 1 张，1 张失败") && message.contains("已选 4 张，跳过 2 张"))
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn batch_selected_retry_excludes_pending_and_unselected_failures() {
+        let (dir, mut app, output) = batch_ui_fixture("batch-retry-subset");
+        let ids = [app.items[0].id, app.items[1].id, app.items[2].id, 999];
+        assert!(app.start_compress_scope(CompressScope::FailedSelected(&ids), Waker::new(|| {})));
+        assert!(
+            matches!(&app.stage, Stage::Compressing { total: 1, indices, .. } if indices == &[2])
+        );
+        finish_batch_workers(&mut app);
+        assert!(matches!(app.items[1].status, Status::Pending));
+        assert!(matches!(app.items[2].status, Status::Done(_)));
+        assert!(
+            matches!(&app.items[5].status, Status::Failed(error) if error == "previous compression failure")
+        );
+        assert!(matches!(&app.items[0].status, Status::Done(saved) if Arc::ptr_eq(saved, &output)));
+        assert!(
+            matches!(&app.notice, Some(Notice::Info(message)) if message.contains("已选 4 张，跳过 3 张"))
+        );
+        assert!(matches!(app.stage, Stage::Idle));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn batch_selected_export_reuses_complete_output_and_prior_files() {
+        let (dir, mut app, output) = batch_ui_fixture("batch-export-subset");
+        let untouched = dir.join("untouched.png");
+        write_png(&untouched, [4, 5, 6, 255]);
+        app.add_paths(std::slice::from_ref(&untouched));
+        app.thumb_queue.clear();
+        app.items[6].status = Status::Done(Arc::clone(&output));
+        let prior_untouched = dir.join("previous-untouched.png");
+        std::fs::write(&prior_untouched, &output.bytes).unwrap();
+        app.items[6].exported = Exported::Yes(prior_untouched.clone());
+        let id = app.items[0].id;
+        assert!(app.start_export_scope(ExportScope::Item(id), Waker::new(|| {})));
+        finish_batch_workers(&mut app);
+        let Exported::Yes(previous) = &app.items[0].exported else {
+            panic!("initial export failed")
+        };
+        let previous = previous.clone();
+        let original: Vec<_> = [0, 3]
+            .map(|index| std::fs::read(&app.items[index].path).unwrap())
+            .into();
+        let ids = [app.items[3].id, app.items[1].id, id, 999];
+        assert!(app.start_export_scope(ExportScope::Selected(&ids), Waker::new(|| {})));
+        assert!(
+            matches!(&app.stage, Stage::Exporting { total: 2, indices, selected: Some(4), .. } if indices == &[0, 3])
+        );
+        app.queue_view.set_filter(queue_view::Filter::Pending);
+        finish_batch_workers(&mut app);
+        for (position, index) in [0, 3].into_iter().enumerate() {
+            let Exported::Yes(path) = &app.items[index].exported else {
+                panic!("selected export failed")
+            };
+            assert_eq!(std::fs::read(path).unwrap(), output.bytes);
+            assert_eq!(
+                std::fs::read(&app.items[index].path).unwrap(),
+                original[position]
+            );
+            assert!(
+                matches!(&app.items[index].status, Status::Done(saved) if Arc::ptr_eq(saved, &output))
+            );
+        }
+        assert!(matches!(&app.items[0].exported, Exported::Yes(path) if path == &previous));
+        assert!(matches!(&app.items[6].exported, Exported::Yes(path) if path == &prior_untouched));
+        assert!(matches!(app.items[1].status, Status::Pending));
+        assert!(matches!(app.stage, Stage::Idle));
+        assert!(
+            matches!(&app.notice, Some(Notice::Info(message)) if message.contains("已导出 2 张") && message.contains("已选 4 张，跳过 2 张"))
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn batch_selected_export_failure_keeps_results_and_other_export_states() {
+        let (dir, mut app, output) = batch_ui_fixture("batch-export-failure");
+        let blocked = dir.join("not-a-folder");
+        std::fs::write(&blocked, b"keep this file").unwrap();
+        app.dest_kind = DestKind::Folder;
+        app.dest_folder = Some(blocked.clone());
+        let ids = [app.items[0].id, app.items[1].id];
+        assert!(app.start_export_scope(ExportScope::Selected(&ids), Waker::new(|| {})));
+        finish_batch_workers(&mut app);
+        assert!(matches!(app.items[0].exported, Exported::Failed(_)));
+        assert!(matches!(&app.items[0].status, Status::Done(saved) if Arc::ptr_eq(saved, &output)));
+        assert!(
+            matches!(&app.items[3].exported, Exported::Failed(error) if error == "previous export failure")
+        );
+        assert_eq!(std::fs::read(&blocked).unwrap(), b"keep this file");
+        assert!(
+            matches!(&app.notice, Some(Notice::Warn(message)) if message.contains("已导出 0 张，1 张失败") && message.contains("跳过 1 张"))
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn batch_replies_reject_outside_duplicate_and_invalid_original_indices() {
+        let (dir, mut app, output) = batch_ui_fixture("batch-reply-guards");
+        app.items[1].status = Status::Working;
+        app.items[2].status = Status::Working;
+        app.items[4].status = Status::Working; // Not submitted: a disconnect must not touch it.
+        let (tx, rx) = mpsc::channel();
+        app.stage = Stage::Compressing {
+            rx,
+            total: 2,
+            remaining: 2,
+            indices: vec![1, 2],
+            selected: Some(4),
+        };
+        for index in [0, usize::MAX, 1, 1] {
+            tx.send(JobDone {
+                index,
+                result: Ok((*output).clone()),
+            })
+            .unwrap();
+        }
+        app.drain_workers();
+        assert!(matches!(app.stage, Stage::Compressing { remaining: 1, .. }));
+        assert!(matches!(&app.items[0].status, Status::Done(saved) if Arc::ptr_eq(saved, &output)));
+        drop(tx);
+        app.drain_workers();
+        assert!(matches!(app.items[2].status, Status::Failed(_)));
+        assert!(matches!(app.items[4].status, Status::Working));
+        assert!(
+            matches!(&app.notice, Some(Notice::Warn(message)) if message.contains("已压缩 1 张，1 张失败") && message.contains("跳过 2 张"))
+        );
+
+        let (tx, rx) = mpsc::channel();
+        app.items[0].exported = Exported::No;
+        app.items[3].exported = Exported::No;
+        app.stage = Stage::Exporting {
+            rx,
+            total: 2,
+            remaining: 2,
+            destination: "test".to_owned(),
+            indices: vec![0, 3],
+            selected: Some(4),
+        };
+        for index in [1, usize::MAX, 3, 3] {
+            tx.send(ExportDone {
+                index,
+                result: Ok(dir.join("accepted.png")),
+            })
+            .unwrap();
+        }
+        app.drain_workers();
+        assert!(matches!(app.stage, Stage::Exporting { remaining: 1, .. }));
+        assert!(matches!(app.items[1].exported, Exported::No));
+        drop(tx);
+        app.drain_workers();
+        assert!(matches!(app.items[0].exported, Exported::Failed(_)));
+        assert!(matches!(app.items[3].exported, Exported::Yes(_)));
+        assert!(matches!(app.items[1].exported, Exported::No));
+        assert!(
+            matches!(&app.notice, Some(Notice::Warn(message)) if message.contains("已导出 1 张，1 张失败") && message.contains("跳过 2 张"))
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn batch_busy_search_and_selection_do_not_change_submitted_work() {
+        let (dir, mut app, output) = batch_ui_fixture("batch-busy-view");
+        let (tx, rx) = mpsc::channel();
+        app.items[2].status = Status::Working;
+        app.stage = Stage::Compressing {
+            rx,
+            total: 1,
+            remaining: 1,
+            indices: vec![2],
+            selected: Some(2),
+        };
+        let mut theme = cpui::Theme::light();
+        theme.motion = 0.0;
+        let mut ctx = cpui::Context::new(theme);
+        let mut target = cpui::Offscreen::new(860.0, 680.0, 1.0).unwrap();
+        batch_frame(&mut ctx, &mut target, &mut app);
+        batch_click(&mut ctx, &mut target, &mut app, "搜索队列文件名");
+        ctx.input.text = "delta".to_owned();
+        batch_frame(&mut ctx, &mut target, &mut app);
+        batch_click(&mut ctx, &mut target, &mut app, "选择 delta-pending.png");
+        assert_eq!(app.queue_view.selected_ids(), vec![app.items[4].id]);
+        batch_click(&mut ctx, &mut target, &mut app, "压缩所选 1");
+        batch_click(&mut ctx, &mut target, &mut app, "移出所选 1");
+        assert!(app.remove_draft.is_none());
+        let incoming = dir.join("incoming.png");
+        write_png(&incoming, [8, 9, 10, 255]);
+        ctx.input.dropped.push(incoming);
+        batch_frame(&mut ctx, &mut target, &mut app);
+        assert_eq!(app.items.len(), 6);
+        assert!(
+            matches!(&app.stage, Stage::Compressing { remaining: 1, indices, .. } if indices == &[2])
+        );
+        let id = app.items[4].id;
+        assert!(!app.start_compress_scope(CompressScope::Selected(&[id]), Waker::new(|| {})));
+        assert!(!app.remove_item(id));
+        app.clear_queue();
+        assert_eq!(app.items.len(), 6);
+        tx.send(JobDone {
+            index: 2,
+            result: Ok((*output).clone()),
+        })
+        .unwrap();
+        app.drain_workers();
+        assert!(matches!(app.items[2].status, Status::Done(_)));
+        assert!(matches!(app.items[4].status, Status::Pending));
+        assert_eq!(app.queue_view.query(), "delta");
+        assert_eq!(app.queue_view.selected_ids(), vec![id]);
+        assert!(
+            matches!(&app.notice, Some(Notice::Info(message)) if message.contains("已选 2 张，跳过 1 张"))
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn batch_remove_uses_the_confirmed_snapshot_without_deleting_files() {
+        let (dir, mut app, output) = batch_ui_fixture("batch-remove-snapshot");
+        let ids: Vec<_> = app.items.iter().map(|item| item.id).collect();
+        let sources: Vec<_> = app
+            .items
+            .iter()
+            .map(|item| (item.path.clone(), std::fs::read(&item.path).unwrap()))
+            .collect();
+        for index in [0, 2, 4] {
+            app.queue_view.set_selected(ids[index], true);
+        }
+        assert!(app.open_remove_confirmation());
+        assert_eq!(
+            app.remove_draft
+                .as_ref()
+                .unwrap()
+                .entries
+                .iter()
+                .map(|(id, _)| *id)
+                .collect::<Vec<_>>(),
+            vec![ids[0], ids[2], ids[4]]
+        );
+        app.queue_view.clear_selection();
+        app.queue_view.set_selected(ids[3], true); // Not part of the already-open snapshot.
+        assert!(app.confirm_remove());
+        assert_eq!(
+            app.items.iter().map(|item| item.id).collect::<Vec<_>>(),
+            vec![ids[1], ids[3], ids[5]]
+        );
+        assert_eq!(app.queue_view.selected_ids(), vec![ids[3]]);
+        assert!(matches!(&app.items[1].status, Status::Done(saved) if Arc::ptr_eq(saved, &output)));
+        assert!(
+            matches!(&app.items[1].exported, Exported::Failed(error) if error == "previous export failure")
+        );
+        for (path, bytes) in &sources {
+            assert_eq!(std::fs::read(path).unwrap(), *bytes);
+        }
+        assert!(
+            matches!(&app.notice, Some(Notice::Info(message)) if message.contains("已移出队列 3 张") && message.contains("文件未删除"))
+        );
+        app.add_paths(std::slice::from_ref(&sources[0].0));
+        let readded = app.items.last().unwrap().id;
+        assert_ne!(readded, ids[0]);
+        assert!(!app.queue_view.is_selected(readded));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn batch_remove_cancel_and_busy_recheck_preserve_selection_and_copy() {
+        let (dir, mut app, _) = batch_ui_fixture("batch-remove-cancel");
+        let id = app.items[0].id;
+        app.queue_view.set_selected(id, true);
+        let _copy_tx = fake_copy(&mut app, id);
+        let intent = app.copy_intent;
+        assert!(app.open_remove_confirmation());
+        assert!(!app.open_frame_settings());
+        assert!(!app.open_preview(id));
+        app.close_remove_confirmation();
+        assert_eq!(app.items.len(), 6);
+        assert_eq!(app.queue_view.selected_ids(), vec![id]);
+        assert_eq!(app.copy_intent, intent);
+        assert!(app.copy_task.is_some());
+        assert!(app.open_remove_confirmation());
+        let (_tx, rx) = mpsc::channel();
+        app.stage = Stage::Exporting {
+            rx,
+            total: 1,
+            remaining: 1,
+            destination: "test".to_owned(),
+            indices: vec![0],
+            selected: None,
+        };
+        assert!(!app.confirm_remove());
+        assert!(app.remove_draft.is_some());
+        assert_eq!(app.items.len(), 6);
+        app.close_remove_confirmation();
+        assert!(app.remove_draft.is_none());
+        assert_eq!(app.queue_view.selected_ids(), vec![id]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn batch_remove_native_confirm_cancel_escape_and_scrim_are_safe() {
+        for mode in ["confirm", "cancel", "escape", "scrim"] {
+            let (dir, mut app, _) = batch_ui_fixture(&format!("batch-remove-native-{mode}"));
+            let ids = [app.items[0].id, app.items[2].id];
+            for id in ids {
+                app.queue_view.set_selected(id, true);
+            }
+            let mut theme = cpui::Theme::light();
+            theme.motion = 0.0;
+            let mut ctx = cpui::Context::new(theme);
+            let mut target = cpui::Offscreen::new(860.0, 680.0, 1.0).unwrap();
+            batch_frame(&mut ctx, &mut target, &mut app);
+            batch_click(&mut ctx, &mut target, &mut app, "移出所选 2");
+            assert!(app.remove_draft.is_some() && app.modal_visible);
+            batch_frame(&mut ctx, &mut target, &mut app);
+            match mode {
+                "confirm" => {
+                    let tx = fake_copy(&mut app, ids[0]);
+                    tx.send(copy_done(tiny_png([40, 50, 60, 255]))).unwrap();
+                    app.drain_copy();
+                    assert!(app.pending_copy.is_some());
+                    assert!(
+                        batch_click(&mut ctx, &mut target, &mut app, "确认移出")
+                            .clipboard_image
+                            .is_none()
+                    );
+                    assert_eq!(app.items.len(), 4);
+                    assert!(app.pending_copy.is_none());
+                }
+                "cancel" => {
+                    batch_click(&mut ctx, &mut target, &mut app, "取消");
+                }
+                "escape" => {
+                    ctx.input.push_key(Key::Escape);
+                    batch_frame(&mut ctx, &mut target, &mut app);
+                }
+                _ => {
+                    batch_click_point(&mut ctx, &mut target, &mut app, (2.0, 2.0));
+                }
+            }
+            assert!(app.remove_draft.is_none(), "{mode}");
+            assert!(
+                batch_frame(&mut ctx, &mut target, &mut app)
+                    .clipboard_image
+                    .is_none()
+            );
+            batch_frame(&mut ctx, &mut target, &mut app);
+            if mode == "confirm" {
+                ctx.input.push_key(Key::Enter);
+                batch_frame(&mut ctx, &mut target, &mut app);
+                assert_eq!(
+                    app.items.len(),
+                    4,
+                    "restored focus activated a destructive control"
+                );
+                ctx.input.text = "remaining".to_owned();
+                batch_frame(&mut ctx, &mut target, &mut app);
+                assert_eq!(
+                    app.queue_view.query(),
+                    "remaining",
+                    "confirm should restore safe search focus"
+                );
+            } else {
+                assert_eq!(app.items.len(), 6);
+                assert_eq!(app.queue_view.selected_ids(), ids);
+            }
+            assert!(dir.join("source.png").exists() && dir.join("beta-broken.png").exists());
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn batch_opening_enter_cannot_confirm_in_an_earlier_input_pass() {
+        let (dir, mut app, _) = batch_ui_fixture("batch-open-enter");
+        let id = app.items[0].id;
+        app.queue_view.set_selected(id, true);
+        let mut theme = cpui::Theme::light();
+        theme.motion = 0.0;
+        let mut ctx = cpui::Context::new(theme);
+        let mut target = cpui::Offscreen::new(860.0, 680.0, 1.0).unwrap();
+        batch_frame(&mut ctx, &mut target, &mut app);
+        let point = labeled_control_center(&ctx, "移出所选 1");
+        ctx.input.pointer = Some(point);
+        ctx.input.down = true;
+        ctx.input.pressed = true;
+        batch_frame(&mut ctx, &mut target, &mut app);
+        ctx.input.down = false;
+        ctx.input.released = true;
+        ctx.input.push_key(Key::Enter);
+        assert!(
+            batch_frame(&mut ctx, &mut target, &mut app)
+                .clipboard_image
+                .is_none()
+        );
+        assert_eq!(
+            app.items.len(),
+            6,
+            "opening key replay must never remove an item"
+        );
+        assert!(dir.join("source.png").exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn batch_remove_fadeout_blocks_paste_drop_picker_and_global_capture() {
+        for key in [ADD_DIALOG, EXPORT_DIR_DIALOG] {
+            let request_id = dialog_request_id(key);
+            let (dir, mut app, _) = batch_ui_fixture(&format!("batch-remove-fade-{key}"));
+            let incoming = dir.join("incoming.png");
+            write_png(&incoming, [1, 2, 3, 255]);
+            let chosen_folder = dir.join("chosen-folder");
+            std::fs::create_dir(&chosen_folder).unwrap();
+            let before_prefs = std::fs::read(dir.join("settings.json")).unwrap();
+            let id = app.items[0].id;
+            app.queue_view.set_selected(id, true);
+            let mut ctx = cpui::Context::new(cpui::Theme::light());
+            let mut target = cpui::Offscreen::new(860.0, 680.0, 1.0).unwrap();
+            batch_frame(&mut ctx, &mut target, &mut app);
+            batch_click(&mut ctx, &mut target, &mut app, "移出所选 1");
+            for _ in 0..40 {
+                batch_frame(&mut ctx, &mut target, &mut app);
+            }
+            ctx.input.push_key(Key::Escape);
+            batch_frame(&mut ctx, &mut target, &mut app);
+            assert!(
+                app.remove_draft.is_none() && app.modal_visible,
+                "must exercise a real closing animation"
+            );
+            PASTE_IMAGE_READS.with(|reads| reads.set(0));
+            ctx.input.dropped.push(incoming.clone());
+            ctx.input.file_dialog = Some((
+                request_id,
+                vec![if key == ADD_DIALOG {
+                    incoming.clone()
+                } else {
+                    chosen_folder
+                }],
+            ));
+            ctx.input.push_shortcut(Shortcut::command('v'));
+            ctx.input.push_key(Key::Enter);
+            app.hotkey_pending = true;
+            let closing = batch_frame(&mut ctx, &mut target, &mut app);
+            assert!(closing.clipboard_image.is_none());
+            assert_eq!(PASTE_IMAGE_READS.with(|reads| reads.get()), 0);
+            assert_eq!(app.items.len(), 6);
+            assert!(app.dest_folder.is_none());
+            assert!(!app.hotkey_pending && matches!(app.shot, ShotPhase::Idle));
+            assert!(app.modal_visible);
+            assert!(!app.open_frame_settings() && !app.open_preview(id));
+            for _ in 0..90 {
+                batch_frame(&mut ctx, &mut target, &mut app);
+                if !app.modal_visible {
+                    break;
+                }
+            }
+            assert!(!app.modal_visible);
+            batch_frame(&mut ctx, &mut target, &mut app);
+            assert_eq!(
+                app.items.len(),
+                6,
+                "closing inputs replayed after the modal"
+            );
+            assert_eq!(
+                std::fs::read(dir.join("settings.json")).unwrap(),
+                before_prefs
+            );
+            ctx.input.dropped.push(incoming);
+            batch_frame(&mut ctx, &mut target, &mut app);
+            assert_eq!(app.items.len(), 7, "fresh input must work after closing");
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn batch_toolbar_actions_submit_only_the_native_selected_row() {
+        for (mode, query, index) in [
+            ("压缩", "alpha", 1),
+            ("重试", "beta", 2),
+            ("导出", "gamma", 3),
+        ] {
+            let (dir, mut app, output) = batch_ui_fixture(&format!("batch-toolbar-{index}"));
+            app.queue_view.set_query(query);
+            let id = app.items[index].id;
+            let name = app.items[index].name.clone();
+            let mut theme = cpui::Theme::light();
+            theme.motion = 0.0;
+            let mut ctx = cpui::Context::new(theme);
+            let mut target = cpui::Offscreen::new(860.0, 680.0, 1.0).unwrap();
+            batch_frame(&mut ctx, &mut target, &mut app);
+            batch_click(&mut ctx, &mut target, &mut app, &format!("选择 {name}"));
+            assert_eq!(app.queue_view.selected_ids(), vec![id]);
+            batch_click(&mut ctx, &mut target, &mut app, &format!("{mode}所选 1"));
+            match &app.stage {
+                Stage::Compressing {
+                    indices, selected, ..
+                }
+                | Stage::Exporting {
+                    indices, selected, ..
+                } => {
+                    assert_eq!(indices, &[index]);
+                    assert_eq!(*selected, Some(1));
+                }
+                _ => panic!("native {mode} did not submit a job"),
+            }
+            finish_batch_workers(&mut app);
+            assert!(
+                matches!(&app.items[0].status, Status::Done(saved) if Arc::ptr_eq(saved, &output))
+            );
+            assert!(matches!(app.items[4].status, Status::Pending));
+            if mode == "导出" {
+                let Exported::Yes(path) = &app.items[index].exported else {
+                    panic!("native export failed")
+                };
+                assert_eq!(std::fs::read(path).unwrap(), output.bytes);
+            } else {
+                assert!(matches!(app.items[index].status, Status::Done(_)));
+            }
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn batch_filtered_thumbnail_preview_keeps_full_queue_navigation() {
+        let (dir, mut app, output) = batch_ui_fixture("batch-filter-preview");
+        app.queue_view.set_query("gamma");
+        let ids: Vec<_> = app.items.iter().map(|item| item.id).collect();
+        let mut theme = cpui::Theme::light();
+        theme.motion = 0.0;
+        let mut ctx = cpui::Context::new(theme);
+        let mut target = cpui::Offscreen::new(860.0, 680.0, 1.0).unwrap();
+        batch_frame(&mut ctx, &mut target, &mut app);
+        batch_click(&mut ctx, &mut target, &mut app, "缩略图：gamma-ready.png");
+        assert_eq!(app.preview.current().unwrap().id, ids[3]);
+        assert!(
+            matches!(&app.preview.current().unwrap().source, preview::Source::Output(saved) if Arc::ptr_eq(saved, &output))
+        );
+        assert!(!app.open_remove_confirmation());
+        PASTE_IMAGE_READS.with(|reads| reads.set(0));
+        ctx.input.push_shortcut(Shortcut::command('v'));
+        batch_frame(&mut ctx, &mut target, &mut app);
+        assert_eq!(PASTE_IMAGE_READS.with(|reads| reads.get()), 0);
+        assert!(app.queue_view.selected_ids().is_empty());
+        assert!(app.navigate_preview(1));
+        assert_eq!(app.preview.current().unwrap().id, ids[4]);
+        assert_eq!(app.queue_view.visible_indices(app.queue_facts()), vec![3]);
+        app.close_preview();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn batch_settings_keep_selection_but_clear_prunes_it_without_persistence() {
+        let (dir, mut app, _) = batch_ui_fixture("batch-settings-selection");
+        let id = app.items[2].id;
+        app.queue_view.set_query("beta");
+        app.queue_view.set_selected(id, true);
+        app.format = OutputFormat::Jpg;
+        app.on_settings_changed();
+        assert_eq!(app.queue_view.selected_ids(), vec![id]);
+        let counts = app.queue_view.counts(app.queue_facts());
+        assert_eq!(
+            (
+                counts.selected,
+                counts.compressible,
+                counts.retryable,
+                counts.exportable
+            ),
+            (1, 1, 0, 0)
+        );
+        assert!(
+            app.items
+                .iter()
+                .all(|item| matches!(item.status, Status::Pending))
+        );
+        app.sync_prefs();
+        let saved = std::fs::read_to_string(dir.join("settings.json")).unwrap();
+        assert!(
+            !saved.contains("beta")
+                && !saved.contains("selected_ids")
+                && !saved.contains("queue_search")
+        );
+        let restored = AnyPicApp::with_prefs(dir.join("settings.json"));
+        assert!(
+            restored.queue_view.query().is_empty() && restored.queue_view.selected_ids().is_empty()
+        );
+        assert_eq!(restored.queue_view.filter(), queue_view::Filter::All);
+        let path = app.items[2].path.clone();
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(app.open_remove_confirmation());
+        app.clear_queue();
+        assert!(
+            app.items.is_empty()
+                && app.queue_view.selected_ids().is_empty()
+                && app.remove_draft.is_none()
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        app.add_paths(&[path]);
+        let readded = app.items[0].id;
+        assert_ne!(readded, id);
+        assert!(!app.queue_view.is_selected(readded));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn batch_remove_invalidates_running_and_pending_copy_then_allows_a_new_copy() {
+        for pending in [false, true] {
+            let (dir, mut app, output) = batch_ui_fixture(&format!("batch-remove-copy-{pending}"));
+            let removed = app.items[0].id;
+            let next_copy = app.items[3].id;
+            app.queue_view.set_selected(removed, true);
+            let mut theme = cpui::Theme::light();
+            theme.motion = 0.0;
+            let mut ctx = cpui::Context::new(theme);
+            let mut target = cpui::Offscreen::new(860.0, 680.0, 1.0).unwrap();
+            batch_frame(&mut ctx, &mut target, &mut app);
+            batch_click(&mut ctx, &mut target, &mut app, "移出所选 1");
+            batch_frame(&mut ctx, &mut target, &mut app);
+            let tx = fake_copy(&mut app, removed);
+            let png = tiny_png([2, 4, 6, 255]);
+            if pending {
+                tx.send(copy_done(png.clone())).unwrap();
+                app.drain_copy();
+                assert!(app.pending_copy.is_some());
+            }
+            let old_intent = app.copy_intent;
+            assert!(
+                batch_click(&mut ctx, &mut target, &mut app, "确认移出")
+                    .clipboard_image
+                    .is_none()
+            );
+            assert!(!app.items.iter().any(|item| item.id == removed));
+            assert!(app.copy_intent > old_intent && app.pending_copy.is_none());
+            if !pending {
+                assert!(
+                    app.copy_task.is_some(),
+                    "invalidating must keep the single-flight receiver"
+                );
+                assert!(!app.start_copy(next_copy, Waker::new(|| {})));
+                tx.send(copy_done(png)).unwrap();
+                app.drain_copy();
+                assert!(app.copy_task.is_none() && app.pending_copy.is_none());
+            }
+            assert!(
+                batch_frame(&mut ctx, &mut target, &mut app)
+                    .clipboard_image
+                    .is_none()
+            );
+            batch_frame(&mut ctx, &mut target, &mut app);
+            assert!(app.start_copy(next_copy, Waker::new(|| {})));
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while app.copy_task.is_some() {
+                app.drain_copy();
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::yield_now();
+            }
+            let frame = batch_frame(&mut ctx, &mut target, &mut app);
+            assert_eq!(
+                frame.clipboard_image.unwrap().png(),
+                output.bytes.as_slice()
+            );
+            assert!(
+                batch_frame(&mut ctx, &mut target, &mut app)
+                    .clipboard_image
+                    .is_none()
+            );
+            assert!(dir.join("source.png").exists());
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn batch_queue_layout_supports_long_names_and_500_rows_at_minimum_and_hidpi() {
+        for (width, height, dpp, mut theme, name) in [
+            (640.0, 520.0, 1.0, cpui::Theme::dark(), "queue-minimum-dark"),
+            (
+                860.0,
+                680.0,
+                1.0,
+                cpui::Theme::light(),
+                "queue-regular-light",
+            ),
+            (860.0, 680.0, 2.0, cpui::Theme::dark(), "queue-hidpi-dark"),
+            (
+                640.0,
+                520.0,
+                2.0,
+                cpui::Theme::light(),
+                "queue-minimum-hidpi-light",
+            ),
+        ] {
+            let (dir, mut app, output) = batch_ui_fixture(name);
+            while app.items.len() < queue::MAX_BATCH {
+                let index = app.items.len();
+                let id = app.next_id;
+                app.next_id += 1;
+                app.items.push(Item {
+                    id,
+                    path: dir.join(format!("synthetic-{index}.png")),
+                    name: format!("synthetic-{index}.png"),
+                    original_bytes: output.bytes.len() as u64,
+                    status: if index % 3 == 0 {
+                        Status::Done(Arc::clone(&output))
+                    } else {
+                        Status::Pending
+                    },
+                    exported: Exported::No,
+                    thumb: Thumb::Failed,
+                });
+            }
+            for (index, item) in app.items.iter_mut().enumerate() {
+                item.name = format!("long-{index:03}-{}-截图.png", "很长的文件名".repeat(16));
+            }
+            theme.motion = 0.0;
+            let mut ctx = cpui::Context::new(theme);
+            let mut target = cpui::Offscreen::new(width, height, dpp).unwrap();
+            batch_frame(&mut ctx, &mut target, &mut app);
+            batch_click(&mut ctx, &mut target, &mut app, "全选当前可见结果");
+            batch_frame(&mut ctx, &mut target, &mut app);
+            let counts = app.queue_view.counts(app.queue_facts());
+            assert_eq!(
+                (counts.total, counts.visible, counts.selected),
+                (500, 500, 500)
+            );
+            let compact = width < 740.0 || height < 600.0;
+            let labels = [
+                "搜索队列文件名".to_owned(),
+                "全选当前可见结果".to_owned(),
+                format!(
+                    "{} {}",
+                    if compact { "压缩" } else { "压缩所选" },
+                    counts.compressible
+                ),
+                format!(
+                    "{} {}",
+                    if compact { "导出" } else { "导出所选" },
+                    counts.exportable
+                ),
+                format!("{} 500", if compact { "移出" } else { "移出所选" }),
+            ];
+            for label in labels {
+                let rect = labeled_control_rect(&ctx, &label);
+                assert!(
+                    rect.w > 0.0
+                        && rect.h > 0.0
+                        && rect.x >= 0.0
+                        && rect.y >= 0.0
+                        && rect.x + rect.w <= width + 0.5
+                        && rect.y + rect.h <= height + 0.5,
+                    "{name}: {label} outside window: {rect:?}"
+                );
+            }
+            let first_label = format!("选择 {}", app.items[0].name);
+            let first = labeled_control_rect(&ctx, &first_label);
+            assert!(
+                first.y >= 0.0 && first.y + first.h <= height,
+                "first row must remain visible at minimum size"
+            );
+            save_queue_qa_frame(name, &target);
+            if name == "queue-regular-light" {
+                ctx.input.pointer = Some(labeled_control_center(&ctx, &first_label));
+                ctx.input.scroll = 640.0;
+                batch_frame(&mut ctx, &mut target, &mut app);
+                assert_eq!(app.queue_view.selected_ids().len(), 500);
+                let tree = ctx.accessibility();
+                assert!(
+                    (5..500).any(|index| {
+                        let label = format!("选择 {}", app.items[index].name);
+                        tree.nodes.iter().any(|(_, node)| {
+                            node.label() == Some(label.as_str())
+                                && node.bounds().is_some_and(|rect| {
+                                    rect.y0 > 0.0 && rect.y0 < f64::from(height)
+                                })
+                        })
+                    }),
+                    "native virtual list did not scroll"
+                );
+                save_queue_qa_frame("queue-scrolled-light", &target);
+            }
+            batch_click(
+                &mut ctx,
+                &mut target,
+                &mut app,
+                &format!("{} 500", if compact { "移出" } else { "移出所选" }),
+            );
+            batch_frame(&mut ctx, &mut target, &mut app);
+            assert_eq!(app.remove_draft.as_ref().unwrap().entries.len(), 500);
+            let rect = labeled_control_rect(&ctx, "确认移出");
+            assert!(
+                rect.x >= 0.0
+                    && rect.y >= 0.0
+                    && rect.x + rect.w <= width
+                    && rect.y + rect.h <= height,
+                "bounded confirmation at {name}"
+            );
+            save_queue_qa_frame(&format!("{name}-confirm"), &target);
+            batch_click(&mut ctx, &mut target, &mut app, "取消");
+            assert_eq!(app.items.len(), 500);
+            assert!(dir.join("source.png").exists());
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 
     #[test]
@@ -4982,24 +6651,24 @@ mod tests {
         }
     }
 
+    fn dialog_request_id(key: &'static str) -> cpui::Id {
+        struct Probe(&'static str);
+        impl App for Probe {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                ui.show_file_dialog(self.0, FileDialog::open_files());
+            }
+        }
+        // The offscreen host returns the real CPUI request ID; it never opens a system picker.
+        let mut ctx = cpui::Context::new(cpui::Theme::light());
+        let mut target = cpui::Offscreen::new(640.0, 520.0, 1.0).unwrap();
+        ctx.frame(&mut target, &mut Probe(key))
+            .file_dialog
+            .expect("probe must request a file dialog")
+            .0
+    }
+
     #[test]
     fn preview_file_dialog_results_are_blocked_without_replaying_after_close() {
-        fn dialog_request_id(key: &'static str) -> cpui::Id {
-            struct Probe(&'static str);
-            impl App for Probe {
-                fn ui(&mut self, ui: &mut Ui<'_>) {
-                    ui.show_file_dialog(self.0, FileDialog::open_files());
-                }
-            }
-            // The offscreen host returns the real CPUI request ID; it never opens a system picker.
-            let mut ctx = cpui::Context::new(cpui::Theme::light());
-            let mut target = cpui::Offscreen::new(640.0, 520.0, 1.0).unwrap();
-            ctx.frame(&mut target, &mut Probe(key))
-                .file_dialog
-                .expect("probe must request a file dialog")
-                .0
-        }
-
         for key in [ADD_DIALOG, EXPORT_DIR_DIALOG] {
             let request_id = dialog_request_id(key);
             for phase in ["normal", "open", "dismiss"] {
@@ -5434,6 +7103,7 @@ mod tests {
             remaining: 1,
             destination: "test".to_owned(),
             indices: vec![2],
+            selected: None,
         };
         drop(tx);
         app.drain_workers();
@@ -5461,6 +7131,8 @@ mod tests {
             rx,
             total: 1,
             remaining: 1,
+            indices: vec![0],
+            selected: None,
         };
         assert!(app.open_preview(id));
         let preview_tx = app.preview.hold_decode();
@@ -5994,6 +7666,7 @@ mod tests {
             remaining: 1,
             destination: "test".to_owned(),
             indices: vec![0],
+            selected: None,
         };
         tx.send(ExportDone {
             index: 0,
@@ -6172,6 +7845,8 @@ mod tests {
             rx,
             total: 1,
             remaining: 1,
+            indices: vec![0],
+            selected: None,
         };
         assert!(!app.open_frame_settings());
         app.stage = Stage::Idle;
@@ -6192,6 +7867,7 @@ mod tests {
             remaining: 1,
             destination: "test".to_owned(),
             indices: vec![0],
+            selected: None,
         };
         assert!(!app.apply_frame_draft());
         assert!(app.frame_draft.is_some() && !app.frame_enabled);

@@ -1,8 +1,8 @@
 [package]
 name = "anypic"
-version = "0.8.0"
+version = "0.9.0"
 edition = "2024"
-description = "AnyPic v2 (M7): screenshot compression with card styling, lightweight result preview and remembered settings, on Rust + CPUI"
+description = "AnyPic v2 (M8): screenshot compression with result preview, queue filtering and selected batch operations, on Rust + CPUI"
 license = "MIT"
 
 [dependencies]
