@@ -71,6 +71,7 @@ mod tests {
             format: OutputFormat::Auto,
             resize_long_edge: None,
             target_bytes: None,
+            frame: None,
         }
     }
 

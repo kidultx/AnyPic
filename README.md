@@ -1,13 +1,91 @@
-# AnyPic v2 · M5（参数记忆 + 队列恢复）
+# AnyPic v2 · M6（截图卡片美化）
 
-AnyPic 重写为 **Rust + CPUI**（立即模式、CPU 渲染、无 webview）后的版本，当前 **0.6.0**：
-JPEG / PNG 批量压缩、自动 JPEG 质量、主屏框选截图、剪贴板和后台缩略图；M5 增加单张移出 / 失败重试、自定义目标体积、压缩参数和导出位置记忆，并修补复制并发和导出失败残片。下面的 M1–M4 章节保留为历史记录，当前行为以 M5 为准。
+AnyPic 重写为 **Rust + CPUI**（立即模式、CPU 渲染、无 webview）后的版本，当前代码为 **0.7.0 开发版**，尚未正式发布：
+JPEG / PNG 批量压缩、自动 JPEG 质量、主屏框选截图、剪贴板、后台缩略图，以及 M5 的参数记忆与队列恢复；M6 增加默认关闭的纯色卡片美化，作用于处理后的复制 / 导出。下面的 M1–M5 章节保留为历史记录，当前行为以 M6 为准；现有 `dist/` 仍保留 0.6.0 候选包。
 范围见 [SCOPE.md](SCOPE.md)；**2026-12-27 19:49 Kelvin 收窄：主要处理截图，只做 JPEG / PNG；WebP / HEIC / 动图 / 元数据都不做。**
 M4 的起因是 Kelvin：「再添加一个是否截屏快捷键设置与截屏是否直接复制到剪切板就可以发版了」。
 
 M1 的设计调整（2026-12-27）也仍然有效：没有「质量」滑杆，JPEG 在 30–92 内以 SSIM ≥ 0.98 为搜索目标自动选最低质量，质量只在悬停时显示。Q92 仍未达标时会用 Q92；目标体积约束也可能降低质量，因此 SSIM 不是无条件保证。
 
+## 0.6.0 交付状态
+
+当前为本地候选版本，**尚未正式发布**；安装包是 x86_64、ad-hoc 签名，未公证。
+
+- [发布说明、候选包信息与发布前清单](docs/releases/0.6.0.md)
+- [macOS 安装、升级和回退指南](docs/INSTALL.md)
+- [本地 PR 草稿（未创建远程 PR）](docs/releases/0.6.0-pr.md)
+
+「队列恢复」指失败重试和移出后重加，不是重启恢复队列；退出前请完成导出。推送、创建 PR、合并、打 tag 和正式发布均需另行确认。
+
+## M6 做了什么（0.7.0 开发版，2027-01-01）
+
+### 轻量截图卡片美化
+
+1. 在标题操作区点「美化…」，打开原生设置弹层，再开启美化。默认关闭，不改变原有压缩行为。
+2. 选择纯色背景、留白、截图圆角，以及细描边 / 轻阴影。点「应用」提交；取消、Esc 或点击遮罩只丢弃草稿。
+3. 添加图片后点「压缩」，再使用行级「复制」或「导出」。美化像素在处理时生成一次，复制和导出共用同一成品；更改已生效样式后须重新压缩。
+
+| 选项 | 范围 | 开启后的默认值 |
+| --- | --- | --- |
+| 背景 | 雾白 `#F3F4F6` / 墨灰 `#1F2937` / 浅紫 `#EEF2FF` / 浅蓝 `#DBEAFE` | 浅紫 |
+| 留白 | 紧凑 / 标准 / 宽松，内容短边的 4% / 8% / 12%，四舍五入后限制在 12–256 px | 标准 |
+| 圆角 | 关闭 / 小 / 中，内容短边的 0% / 1.5% / 3%；小 / 中上限为 16 / 32 px，且不超过短边的一半 | 中 |
+| 细描边 | 开 / 关，自动选择对比色及 1–2 px 宽度，位于内容外侧 | 开 |
+| 轻阴影 | 开 / 关，一种柔和外侧阴影 | 关 |
+
+- 样式对全队列生效，不是逐图编辑工作台。弹层显示固定合成图的**样式示意**，不是队列原图预览或成品对比；队列缩略图仍用于辨认原图。
+- **只影响处理后的复制 / 导出**：不覆盖源文件，不改变原始截图保存，也不改变「截图后复制到剪贴板」的原始 PNG。
+- 美化属于主动编辑。即使成品变大，也不会回退原图而丢掉边框；行和汇总显示「省 N% / 增大 N% / 无变化」，美化结果标记「已美化」及最终尺寸，体积目标未达独立提示。
+- 开启美化时，缩放选项限制**最终画布长边**，不是仅限制里面的截图；不放大内容，最多实际缩小一次。最小画布也无法装下或新增美化缓冲超过 256 MiB 时明确报错，建议设置缩放后重试。预算不包括源图解码和既有 JPEG / SSIM 工作内存，不是进程 RSS 上限；样式示意使用独立 4 MiB 预算。
+- JPEG 仍在 30–92 内自动搜索质量，使用画布中**内容区域**的 SSIM，避免纯色背景抬高评分；0.98 仍是搜索目标，不是无条件保证。PNG 对美化后的像素无损，目标体积只用于检查。
+- 源图带透明时，即使铺了不透明背景，选择 JPG 仍沿用透明保护并输出 PNG。仅压缩时的格式、无损及「未压小保留原字节」规则保持不变。
+- 沿用既有像素格式与元数据边界：不自动处理 EXIF 方向，不保留重编码的 EXIF / ICC / XMP；美化画布为不透明的 8 位 RGB，16 位输入及其 alpha 精度不会原样保留。「PNG 无损」指无损编码美化后的 8 位画布，不是原始文件或原始像素格式不变。
+- 记住开关和背景 / 留白 / 圆角 / 描边 / 阴影预设，使用 `v2_frame_*` 语义键，保留旧配置的未知成员。关闭状态下仅改变隐藏预设不使结果失效；保存失败会告警，但当次已应用参数仍有效。启动、编辑草稿和取消不写盘。
+- 压缩 / 导出忙时不能打开或应用美化设置；美化弹层与截图互斥，应用级粘贴和截图热键不能绕过弹层。
+
+本期不做照片 / 图案 / 渐变背景、窗口标题栏、打码、自由比例或完整单图工作台，也不增加质量滑杆、更多格式或新依赖。
+
+## M6 验证（2027-01-01）
+
+| 检查 | 本轮结果 |
+| --- | --- |
+| `cargo fmt --check` | 通过 |
+| `cargo test --locked` | **178 passed, 0 failed, 0 ignored**；0.6.0 基线 134 项，本期增加 44 项，完整运行 4.71 s |
+| `cargo clippy --locked --all-targets -- -D warnings` | 通过 |
+| `cargo build --release --locked` | 通过；`target/release/anypic` 为 6,295,624 字节，包版本 0.7.0 |
+| 纯像素 / 编码 / 配置 / 状态回归 | 透明缩放边缘、背景 / 圆角 / 外侧描边 / 阴影、预算拒绝、最终画布上限、主动编辑不回退、内容区域 SSIM、源文件不变、复制 / 导出同结果、预设记忆和失效规则通过 |
+| 真实 CPUI 离屏帧 | 640×520 深色与 860×680 浅色下，打开弹层、启用、通过下拉框选择背景、应用与重载配置通过；取消 / Esc / 遮罩丢弃草稿，以及弹层拦截应用级粘贴 / 拖入 / 截图热键通过 |
+| 独立只读复查 | 对美化几何、alpha 缩放、描边 / 阴影边界、缓冲预算及原字节回退分支未发现高置信度新增缺陷；仅为代码及算术检查，不替代运行时测试或原生验收 |
+| 原生窗口 / 真屏幕 / 系统剪贴板 | **本轮未执行**；离屏帧和内存复制结果测试不是原生前台、实际截图或系统剪贴板验收，M5 历史真机结果也不能代替 M6 |
+| 0.6.0 候选保护 | 原 DMG SHA-256 与 M5 记录一致，现有 `.app` 版本仍为 0.6.0；未运行打包脚本或覆盖旧候选 |
+
+已查看合成图生成的四种背景样例及离屏 UI 图，未捕获桌面内容，未操作真实用户配置、前台或系统剪贴板。新增帧测试曾因下拉框没有可访问名称失败，补上背景 / 留白 / 圆角的明确名称后复测通过；严格 Clippy 的固定大小像素分块 lint 已作等价修正。源图缩略图和样式示意仍不是成品对比功能。
+
+如需重生成合成样例与离屏 UI 图，可在工作区运行（不启动原生窗口）：
+
+```sh
+cargo test --locked
+qa_dir=$(mktemp -d "$PWD/target/qa-m6-offscreen.XXXXXX")
+ANYPIC_M6_SNAPSHOTS="$qa_dir" cargo test --locked card_dialog_
+ANYPIC_M6_SNAPSHOTS="$qa_dir" cargo test --locked card_style_preview_is_bounded_cached_and_uses_no_queue_source
+```
+
+0.7.0 保持开发版状态；原生窗口焦点、实际复制 / 导出操作和原始截图自动复制的本轮端到端验收待补。以上为本地开发验收记录；随后按用户要求增加下方 CI，并提交推送开发分支以生成安装包，不自动合并主线、打 tag 或正式发布。
+
+## GitHub CI 生成安装包
+
+[0.7.0 构建说明与安装边界](docs/releases/0.7.0.md)。工作流为 `.github/workflows/macos-ci.yml`，在 GitHub Actions 中显示为 **macOS CI**：
+
+- 推送任意分支即触发；普通 pull request 和可用的手动触发也受支持。当前开发分支无需合并主线就能自动构建。
+- 使用本轮已验证的 Rust 1.101.0，执行格式检查、回归测试、严格 Clippy，然后以 `--locked` 构建、ad-hoc 签名并生成 DMG。
+- 在 `macos-15-intel` 和 `macos-15` 分别原生构建 Intel `x86_64` 与 Apple Silicon `arm64`；检查实际二进制架构、应用版本、签名和 DMG 完整性。
+- 成功后在该运行的 **Artifacts** 下载 `AnyPic-0.7.0-macOS-x86_64` 或 `AnyPic-0.7.0-macOS-arm64`；每份包含对应 DMG、SHA-256 校验文件和构建信息，保留 30 天，下载可能需要登录 GitHub。
+- 两份独立架构包不是 Universal binary；当前为未公证的开发构建，不是正式 GitHub Release。CI 不执行原生 GUI、实际截图 / 系统剪贴板或首次安装验收，也不自动创建 tag、合并或发布。
+- 工作流使用只读代码权限和固定 SHA 的官方 actions，不需要签名证书或发布 token。0.6.0 文档仅保留编写时的历史状态；本次一并提交文档，不重建或覆盖本地 0.6.0 候选包。
+
 ## 构建、运行与打包
+
+**注意：** 下面的打包命令会按当前代码生成 0.7.0，并重新组装 `dist/AnyPic.app`。本轮开发没有运行它，现有 `dist/` 的 0.6.0 候选包保持不变；需要保留旧候选时，请先另存副本。
 
 需要 Rust stable（edition 2024；本机 1.101）和 macOS 13+（`LSMinimumSystemVersion 13.0`）。图片编解码全部是纯 Rust crate，不需要任何 C 库 / 系统图像库。
 
@@ -17,19 +95,19 @@ cargo build --release        # 产物：target/release/anypic
 ./target/release/anypic      # 直接启动主窗口（可带文件/文件夹参数：./target/release/anypic a.jpg b.png）
 cargo test                   # 单元测试（含状态、配置与后台任务回归）
 
-./scripts/bundle.sh          # 打包：dist/AnyPic.app（ad-hoc 签名）+ dist/AnyPic-0.6.0.dmg
+./scripts/bundle.sh          # 打包当前代码：dist/AnyPic.app（ad-hoc 签名）+ dist/AnyPic-0.7.0.dmg
 ./scripts/bundle.sh --no-dmg # 只做 .app 和签名，不出 DMG
 open dist/AnyPic.app         # 启动打包好的 app
 ```
 
 `scripts/bundle.sh` 只用 macOS 自带的工具（`sips` / `iconutil` / `plutil` / `codesign` / `hdiutil`）：
 
-1. `cargo build --release`；
+1. `cargo build --release --locked`；
 2. 组装 `dist/AnyPic.app/Contents/{MacOS/anypic, Info.plist, PkgInfo, Resources/AppIcon.icns}`；
 3. 图标：`assets/icon.png`（1024×1024，复制自旧仓库 `~/Project/anypic/resources/icon.png`）用 `sips` 生成 16–1024 每个尺寸，`iconutil -c icns` 打成 `AppIcon.icns`；
-4. `Info.plist`：`CFBundleIdentifier com.anypic.desktop`、`CFBundleName` / `CFBundleDisplayName AnyPic`、`CFBundleExecutable anypic`、`CFBundleShortVersionString` / `CFBundleVersion` = Cargo.toml 的 version（0.6.0）、`CFBundlePackageType APPL`、`LSMinimumSystemVersion 13.0`、`CFBundleIconFile AppIcon`、`NSHighResolutionCapable`、`NSPrincipalClass NSApplication`、`CFBundleDevelopmentRegion zh-Hans`；`plutil -lint` 校验；
+4. `Info.plist`：`CFBundleIdentifier com.anypic.desktop`、`CFBundleName` / `CFBundleDisplayName AnyPic`、`CFBundleExecutable anypic`、`CFBundleShortVersionString` / `CFBundleVersion` = Cargo.toml 的 version（当前代码为 0.7.0）、`CFBundlePackageType APPL`、`LSMinimumSystemVersion 13.0`、`CFBundleIconFile AppIcon`、`NSHighResolutionCapable`、`NSPrincipalClass NSApplication`、`CFBundleDevelopmentRegion zh-Hans`；`plutil -lint` 校验；
 5. `codesign --force --deep --sign - dist/AnyPic.app`（ad-hoc），再 `codesign --verify --strict`；
-6. `hdiutil create -format UDZO` 生成 `dist/AnyPic-0.6.0.dmg`（内含 `AnyPic.app` 和指向 `/Applications` 的链接）。
+6. `hdiutil create -format UDZO` 生成 `dist/AnyPic-<version>.dmg`（当前代码为 0.7.0，内含 `AnyPic.app` 和指向 `/Applications` 的链接）。
 
 启动到窗口出现的时间可以用 `scripts/measure_startup.swift` 量（macOS，按 CGWindowList 里首个窗口出现时刻算）：
 
@@ -574,6 +652,7 @@ SSIM 没有引入 crate：按 `quality.go` 自己实现（`src/ssim.rs`），因
 ```
 anypic-v2/
 ├── Cargo.toml / Cargo.lock
+├── .github/workflows/macos-ci.yml # 分支推送 / PR：检查、原生双架构打包及构建产物上传
 ├── README.md
 ├── SCOPE.md                      # v2 功能范围（含 2026-12-27「设计调整」与范围收窄）
 ├── assets/icon.png               # 1024×1024 应用图标（来自旧仓库 ~/Project/anypic/resources/icon.png）
@@ -584,9 +663,10 @@ anypic-v2/
 ├── dist/                         # 当前 bundle.sh 的产物：AnyPic.app、AnyPic-0.6.0.dmg
 └── src/
     ├── main.rs                  # CPUI 界面、状态机、压缩/导出/复制/截图/缩略图后台线程、overlay 窗口与绘制、设置开关
-    ├── prefs.rs                 # 设置持久化（M4/M5）：开关、编码参数与导出位置；手写 JSON parse / to_json / merged、save / load
-    ├── compress.rs              # 核心压缩：嗅探、解码、缩放、自动质量搜索、目标体积、保留原图
-    ├── ssim.rs                  # SSIM（按旧版 quality.go 移植）：灰度、11×11 高斯窗、Lanczos 缩放、Prepared 缓存
+    ├── prefs.rs                 # 设置持久化（M4–M6）：开关、编码参数、导出位置及卡片预设；手写 JSON 与未知成员保留
+    ├── frame.rs                 # 纯像素卡片美化：预设、checked 布局、预算、圆角、外侧描边 / 阴影及透明缩放
+    ├── compress.rs              # 核心管线：嗅探、解码、缩放 / 美化、自动质量、目标体积；仅压缩时保留原图
+    ├── ssim.rs                  # SSIM：灰度、高斯窗、Lanczos、Prepared 缓存与内容矩形行视图
     ├── queue.rs                 # 队列：扩展名过滤、文件夹展开、去重、上限、导出命名防覆盖
     ├── paths.rs                 # ~/Pictures/AnyPic、时间戳、shot-/paste- 文件名、同秒去重、不覆盖写入
     ├── clipboard.rs             # 压缩结果 → PNG 字节 / ClipboardImage；粘贴的 PNG 落盘
@@ -595,11 +675,11 @@ anypic-v2/
     └── thumb.rs                 # 缩略图（M3）：center_crop、render、round_corners、load、Pool（2 worker + epoch）
 ```
 
-`compress.rs`、`ssim.rs`、`queue.rs`、`paths.rs`、`prefs.rs`、`clipboard.rs`、`capture.rs`（裁剪 / 命名部分）、`selection.rs`、`thumb.rs` 不依赖 CPUI 界面，可以单独单测；`main.rs` 里测纯函数（字节格式化、百分比、截断、设置默认值与差异比较、提示文案、悬停文案、快捷键默认值）和接线（缩略图任务入队、worker 结果写回、帧内提交、行高、开关 → 热键 / 存盘 / 剪贴板）。
+`frame.rs`、`compress.rs`、`ssim.rs`、`queue.rs`、`paths.rs`、`prefs.rs`、`clipboard.rs`、`capture.rs`（裁剪 / 命名部分）、`selection.rs`、`thumb.rs` 不依赖 CPUI 界面，可以单独单测；`main.rs` 里测纯函数（字节格式化、百分比、截断、设置默认值与差异比较、提示文案、悬停文案、快捷键默认值）和接线（缩略图任务入队、worker 结果写回、帧内提交、行高、开关 → 热键 / 存盘 / 剪贴板）。
 
 ## 历史版本的已知问题 / 限制（M1–M4）
 
-以下保留历史记录，M5 已补齐参数记忆、队列恢复等能力；当前行为和本次验证边界见前面的 M5 章节。
+以下保留历史记录，M5 已补齐参数记忆、队列恢复等能力，M6 增加轻量卡片美化；当前行为见前面的 M6 章节，各里程碑验证记录只描述对应版本，不互相代替。
 
 **M4 新引入的**
 

@@ -14,6 +14,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::compress::OutputFormat;
+use crate::frame;
 
 const FILE_NAME: &str = "settings.json";
 
@@ -36,6 +37,9 @@ pub struct Prefs {
     pub target_bytes: u64,
     pub dest_kind: DestKind,
     pub dest_folder: Option<PathBuf>,
+    /// Optional card styling; hidden presets remain remembered while disabled.
+    pub frame_enabled: bool,
+    pub frame_options: frame::Options,
 }
 
 impl Default for Prefs {
@@ -48,6 +52,8 @@ impl Default for Prefs {
             target_bytes: 0,
             dest_kind: DestKind::Beside,
             dest_folder: None,
+            frame_enabled: false,
+            frame_options: frame::Options::default(),
         }
     }
 }
@@ -138,9 +144,18 @@ pub fn to_json(prefs: &Prefs) -> String {
         .as_ref()
         .map(|path| json_string(&path.to_string_lossy()))
         .unwrap_or_else(|| "null".to_owned());
+    let background = prefs.frame_options.background.as_str();
+    let padding = prefs.frame_options.padding.as_str();
+    let corners = prefs.frame_options.corners.as_str();
     format!(
-        "{{\n  \"shot_shortcut\": {},\n  \"shot_copy_to_clipboard\": {},\n  \"v2_output_format\": \"{format}\",\n  \"v2_resize_long_edge\": {},\n  \"v2_target_bytes\": {},\n  \"v2_export_mode\": \"{dest}\",\n  \"v2_export_folder\": {folder}\n}}\n",
-        prefs.shot_shortcut, prefs.shot_copy_to_clipboard, prefs.resize_edge, prefs.target_bytes
+        "{{\n  \"shot_shortcut\": {shot_shortcut},\n  \"shot_copy_to_clipboard\": {shot_copy},\n  \"v2_output_format\": \"{format}\",\n  \"v2_resize_long_edge\": {resize},\n  \"v2_target_bytes\": {target},\n  \"v2_export_mode\": \"{dest}\",\n  \"v2_export_folder\": {folder},\n  \"v2_frame_enabled\": {frame_enabled},\n  \"v2_frame_background\": \"{background}\",\n  \"v2_frame_padding\": \"{padding}\",\n  \"v2_frame_corners\": \"{corners}\",\n  \"v2_frame_stroke\": {stroke},\n  \"v2_frame_shadow\": {shadow}\n}}\n",
+        shot_shortcut = prefs.shot_shortcut,
+        shot_copy = prefs.shot_copy_to_clipboard,
+        resize = prefs.resize_edge,
+        target = prefs.target_bytes,
+        frame_enabled = prefs.frame_enabled,
+        stroke = prefs.frame_options.stroke,
+        shadow = prefs.frame_options.shadow,
     )
 }
 
@@ -162,7 +177,7 @@ fn json_string(value: &str) -> String {
 }
 
 /// The text [`save`] writes. Unmanaged keys and values retain their original JSON slices;
-/// only our seven managed fields are replaced. Explicit saves repair an unusable file.
+/// only our managed fields are replaced. Explicit saves repair an unusable file.
 pub fn merged(existing: &str, prefs: &Prefs) -> String {
     let Some(members) = members(existing) else {
         return to_json(prefs);
@@ -197,6 +212,12 @@ fn is_managed(key: &str) -> bool {
             | "v2_target_bytes"
             | "v2_export_mode"
             | "v2_export_folder"
+            | "v2_frame_enabled"
+            | "v2_frame_background"
+            | "v2_frame_padding"
+            | "v2_frame_corners"
+            | "v2_frame_stroke"
+            | "v2_frame_shadow"
     )
 }
 
@@ -246,6 +267,33 @@ pub fn parse(text: &str) -> Option<Prefs> {
                 prefs.dest_folder = string_value(member.raw_value)
                     .map(PathBuf::from)
                     .filter(|path| path.is_absolute());
+            }
+            "v2_frame_enabled" => {
+                prefs.frame_enabled = switch_value(member.raw_value).unwrap_or(false);
+            }
+            "v2_frame_background" => {
+                prefs.frame_options.background = string_value(member.raw_value)
+                    .as_deref()
+                    .and_then(frame::Background::from_str)
+                    .unwrap_or(frame::Options::default().background);
+            }
+            "v2_frame_padding" => {
+                prefs.frame_options.padding = string_value(member.raw_value)
+                    .as_deref()
+                    .and_then(frame::Padding::from_str)
+                    .unwrap_or(frame::Options::default().padding);
+            }
+            "v2_frame_corners" => {
+                prefs.frame_options.corners = string_value(member.raw_value)
+                    .as_deref()
+                    .and_then(frame::Corners::from_str)
+                    .unwrap_or(frame::Options::default().corners);
+            }
+            "v2_frame_stroke" => {
+                prefs.frame_options.stroke = switch_value(member.raw_value).unwrap_or(true);
+            }
+            "v2_frame_shadow" => {
+                prefs.frame_options.shadow = switch_value(member.raw_value).unwrap_or(false);
             }
             _ => {}
         }
@@ -547,7 +595,7 @@ mod tests {
         });
         assert_eq!(
             text,
-            "{\n  \"shot_shortcut\": false,\n  \"shot_copy_to_clipboard\": true,\n  \"v2_output_format\": \"auto\",\n  \"v2_resize_long_edge\": 0,\n  \"v2_target_bytes\": 0,\n  \"v2_export_mode\": \"beside\",\n  \"v2_export_folder\": null\n}\n"
+            "{\n  \"shot_shortcut\": false,\n  \"shot_copy_to_clipboard\": true,\n  \"v2_output_format\": \"auto\",\n  \"v2_resize_long_edge\": 0,\n  \"v2_target_bytes\": 0,\n  \"v2_export_mode\": \"beside\",\n  \"v2_export_folder\": null,\n  \"v2_frame_enabled\": false,\n  \"v2_frame_background\": \"lavender\",\n  \"v2_frame_padding\": \"standard\",\n  \"v2_frame_corners\": \"medium\",\n  \"v2_frame_stroke\": true,\n  \"v2_frame_shadow\": false\n}\n"
         );
     }
 
@@ -736,7 +784,7 @@ mod tests {
         // except a comma and the two switch lines before the closing brace.
         let before = pairs(V1_FILE);
         let after = pairs(&text);
-        assert_eq!(after.len(), before.len() + 7);
+        assert_eq!(after.len(), before.len() + 13);
         for (key, raw) in &before {
             assert!(
                 after.contains(&(key.clone(), raw.clone())),
@@ -855,6 +903,82 @@ mod tests {
                 })
             );
         }
+    }
+
+    #[test]
+    fn card_presets_round_trip_even_while_disabled() {
+        for background in [
+            frame::Background::Mist,
+            frame::Background::Ink,
+            frame::Background::Lavender,
+            frame::Background::Blue,
+        ] {
+            for padding in [
+                frame::Padding::Compact,
+                frame::Padding::Standard,
+                frame::Padding::Wide,
+            ] {
+                for corners in [
+                    frame::Corners::Off,
+                    frame::Corners::Small,
+                    frame::Corners::Medium,
+                ] {
+                    for (enabled, stroke, shadow) in [
+                        (false, false, false),
+                        (true, true, true),
+                        (false, true, true),
+                    ] {
+                        let prefs = Prefs {
+                            frame_enabled: enabled,
+                            frame_options: frame::Options {
+                                background,
+                                padding,
+                                corners,
+                                stroke,
+                                shadow,
+                            },
+                            ..Prefs::default()
+                        };
+                        assert_eq!(parse(&to_json(&prefs)), Some(prefs.clone()));
+                        assert_eq!(parse(&merged(V1_FILE, &prefs)), Some(prefs));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_card_fields_default_individually_without_reading_legacy_styles() {
+        let text = r#"{"shot_shortcut":false,"frameEnabled":true,"background":"photo",
+            "v2_frame_enabled":"true","v2_frame_background":"gradient",
+            "v2_frame_padding":99,"v2_frame_corners":null,
+            "v2_frame_stroke":0,"v2_frame_shadow":[],"v2_future_frame":{"raw": [1, 2]}}"#;
+        let prefs = Prefs {
+            shot_shortcut: false,
+            ..Prefs::default()
+        };
+        assert_eq!(parse(text), Some(prefs.clone()));
+        let merged = merged(text, &prefs);
+        assert!(merged.contains("\"frameEnabled\": true"));
+        assert!(merged.contains("\"v2_future_frame\": {\"raw\": [1, 2]}"));
+        assert_eq!(parse(&merged), Some(prefs));
+    }
+
+    #[test]
+    fn managed_card_fields_replace_duplicates_and_keep_unknown_raw_members() {
+        let text = r#"{"v2_frame_enabled":true,"v2_frame_enabled":false,
+            "v2_frame_background":"ink","v2_frame_background":"blue",
+            "oldFrame":{"x": 1e+2},"v2_frame_future":[true, null]}"#;
+        let prefs = Prefs {
+            frame_enabled: true,
+            ..Prefs::default()
+        };
+        let merged = merged(text, &prefs);
+        assert_eq!(merged.matches("\"v2_frame_enabled\"").count(), 1);
+        assert_eq!(merged.matches("\"v2_frame_background\"").count(), 1);
+        assert!(merged.contains("\"oldFrame\": {\"x\": 1e+2}"));
+        assert!(merged.contains("\"v2_frame_future\": [true, null]"));
+        assert_eq!(parse(&merged), Some(prefs));
     }
 
     #[test]

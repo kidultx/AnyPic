@@ -1,4 +1,4 @@
-//! AnyPic v2 (M5): screenshot compression with remembered settings and recoverable queues.
+//! AnyPic v2 (M6): screenshot compression with optional card styling and remembered settings.
 //!
 //! - Queue: add via the file dialog, by dropping files / folders onto the window, by pasting an
 //!   image from the clipboard (⌘V), or by taking a screenshot (「截图」 button or the global hot
@@ -33,6 +33,7 @@
 mod capture;
 mod clipboard;
 mod compress;
+mod frame;
 mod paths;
 mod prefs;
 mod queue;
@@ -58,6 +59,7 @@ use selection::{LogicalRect, to_pixel_rect};
 
 const ADD_DIALOG: &str = "anypic-add-images";
 const EXPORT_DIR_DIALOG: &str = "anypic-export-folder";
+const FRAME_DIALOG: &str = "anypic-card-settings";
 /// Bundle identifier (`Info.plist` CFBundleIdentifier); the system also knows global shortcuts
 /// by it.
 const APP_ID: &str = "com.anypic.desktop";
@@ -68,6 +70,7 @@ const SHOT_SHORTCUT_TEXT: &str = "mod-alt-s";
 const HIDE_SETTLE: Duration = Duration::from_millis(180);
 /// `App::paint` tag for the overlay's screenshot and selection layer.
 const PAINT_OVERLAY: u32 = 1;
+const PAINT_FRAME_PREVIEW: u32 = 2;
 /// Opacity of the dark mask outside the selection.
 const DIM_ALPHA: f32 = 0.45;
 /// Height of one queue row: the 48 pt thumbnail plus 8 pt above and below. The list is virtual
@@ -79,6 +82,22 @@ const FORMAT_OPTIONS: &[(OutputFormat, &str)] = &[
     (OutputFormat::Jpg, "JPG"),
     (OutputFormat::Png, "PNG"),
     (OutputFormat::Webp, "WebP（暂不支持）"),
+];
+const FRAME_BACKGROUND_OPTIONS: &[(frame::Background, &str)] = &[
+    (frame::Background::Mist, "雾白"),
+    (frame::Background::Ink, "墨灰"),
+    (frame::Background::Lavender, "浅紫"),
+    (frame::Background::Blue, "浅蓝"),
+];
+const FRAME_PADDING_OPTIONS: &[(frame::Padding, &str)] = &[
+    (frame::Padding::Compact, "紧凑"),
+    (frame::Padding::Standard, "标准"),
+    (frame::Padding::Wide, "宽松"),
+];
+const FRAME_CORNER_OPTIONS: &[(frame::Corners, &str)] = &[
+    (frame::Corners::Off, "关闭"),
+    (frame::Corners::Small, "小圆角"),
+    (frame::Corners::Medium, "中圆角"),
 ];
 const RESIZE_OPTIONS: &[(u32, &str)] = &[
     (0, "不缩放"),
@@ -348,9 +367,27 @@ fn open_shot_shortcut(shortcut: Shortcut) -> Result<Box<dyn HotKey>, Notice> {
     Ok(Box::new(shortcuts))
 }
 
+/// Modal drafts never affect the active batch until Apply.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FrameDraft {
+    enabled: bool,
+    options: frame::Options,
+}
+
+struct FramePreview {
+    style: Option<frame::Options>,
+    image: Result<Bitmap, String>,
+}
+
+#[derive(Clone, Copy)]
+enum FrameDialogAction {
+    Apply,
+    Cancel,
+}
+
 struct AnyPicApp {
     items: Vec<Item>,
-    // Settings controls' backing state (selects work on plain integers).
+    // Settings controls' backing state uses stable semantic values.
     format: OutputFormat,
     resize_edge: u32,
     /// Effective target; typing into the custom field never changes it until Apply / Enter.
@@ -358,6 +395,11 @@ struct AnyPicApp {
     target_choice: TargetChoice,
     custom_target_input: String,
     custom_target_error: Option<String>,
+    frame_enabled: bool,
+    frame_options: frame::Options,
+    frame_draft: Option<FrameDraft>,
+    /// Only the fixed illustrative sample is cached, never a decoded full-sized queue image.
+    frame_preview: Option<FramePreview>,
     /// Snapshot of `settings()` last frame; a difference means the user changed a control and
     /// existing results are stale.
     last_settings: Settings,
@@ -418,6 +460,7 @@ impl AnyPicApp {
             format: OutputFormat::Auto,
             resize_long_edge: None,
             target_bytes: None,
+            frame: None,
         };
         let shot_shortcut = Shortcut::parse(SHOT_SHORTCUT_TEXT).expect("valid default shortcut");
         Self {
@@ -428,6 +471,10 @@ impl AnyPicApp {
             target_choice: TargetChoice::Off,
             custom_target_input: "500".to_owned(),
             custom_target_error: None,
+            frame_enabled: false,
+            frame_options: frame::Options::default(),
+            frame_draft: None,
+            frame_preview: None,
             last_settings: initial,
             dest_kind: DestKind::Beside,
             dest_folder: None,
@@ -476,6 +523,8 @@ impl AnyPicApp {
         }
         app.dest_kind = saved.dest_kind;
         app.dest_folder = saved.dest_folder;
+        app.frame_enabled = saved.frame_enabled;
+        app.frame_options = saved.frame_options;
         app.last_settings = app.settings();
         app.last_prefs = app.prefs();
         if app.dest_kind == DestKind::Folder && app.dest_folder.is_none() {
@@ -495,6 +544,8 @@ impl AnyPicApp {
             target_bytes: self.settings().target_bytes.unwrap_or(0),
             dest_kind: self.dest_kind,
             dest_folder: self.dest_folder.clone(),
+            frame_enabled: self.frame_enabled,
+            frame_options: self.frame_options,
         }
     }
 
@@ -585,6 +636,7 @@ impl AnyPicApp {
             format: self.format,
             resize_long_edge: (self.resize_edge > 0).then_some(self.resize_edge),
             target_bytes: self.target_kib.checked_mul(1024).filter(|bytes| *bytes > 0),
+            frame: self.frame_enabled.then_some(self.frame_options),
         }
     }
 
@@ -1100,7 +1152,7 @@ impl AnyPicApp {
     /// and capture the main display, then opens the overlay. Shared by the 「截图」 button and
     /// the global hot key.
     fn start_capture(&mut self, ui: &mut Ui<'_>) {
-        if !matches!(self.shot, ShotPhase::Idle) || self.busy() {
+        if !matches!(self.shot, ShotPhase::Idle) || self.busy() || self.frame_draft.is_some() {
             return;
         }
         let target = TargetMonitor::primary(ui);
@@ -1687,8 +1739,28 @@ impl AnyPicApp {
                 let mut parts = vec![
                     format!("完成 {done_count}/{n} 张"),
                     format!("{} → {}", format_bytes(orig_done), format_bytes(out_done)),
-                    format!("省 {}%", saved_percent(orig_done, out_done)),
+                    size_change(orig_done, out_done),
                 ];
+                let framed = self
+                    .items
+                    .iter()
+                    .filter(
+                        |item| matches!(&item.status, Status::Done(output) if output.frame_applied),
+                    )
+                    .count();
+                let missed = self
+                    .items
+                    .iter()
+                    .filter(
+                        |item| matches!(&item.status, Status::Done(output) if output.target_missed),
+                    )
+                    .count();
+                if framed > 0 {
+                    parts.push(format!("已美化 {framed} 张"));
+                }
+                if missed > 0 {
+                    parts.push(format!("{missed} 张未达目标"));
+                }
                 if failed_count > 0 {
                     parts.push(format!("{failed_count} 张失败"));
                 }
@@ -1720,17 +1792,201 @@ impl AnyPicApp {
         }
     }
 
+    fn current_frame_draft(&self) -> FrameDraft {
+        FrameDraft {
+            enabled: self.frame_enabled,
+            options: self.frame_options,
+        }
+    }
+
+    fn open_frame_settings(&mut self) -> bool {
+        if self.busy() || !matches!(self.shot, ShotPhase::Idle) || self.frame_draft.is_some() {
+            return false;
+        }
+        self.frame_draft = Some(self.current_frame_draft());
+        self.frame_preview = None;
+        true
+    }
+
+    fn cancel_frame_draft(&mut self) {
+        self.frame_draft = None;
+        self.frame_preview = None;
+    }
+
+    fn apply_frame_draft(&mut self) -> bool {
+        if self.busy() {
+            return false;
+        }
+        let Some(draft) = self.frame_draft.take() else {
+            return false;
+        };
+        self.frame_enabled = draft.enabled;
+        self.frame_options = draft.options;
+        self.frame_preview = None;
+        if self.settings() != self.last_settings {
+            self.on_settings_changed();
+            self.notice = Some(Notice::Info(if self.frame_enabled {
+                "美化已开启 · 重新压缩后复制 / 导出。".to_owned()
+            } else {
+                "美化已关闭 · 重新压缩以更新结果。".to_owned()
+            }));
+        }
+        // As with M5's other controls, failed persistence warns but does not undo an applied
+        // setting. sync_prefs records the attempt so the following draw does not write again.
+        self.sync_prefs();
+        true
+    }
+
+    fn refresh_frame_preview(&mut self, draft: FrameDraft) {
+        let style = draft.enabled.then_some(draft.options);
+        if self
+            .frame_preview
+            .as_ref()
+            .is_some_and(|preview| preview.style == style)
+        {
+            return;
+        }
+        self.frame_preview = Some(FramePreview {
+            style,
+            image: style_preview(style),
+        });
+    }
+
+    fn frame_dialog_ui(&mut self, ui: &mut Ui<'_>) {
+        let mut draft = self
+            .frame_draft
+            .unwrap_or_else(|| self.current_frame_draft());
+        let busy = self.busy();
+        let action = ui
+            .dialog(FRAME_DIALOG)
+            .title("截图卡片美化")
+            .children(|ui| {
+                let mut action = None;
+                ui.column().w_fill().gap(12).children(|ui| {
+                    ui.switch(&mut draft.enabled, "启用卡片美化").disabled(busy);
+                    ui.row().w_fill().gap(20).items_start().children(|ui| {
+                        ui.column()
+                            .w(160)
+                            .gap(12)
+                            .disabled(busy || !draft.enabled)
+                            .children(|ui| {
+                                ui.column().gap(4).children(|ui| {
+                                    ui.text("纯色背景").text_sm().muted();
+                                    ui.select(
+                                        &mut draft.options.background,
+                                        FRAME_BACKGROUND_OPTIONS,
+                                    )
+                                    .w(160)
+                                    .aria_label("纯色背景");
+                                });
+                                ui.column().gap(4).children(|ui| {
+                                    ui.text("外围留白").text_sm().muted();
+                                    ui.select(&mut draft.options.padding, FRAME_PADDING_OPTIONS)
+                                        .w(160)
+                                        .aria_label("外围留白");
+                                });
+                                ui.column().gap(4).children(|ui| {
+                                    ui.text("截图圆角").text_sm().muted();
+                                    ui.select(&mut draft.options.corners, FRAME_CORNER_OPTIONS)
+                                        .w(160)
+                                        .aria_label("截图圆角");
+                                });
+                                ui.switch(&mut draft.options.stroke, "细描边");
+                                ui.switch(&mut draft.options.shadow, "轻阴影");
+                            });
+                        ui.column().w_fill().gap(8).children(|ui| {
+                            self.refresh_frame_preview(draft);
+                            ui.text("样式示意 · 非原图预览").text_sm().muted();
+                            ui.custom_area(PAINT_FRAME_PREVIEW, Sizing::FILL, 155)
+                                .aria_label("卡片样式示意，非原图预览");
+                            if let Some(FramePreview {
+                                image: Err(error), ..
+                            }) = &self.frame_preview
+                            {
+                                let danger = ui.theme().danger;
+                                ui.text(error).text_sm().text_color(danger);
+                            }
+                            ui.text("作用于处理后的复制 / 导出；原始截图与截图自动复制不加边框。")
+                                .text_sm()
+                                .muted()
+                                .w_fill();
+                            ui.text("美化可能增大体积；缩放限制最终画布，未达目标会提示。")
+                                .text_sm()
+                                .muted()
+                                .w_fill();
+                        });
+                    });
+                    ui.row().w_fill().gap(8).justify_end().children(|ui| {
+                        if ui.key("frame-cancel", |ui| ui.button("取消").outline().clicked()) {
+                            action = Some(FrameDialogAction::Cancel);
+                        }
+                        if ui.key("frame-apply", |ui| {
+                            ui.button("应用").primary().disabled(busy).clicked()
+                        }) {
+                            action = Some(FrameDialogAction::Apply);
+                        }
+                    });
+                });
+                action
+            });
+        if self.frame_draft.is_some() {
+            self.frame_draft = Some(draft);
+        }
+        match action.flatten() {
+            Some(FrameDialogAction::Apply) if self.apply_frame_draft() => {
+                ui.close_dialog(FRAME_DIALOG)
+            }
+            Some(FrameDialogAction::Cancel) => {
+                self.cancel_frame_draft();
+                ui.close_dialog(FRAME_DIALOG);
+            }
+            _ => {}
+        }
+        // Must be checked after declaring the dialog: Escape / scrim dismissal is decided there.
+        if ui.dialog_dismissed(FRAME_DIALOG) {
+            self.cancel_frame_draft();
+        }
+    }
+
+    fn paint_frame_preview(&self, frame: &mut Frame<'_>, rect: Rect) {
+        let Some(FramePreview {
+            image: Ok(bitmap), ..
+        }) = &self.frame_preview
+        else {
+            return;
+        };
+        if rect.w <= 0.0 || rect.h <= 0.0 {
+            return;
+        }
+        let (w, h) = bitmap.size();
+        let scale = (rect.w / w as f32).min(rect.h / h as f32);
+        let (dw, dh) = (w as f32 * scale, h as f32 * scale);
+        let dest = Rect::new(
+            rect.x + (rect.w - dw) / 2.0,
+            rect.y + (rect.h - dh) / 2.0,
+            dw,
+            dh,
+        );
+        frame.pixels_scaled(dest, w, h, bitmap.rgba(), rect.intersect(frame.bounds()));
+    }
+
     fn main_ui(&mut self, ui: &mut Ui<'_>) {
         self.begin_copy_frame(ui);
         let busy = self.busy();
-        self.take_inputs(ui, busy);
+        if self.frame_draft.is_none() {
+            self.take_inputs(ui, busy);
+        }
 
-        // The global hot key fired in `update`: same path as the 「截图」 button.
+        // Modal drafts must not be bypassed by app-level paste / global hot-key handling.
         if std::mem::take(&mut self.hotkey_pending) {
-            self.start_capture(ui);
+            if self.frame_draft.is_none() {
+                self.start_capture(ui);
+            } else {
+                self.notice = Some(Notice::Warn("请先应用或取消美化设置，再截图。".to_owned()));
+            }
         }
         // ⌘V: paste the clipboard image into the queue.
-        if ui.shortcut_pressed(Shortcut::command('v')) {
+        if self.frame_draft.is_none() && ui.shortcut_pressed(Shortcut::command('v')) {
             if busy {
                 self.notice = Some(Notice::Warn(
                     "正在压缩 / 导出，完成后再添加新的图片。".to_owned(),
@@ -1752,9 +2008,14 @@ impl AnyPicApp {
                 .justify_between()
                 .gap(12)
                 .children(|ui| {
-                    ui.column().gap(2).children(|ui| {
+                    ui.column().w_fill().gap(2).children(|ui| {
                         ui.heading("AnyPic");
-                        ui.text(self.header_hint()).text_sm().muted();
+                        ui.text(self.header_hint())
+                            .text_sm()
+                            .muted()
+                            .w_fill()
+                            .truncate()
+                            .tooltip(self.header_hint());
                     });
                     ui.row().gap(8).items_center().children(|ui| {
                         let shooting = !matches!(self.shot, ShotPhase::Idle);
@@ -1772,6 +2033,24 @@ impl AnyPicApp {
                                 .title("添加图片")
                                 .filter("图片 (JPEG / PNG)", &["jpg", "jpeg", "png"]);
                             ui.show_file_dialog(ADD_DIALOG, dialog);
+                        }
+                        let frame_label = if self.frame_enabled {
+                            "美化：开"
+                        } else {
+                            "美化…"
+                        };
+                        if ui.key("frame-open", |ui| {
+                            ui.button(frame_label)
+                                .outline()
+                                .w(90)
+                                .disabled(busy || shooting)
+                                .tooltip(
+                                    "设置纯色背景、留白、圆角和边框；仅作用于处理后的复制 / 导出",
+                                )
+                                .clicked()
+                        }) && self.open_frame_settings()
+                        {
+                            ui.open_dialog(FRAME_DIALOG);
                         }
                     });
                 });
@@ -1910,7 +2189,12 @@ impl AnyPicApp {
                         }
                     });
 
-                    ui.text(format_hint(self.format)).text_sm().muted();
+                    let hint = if self.frame_enabled {
+                        frame_format_hint(self.format)
+                    } else {
+                        format_hint(self.format)
+                    };
+                    ui.text(hint).text_sm().muted();
                 });
             });
 
@@ -2063,6 +2347,7 @@ impl AnyPicApp {
                     });
                 });
         });
+        self.frame_dialog_ui(ui);
         self.sync_prefs();
         self.request_folder_check(ui.waker());
         // Input-bearing frames defer submission entirely, including their later UI passes.
@@ -2083,6 +2368,8 @@ impl App for AnyPicApp {
     fn paint(&mut self, tag: u32, frame: &mut Frame<'_>, rect: Rect) {
         if tag == PAINT_OVERLAY {
             self.paint_overlay(frame, rect);
+        } else if tag == PAINT_FRAME_PREVIEW {
+            self.paint_frame_preview(frame, rect);
         }
     }
 
@@ -2101,7 +2388,11 @@ impl App for AnyPicApp {
                 match event {
                     ShortcutEvent::Pressed(shortcut) if shortcut == self.shot_shortcut => {
                         if matches!(self.shot, ShotPhase::Idle) {
-                            if self.busy() {
+                            if self.frame_draft.is_some() {
+                                self.notice = Some(Notice::Warn(
+                                    "请先应用或取消美化设置，再截图。".to_owned(),
+                                ));
+                            } else if self.busy() {
                                 self.notice = Some(Notice::Warn(
                                     "正在压缩 / 导出，完成后再截图。".to_owned(),
                                 ));
@@ -2239,12 +2530,15 @@ fn item_detail(item: &Item) -> String {
                 format!("原 {original} · 保留原图 · 未压小")
             } else {
                 format!(
-                    "原 {original} → {} · 省 {}%",
+                    "原 {original} → {} · {}",
                     format_bytes(output.bytes.len() as u64),
-                    saved_percent(item.original_bytes, output.bytes.len() as u64)
+                    size_change(item.original_bytes, output.bytes.len() as u64)
                 )
             };
-            if output.resized {
+            if output.frame_applied {
+                text.push_str(" · 已美化");
+            }
+            if output.resized || output.frame_applied {
                 text.push_str(&format!(" · {}×{}", output.width, output.height));
             }
             if output.alpha_to_png {
@@ -2415,13 +2709,56 @@ fn saved_shot_notice(
 /// shown on hover — never as a label — so the list stays free of Q numbers.
 fn quality_tooltip(output: &Output) -> Option<String> {
     let quality = output.quality?;
+    let metric = if output.frame_applied {
+        "内容 SSIM"
+    } else {
+        "SSIM"
+    };
     Some(match (output.auto_quality, output.ssim) {
         (Some(auto), Some(score)) if auto != quality => {
-            format!("质量 Q{quality}（按目标体积从自动质量 Q{auto} 下调）· SSIM {score:.3}")
+            format!("质量 Q{quality}（按目标体积从自动质量 Q{auto} 下调）· {metric} {score:.3}")
         }
-        (_, Some(score)) => format!("自动质量 Q{quality} · SSIM {score:.3}"),
+        (_, Some(score)) => format!("自动质量 Q{quality} · {metric} {score:.3}"),
         _ => format!("自动质量 Q{quality}"),
     })
+}
+
+/// A fixed sharp-cornered sample, not a queue image, screen capture or clipboard read.
+fn style_preview(style: Option<frame::Options>) -> Result<Bitmap, String> {
+    let mut sample = image::RgbImage::new(400, 250);
+    for (x, y, pixel) in sample.enumerate_pixels_mut() {
+        let color = if y < 36 {
+            [243, 244, 246]
+        } else if (20..114).contains(&x) && (62..210).contains(&y) {
+            [79, 70, 229]
+        } else if (140..345).contains(&x) && ((64..78).contains(&y) || (100..114).contains(&y)) {
+            [148, 163, 184]
+        } else if (140..365).contains(&x)
+            && ((138..148).contains(&y) || (164..174).contains(&y) || (190..200).contains(&y))
+        {
+            [226, 232, 240]
+        } else {
+            [255, 255, 255]
+        };
+        *pixel = image::Rgb(color);
+    }
+    let image = image::DynamicImage::ImageRgb8(sample);
+    let image = match style {
+        Some(options) => frame::apply_with_budget(image, options, None, 4 * 1024 * 1024)?.image,
+        None => image,
+    };
+    let rgba = image.into_rgba8();
+    Bitmap::from_rgba(rgba.width(), rgba.height(), rgba.into_raw())
+        .ok_or_else(|| "样式示意位图无效".to_owned())
+}
+
+fn frame_format_hint(format: OutputFormat) -> &'static str {
+    match format {
+        OutputFormat::Auto => "美化：保持源格式；JPEG 按内容区域 SSIM 选质量，PNG 无损编码成品。",
+        OutputFormat::Jpg => "美化：透明源仍输出 PNG；JPEG 按内容区域 SSIM 选质量。",
+        OutputFormat::Png => "美化：PNG 无损编码成品；未达目标会提示，不回退丢掉边框。",
+        OutputFormat::Webp => "WebP 暂不支持（只做 JPEG / PNG）。",
+    }
 }
 
 fn format_hint(format: OutputFormat) -> &'static str {
@@ -2447,6 +2784,28 @@ fn format_bytes(bytes: u64) -> String {
         format!("{:.1} KB", value / KB)
     } else {
         format!("{:.2} MB", value / MB)
+    }
+}
+
+/// Signed size feedback: growth is never clamped away or mislabeled as a saving.
+fn size_change(original: u64, new_size: u64) -> String {
+    if original == new_size {
+        return "无变化".to_owned();
+    }
+    if original == 0 {
+        return format!("新增 {}", format_bytes(new_size));
+    }
+    let (label, percent) = if new_size < original {
+        ("省", u128::from(saved_percent(original, new_size)))
+    } else {
+        let percent = (u128::from(new_size - original) * 100 + u128::from(original) / 2)
+            / u128::from(original);
+        ("增大", percent)
+    };
+    if percent == 0 {
+        format!("{label} <1%")
+    } else {
+        format!("{label} {percent}%")
     }
 }
 
@@ -3438,6 +3797,224 @@ mod tests {
         ctx.frame(target, app);
     }
 
+    fn labeled_control_center(ctx: &cpui::Context, label: &str) -> (f32, f32) {
+        let tree = ctx.accessibility();
+        let (_, node) = tree
+            .nodes
+            .iter()
+            .find(|(_, node)| node.label() == Some(label) && node.bounds().is_some())
+            .unwrap_or_else(|| {
+                let labels: Vec<_> = tree
+                    .nodes
+                    .iter()
+                    .filter_map(|(_, node)| node.label())
+                    .collect();
+                panic!("no visible control {label:?}; labels: {labels:?}");
+            });
+        let bounds = node.bounds().unwrap();
+        (
+            ((bounds.x0 + bounds.x1) / 2.0) as f32,
+            ((bounds.y0 + bounds.y1) / 2.0) as f32,
+        )
+    }
+
+    fn click_labeled_control(
+        ctx: &mut cpui::Context,
+        target: &mut cpui::Offscreen,
+        app: &mut AnyPicApp,
+        label: &str,
+    ) {
+        let point = labeled_control_center(ctx, label);
+        let snapshot = target.snapshot();
+        assert!(point.0 >= 0.0 && point.0 < snapshot.width as f32, "{label}");
+        assert!(
+            point.1 >= 0.0 && point.1 < snapshot.height as f32,
+            "{label}"
+        );
+        click_frame(ctx, target, app, point);
+    }
+
+    fn card_ui_fixture(tag: &str) -> (PathBuf, AnyPicApp, Arc<Output>) {
+        let dir = temp_dir(tag);
+        let source = dir.join("source.png");
+        let prefs_path = dir.join("settings.json");
+        write_png(&source, [79, 70, 229, 255]);
+        prefs::save(&prefs_path, &Prefs::default()).unwrap();
+        let mut app = AnyPicApp::with_prefs(prefs_path);
+        app.add_paths(std::slice::from_ref(&source));
+        app.thumb_queue.clear();
+        app.items[0].thumb = Thumb::Ready(thumb::load(&source).unwrap());
+        let output = Arc::new(compress::compress_file(&source, &app.settings()).unwrap());
+        app.items[0].status = Status::Done(Arc::clone(&output));
+        app.stage = Stage::Done;
+        (dir, app, output)
+    }
+
+    // Optional evidence contains only synthetic test pixels, never the desktop or clipboard.
+    // Assertions still run when no output directory is supplied.
+    fn save_card_qa_png(name: &str, width: u32, height: u32, rgba: &[u8]) {
+        use std::io::Write as _;
+        let Some(dir) = std::env::var_os("ANYPIC_M6_SNAPSHOTS") else {
+            return;
+        };
+        let png = cpui_render::png::encode(width, height, rgba);
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(PathBuf::from(dir).join(format!("{name}.png")))
+            .unwrap();
+        file.write_all(&png).unwrap();
+    }
+
+    fn save_card_qa_frame(name: &str, target: &cpui::Offscreen) {
+        if std::env::var_os("ANYPIC_M6_SNAPSHOTS").is_none() {
+            return;
+        }
+        let snapshot = target.snapshot();
+        let rgba: Vec<u8> = snapshot
+            .pixels
+            .iter()
+            .flat_map(|pixel| {
+                [
+                    (pixel >> 16) as u8,
+                    (pixel >> 8) as u8,
+                    *pixel as u8,
+                    (pixel >> 24) as u8,
+                ]
+            })
+            .collect();
+        save_card_qa_png(name, snapshot.width, snapshot.height, &rgba);
+    }
+
+    #[test]
+    fn card_dialog_apply_is_wired_in_minimum_and_regular_cpui_windows() {
+        for (width, height, mut theme, name) in [
+            (
+                640.0,
+                520.0,
+                cpui::Theme::dark(),
+                "card-dialog-minimum-dark",
+            ),
+            (
+                860.0,
+                680.0,
+                cpui::Theme::light(),
+                "card-dialog-regular-light",
+            ),
+        ] {
+            // Test widget geometry and events without waiting for decoration animations.
+            // This is CPUI offscreen rendering, not native-window or system-theme acceptance.
+            theme.motion = 0.0;
+            let (dir, mut app, _) = card_ui_fixture(name);
+            let mut target = cpui::Offscreen::new(width, height, 1.0).unwrap();
+            let mut ctx = cpui::Context::new(theme);
+            ctx.frame(&mut target, &mut app);
+            click_labeled_control(&mut ctx, &mut target, &mut app, "美化…");
+            assert!(app.frame_draft.is_some() && !app.frame_enabled);
+            click_labeled_control(&mut ctx, &mut target, &mut app, "启用卡片美化");
+            assert!(app.frame_draft.unwrap().enabled && !app.frame_enabled);
+            click_labeled_control(&mut ctx, &mut target, &mut app, "纯色背景");
+            click_labeled_control(&mut ctx, &mut target, &mut app, "浅蓝");
+            assert_eq!(
+                app.frame_draft.unwrap().options.background,
+                frame::Background::Blue
+            );
+            assert_eq!(app.frame_options.background, frame::Background::Lavender);
+            ctx.frame(&mut target, &mut app);
+            save_card_qa_frame(name, &target);
+            click_labeled_control(&mut ctx, &mut target, &mut app, "应用");
+            assert!(app.frame_enabled && app.frame_draft.is_none());
+            assert_eq!(app.frame_options.background, frame::Background::Blue);
+            assert!(matches!(app.items[0].status, Status::Pending));
+            let restored = AnyPicApp::with_prefs(dir.join("settings.json"));
+            assert_eq!(restored.settings(), app.settings());
+            app.start_compress(Waker::new(|| {}));
+            finish_workers(&mut app);
+            assert!(matches!(&app.items[0].status, Status::Done(output) if output.frame_applied));
+            ctx.frame(&mut target, &mut app);
+            save_card_qa_frame(&format!("{name}-applied"), &target);
+            assert!(labeled_control_center(&ctx, "美化：开").0 < width);
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn card_dialog_cancel_escape_and_scrim_discard_drafts_in_cpui_frames() {
+        for dismissal in ["cancel", "escape", "scrim"] {
+            let (dir, mut app, output) = card_ui_fixture(&format!("card-dialog-{dismissal}"));
+            let prefs_path = dir.join("settings.json");
+            let before = std::fs::read(&prefs_path).unwrap();
+            let settings = app.settings();
+            let intent = app.copy_intent;
+            let mut theme = cpui::Theme::light();
+            theme.motion = 0.0;
+            let mut target = cpui::Offscreen::new(640.0, 520.0, 1.0).unwrap();
+            let mut ctx = cpui::Context::new(theme);
+            ctx.frame(&mut target, &mut app);
+            click_labeled_control(&mut ctx, &mut target, &mut app, "美化…");
+            click_labeled_control(&mut ctx, &mut target, &mut app, "启用卡片美化");
+            assert!(app.frame_draft.unwrap().enabled);
+            match dismissal {
+                "cancel" => click_labeled_control(&mut ctx, &mut target, &mut app, "取消"),
+                "escape" => {
+                    ctx.input.push_key(Key::Escape);
+                    ctx.frame(&mut target, &mut app);
+                }
+                "scrim" => click_frame(&mut ctx, &mut target, &mut app, (2.0, 2.0)),
+                _ => unreachable!(),
+            }
+            ctx.frame(&mut target, &mut app);
+            assert!(app.frame_draft.is_none(), "{dismissal}");
+            assert_eq!(app.settings(), settings, "{dismissal}");
+            assert_eq!(app.copy_intent, intent, "{dismissal}");
+            assert!(
+                matches!(&app.items[0].status, Status::Done(saved) if Arc::ptr_eq(saved, &output))
+            );
+            assert_eq!(std::fs::read(&prefs_path).unwrap(), before, "{dismissal}");
+            click_labeled_control(&mut ctx, &mut target, &mut app, "美化…");
+            assert!(
+                !app.frame_draft.unwrap().enabled,
+                "reopening must not revive the draft"
+            );
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn card_dialog_blocks_app_inputs_and_hotkey_in_cpui_frames() {
+        let (dir, mut app, _) = card_ui_fixture("card-dialog-inputs");
+        let dropped = dir.join("dropped.png");
+        write_png(&dropped, [20, 40, 60, 255]);
+        let mut theme = cpui::Theme::light();
+        theme.motion = 0.0;
+        let mut target = cpui::Offscreen::new(640.0, 520.0, 1.0).unwrap();
+        let mut ctx = cpui::Context::new(theme);
+        ctx.frame(&mut target, &mut app);
+        click_labeled_control(&mut ctx, &mut target, &mut app, "美化…");
+        ctx.input.dropped.push(dropped);
+        ctx.input.push_shortcut(Shortcut::command('v'));
+        app.hotkey_pending = true;
+        let frame = ctx.frame(&mut target, &mut app);
+        assert_eq!(app.items.len(), 1);
+        assert!(matches!(app.shot, ShotPhase::Idle));
+        assert!(!app.hotkey_pending && app.frame_draft.is_some());
+        assert!(
+            matches!(&app.notice, Some(Notice::Warn(text)) if text.contains("先应用或取消美化设置"))
+        );
+        assert!(frame.clipboard_image.is_none());
+        ctx.input.push_key(Key::Escape);
+        ctx.frame(&mut target, &mut app);
+        ctx.frame(&mut target, &mut app);
+        assert!(app.frame_draft.is_none());
+        assert_eq!(
+            app.items.len(),
+            1,
+            "blocked drops must not replay after dismissal"
+        );
+        assert!(matches!(app.shot, ShotPhase::Idle));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn retry_completion_does_not_move_keyboard_activation_to_clear() {
         let dir = temp_dir("retry-focus-frame");
@@ -3873,6 +4450,364 @@ mod tests {
     }
 
     #[test]
+    fn applying_card_style_invalidates_results_and_stale_copy_once() {
+        let dir = temp_dir("frame-apply");
+        let path = dir.join("source.png");
+        write_png(&path, [30, 60, 90, 255]);
+        let mut app = AnyPicApp::new();
+        app.add_paths(&[path]);
+        let output =
+            Arc::new(compress::compress_file(&app.items[0].path, &app.settings()).unwrap());
+        app.items[0].status = Status::Done(output);
+        app.items[0].exported = Exported::Yes(dir.join("previous.png"));
+        app.stage = Stage::Done;
+        let id = app.items[0].id;
+        let tx = fake_copy(&mut app, id);
+        let intent = app.copy_intent;
+        assert!(app.open_frame_settings());
+        app.frame_draft.as_mut().unwrap().enabled = true;
+        assert!(app.apply_frame_draft());
+        assert!(app.frame_enabled && app.settings().frame.is_some());
+        assert!(matches!(app.items[0].status, Status::Pending));
+        assert!(matches!(app.items[0].exported, Exported::No));
+        assert!(matches!(app.stage, Stage::Idle));
+        assert_eq!(app.copy_intent, intent + 1);
+        assert_eq!(app.settings(), app.last_settings);
+        assert!(
+            app.copy_task.is_some(),
+            "single-flight receiver must be retained"
+        );
+        tx.send(copy_done(tiny_png([20, 40, 60, 255]))).unwrap();
+        app.drain_copy();
+        assert!(app.copy_task.is_none() && app.pending_copy.is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn cancelled_card_draft_changes_neither_results_nor_saved_preferences() {
+        let dir = temp_dir("frame-cancel");
+        let path = dir.join("source.png");
+        let prefs_path = dir.join("settings.json");
+        write_png(&path, [30, 60, 90, 255]);
+        prefs::save(&prefs_path, &Prefs::default()).unwrap();
+        let before = std::fs::read(&prefs_path).unwrap();
+        let mut app = AnyPicApp::with_prefs(prefs_path.clone());
+        app.add_paths(&[path]);
+        let output =
+            Arc::new(compress::compress_file(&app.items[0].path, &app.settings()).unwrap());
+        app.items[0].status = Status::Done(Arc::clone(&output));
+        app.stage = Stage::Done;
+        let settings = app.settings();
+        let intent = app.copy_intent;
+        assert!(app.open_frame_settings());
+        let draft = app.frame_draft.as_mut().unwrap();
+        draft.enabled = true;
+        draft.options.background = frame::Background::Ink;
+        draft.options.shadow = true;
+        app.cancel_frame_draft();
+        app.sync_prefs();
+        assert!(app.frame_draft.is_none());
+        assert_eq!(app.settings(), settings);
+        assert_eq!(app.copy_intent, intent);
+        assert!(matches!(&app.items[0].status, Status::Done(saved) if Arc::ptr_eq(saved, &output)));
+        assert_eq!(std::fs::read(&prefs_path).unwrap(), before);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn hidden_card_presets_are_remembered_without_invalidating_disabled_results() {
+        let dir = temp_dir("frame-hidden");
+        let path = dir.join("source.png");
+        let prefs_path = dir.join("settings.json");
+        write_png(&path, [30, 60, 90, 255]);
+        let mut app = AnyPicApp::with_prefs(prefs_path.clone());
+        app.add_paths(&[path]);
+        let output =
+            Arc::new(compress::compress_file(&app.items[0].path, &app.settings()).unwrap());
+        app.items[0].status = Status::Done(Arc::clone(&output));
+        app.items[0].exported = Exported::Yes(dir.join("previous.png"));
+        app.stage = Stage::Exported;
+        let intent = app.copy_intent;
+        assert!(app.open_frame_settings());
+        let draft = app.frame_draft.as_mut().unwrap();
+        draft.options.background = frame::Background::Ink;
+        draft.options.shadow = true;
+        assert!(app.apply_frame_draft());
+        assert_eq!(app.settings().frame, None);
+        assert_eq!(app.copy_intent, intent);
+        assert!(matches!(&app.items[0].status, Status::Done(saved) if Arc::ptr_eq(saved, &output)));
+        assert!(matches!(app.items[0].exported, Exported::Yes(_)));
+        let before = std::fs::read(&prefs_path).unwrap();
+        let mut next = AnyPicApp::with_prefs(prefs_path.clone());
+        assert!(!next.frame_enabled);
+        assert_eq!(next.frame_options.background, frame::Background::Ink);
+        assert!(next.frame_options.shadow);
+        assert_eq!(next.settings(), next.last_settings);
+        next.sync_prefs();
+        assert_eq!(std::fs::read(&prefs_path).unwrap(), before);
+        assert!(next.open_frame_settings());
+        next.frame_draft.as_mut().unwrap().enabled = true;
+        assert!(next.apply_frame_draft());
+        assert_eq!(next.settings().frame, Some(next.frame_options));
+        assert!(AnyPicApp::with_prefs(prefs_path).frame_enabled);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn card_dialog_open_and_apply_recheck_busy_and_capture_guards() {
+        let mut app = AnyPicApp::new();
+        let (_tx, rx) = mpsc::channel();
+        app.stage = Stage::Compressing {
+            rx,
+            total: 1,
+            remaining: 1,
+        };
+        assert!(!app.open_frame_settings());
+        app.stage = Stage::Idle;
+        app.shot = ShotPhase::Capturing {
+            target: TargetMonitor {
+                bounds: Rect::new(0.0, 0.0, 100.0, 100.0),
+            },
+        };
+        assert!(!app.open_frame_settings());
+        app.shot = ShotPhase::Idle;
+        assert!(app.open_frame_settings());
+        assert!(!app.open_frame_settings());
+        app.frame_draft.as_mut().unwrap().enabled = true;
+        let (_tx, rx) = mpsc::channel();
+        app.stage = Stage::Exporting {
+            rx,
+            total: 1,
+            remaining: 1,
+            destination: "test".to_owned(),
+        };
+        assert!(!app.apply_frame_draft());
+        assert!(app.frame_draft.is_some() && !app.frame_enabled);
+        assert_eq!(app.settings().frame, None);
+    }
+
+    #[test]
+    fn card_save_failure_warns_but_effective_settings_remain_active() {
+        let dir = temp_dir("frame-save-failure");
+        let prefs_path = dir.join("settings.json");
+        std::fs::create_dir(&prefs_path).unwrap();
+        let mut app = AnyPicApp::with_prefs(prefs_path);
+        assert!(app.open_frame_settings());
+        app.frame_draft.as_mut().unwrap().enabled = true;
+        assert!(app.apply_frame_draft());
+        assert!(app.frame_enabled && app.settings().frame.is_some());
+        assert_eq!(app.prefs(), app.last_prefs);
+        assert!(matches!(&app.notice, Some(Notice::Warn(text)) if text.contains("设置保存失败")));
+        app.sync_prefs();
+        assert!(matches!(&app.notice, Some(Notice::Warn(text)) if text.contains("设置保存失败")));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn card_style_does_not_change_raw_screenshot_automatic_copy() {
+        let mut app = AnyPicApp::new();
+        app.frame_enabled = true;
+        app.frame_options.shadow = true;
+        let raw = tiny_png([20, 40, 60, 255]);
+        assert!(matches!(app.copy_screenshot(raw.clone()), Some(Ok(()))));
+        let pending = app.take_pending_copy().unwrap();
+        assert_eq!(pending.item_id, None);
+        assert_eq!(pending.image.png(), raw.as_slice());
+        assert_eq!(pending.image.size(), (6, 4));
+    }
+
+    #[test]
+    fn card_style_preview_is_bounded_cached_and_uses_no_queue_source() {
+        let mut app = AnyPicApp::new();
+        let mut draft = FrameDraft {
+            enabled: false,
+            options: frame::Options::default(),
+        };
+        app.refresh_frame_preview(draft);
+        let original_ptr = app
+            .frame_preview
+            .as_ref()
+            .unwrap()
+            .image
+            .as_ref()
+            .unwrap()
+            .rgba()
+            .as_ptr();
+        draft.options.background = frame::Background::Ink;
+        app.refresh_frame_preview(draft);
+        assert_eq!(
+            app.frame_preview
+                .as_ref()
+                .unwrap()
+                .image
+                .as_ref()
+                .unwrap()
+                .rgba()
+                .as_ptr(),
+            original_ptr
+        );
+        draft.enabled = true;
+        draft.options.padding = frame::Padding::Wide;
+        draft.options.shadow = true;
+        app.refresh_frame_preview(draft);
+        let preview = app.frame_preview.as_ref().unwrap();
+        assert_eq!(preview.style, Some(draft.options));
+        let image = preview.image.as_ref().unwrap();
+        assert!(image.size().0 > 400 && image.rgba().len() < 4 * 1024 * 1024);
+        let ptr = image.rgba().as_ptr();
+        app.refresh_frame_preview(draft);
+        assert_eq!(
+            app.frame_preview
+                .as_ref()
+                .unwrap()
+                .image
+                .as_ref()
+                .unwrap()
+                .rgba()
+                .as_ptr(),
+            ptr
+        );
+        assert!(app.items.is_empty());
+        for background in [
+            frame::Background::Mist,
+            frame::Background::Ink,
+            frame::Background::Lavender,
+            frame::Background::Blue,
+        ] {
+            let options = frame::Options {
+                background,
+                shadow: true,
+                ..frame::Options::default()
+            };
+            let sample = style_preview(Some(options)).unwrap();
+            let (width, height) = sample.size();
+            save_card_qa_png(
+                &format!("style-{}", background.as_str()),
+                width,
+                height,
+                sample.rgba(),
+            );
+        }
+    }
+
+    #[test]
+    fn framed_row_copy_and_export_share_one_result_and_never_overwrite_source() {
+        let dir = temp_dir("frame-copy-export");
+        let path = dir.join("source.png");
+        write_png(&path, [30, 60, 90, 255]);
+        let original = std::fs::read(&path).unwrap();
+        let mut app = AnyPicApp::new();
+        app.add_paths(std::slice::from_ref(&path));
+        assert!(app.open_frame_settings());
+        app.frame_draft.as_mut().unwrap().enabled = true;
+        assert!(app.apply_frame_draft());
+        app.start_compress(Waker::new(|| {}));
+        finish_workers(&mut app);
+        let Status::Done(output) = &app.items[0].status else {
+            panic!("processing failed");
+        };
+        let output = Arc::clone(output);
+        assert!(output.frame_applied && !output.kept_original);
+        let id = app.items[0].id;
+        app.start_copy(id, Waker::new(|| {}));
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while app.copy_task.is_some() {
+            app.drain_copy();
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let pending = app.take_pending_copy().expect("PNG copy result");
+        assert_eq!(pending.image.png(), output.bytes.as_slice());
+        assert_eq!(pending.image.size(), (output.width, output.height));
+        app.start_export(Waker::new(|| {}));
+        finish_workers(&mut app);
+        let Exported::Yes(exported) = &app.items[0].exported else {
+            panic!("export failed");
+        };
+        assert_ne!(exported, &path);
+        assert_eq!(std::fs::read(exported).unwrap(), output.bytes);
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn size_feedback_labels_growth_small_changes_and_zero_base_honestly() {
+        assert_eq!(size_change(1000, 500), "省 50%");
+        assert_eq!(size_change(1000, 1500), "增大 50%");
+        assert_eq!(size_change(1000, 1000), "无变化");
+        assert_eq!(size_change(1000, 999), "省 <1%");
+        assert_eq!(size_change(1000, 1001), "增大 <1%");
+        assert_eq!(size_change(0, 10), "新增 10 B");
+        assert_eq!(size_change(0, 0), "无变化");
+        assert!(size_change(1, u64::MAX).starts_with("增大 "));
+    }
+
+    #[test]
+    fn framed_rows_and_mixed_summary_label_growth_and_missed_targets() {
+        let dir = temp_dir("frame-size-summary");
+        let paths: Vec<_> = ["grown.png", "reduced.png", "failed.png"]
+            .into_iter()
+            .map(|name| {
+                let path = dir.join(name);
+                write_png(&path, [30, 60, 90, 255]);
+                path
+            })
+            .collect();
+        let mut app = AnyPicApp::new();
+        app.add_paths(&paths);
+        let mut grown = compress::compress_file(
+            &paths[0],
+            &Settings {
+                frame: Some(frame::Options::default()),
+                ..app.settings()
+            },
+        )
+        .unwrap();
+        let mut reduced = compress::compress_file(&paths[1], &app.settings()).unwrap();
+        // Metadata-only fixtures: the text renderer does not decode these byte buffers.
+        grown.bytes.resize(2000, 0);
+        grown.target_missed = true;
+        reduced.bytes.resize(500, 0);
+        reduced.kept_original = false;
+        app.items[0].original_bytes = 1000;
+        app.items[1].original_bytes = 1000;
+        app.items[2].original_bytes = 10_000;
+        app.items[0].status = Status::Done(Arc::new(grown));
+        app.items[1].status = Status::Done(Arc::new(reduced));
+        app.items[2].status = Status::Failed("unreadable test input".to_owned());
+        app.stage = Stage::Done;
+        let detail = item_detail(&app.items[0]);
+        assert!(
+            detail.contains("增大 100%") && detail.contains("已美化"),
+            "{detail}"
+        );
+        assert!(
+            detail.contains("88×72") && detail.contains("未达目标"),
+            "{detail}"
+        );
+        assert!(!detail.contains("未压小"), "{detail}");
+        let reduced = item_detail(&app.items[1]);
+        assert!(
+            reduced.contains("省 50%") && !reduced.contains("已美化"),
+            "{reduced}"
+        );
+        let summary = app.footer_summary();
+        assert!(
+            summary.contains("完成 2/3 张") && summary.contains("增大 25%"),
+            "{summary}"
+        );
+        assert!(
+            summary.contains("已美化 1 张") && summary.contains("1 张未达目标"),
+            "{summary}"
+        );
+        assert!(
+            summary.contains("1 张失败") && !summary.contains("省 0%"),
+            "{summary}"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn default_settings_and_diffing() {
         let app = AnyPicApp::new();
         assert_eq!(app.settings().format, OutputFormat::Auto);
@@ -3922,6 +4857,7 @@ mod tests {
             target_missed: false,
             alpha_to_png: false,
             resized: false,
+            frame_applied: false,
         };
         assert_eq!(
             quality_tooltip(&base).as_deref(),

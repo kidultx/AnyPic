@@ -98,33 +98,7 @@ where
 /// mask with corner radius `radius`, anti-aliased over one pixel; RGB is left untouched. Only
 /// the corners change: the straight edges and the middle stay as they are.
 pub fn round_corners(rgba: &mut [u8], w: u32, h: u32, radius: f32) {
-    if w == 0 || h == 0 || rgba.len() != (w as usize * h as usize * 4) {
-        return;
-    }
-    let r = radius.clamp(0.0, w.min(h) as f32 / 2.0);
-    if r <= 0.0 {
-        return;
-    }
-    let (wf, hf) = (w as f32, h as f32);
-    for y in 0..h {
-        let py = y as f32 + 0.5;
-        // The corner circle's centre for this row: clamped to the inner rectangle.
-        let cy = py.clamp(r, hf - r);
-        for x in 0..w {
-            let px = x as f32 + 0.5;
-            let cx = px.clamp(r, wf - r);
-            let (dx, dy) = (px - cx, py - cy);
-            if dx == 0.0 && dy == 0.0 {
-                continue; // in the middle: fully inside
-            }
-            let dist = (dx * dx + dy * dy).sqrt();
-            let coverage = (r - dist + 0.5).clamp(0.0, 1.0);
-            if coverage < 1.0 {
-                let alpha = &mut rgba[((y * w + x) * 4 + 3) as usize];
-                *alpha = (f32::from(*alpha) * coverage).round() as u8;
-            }
-        }
-    }
+    crate::frame::round_corners(rgba, w, h, radius);
 }
 
 /// Decodes the file at `path` and renders its thumbnail. JPEG and PNG, identified by content

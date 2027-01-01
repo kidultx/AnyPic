@@ -15,7 +15,7 @@ use image::codecs::png::{CompressionType, FilterType as PngFilter, PngEncoder};
 use image::imageops::FilterType;
 use image::{DynamicImage, ExtendedColorType, ImageEncoder, ImageFormat, RgbImage};
 
-use crate::ssim;
+use crate::{frame, ssim};
 
 /// Lowest JPEG quality the auto-quality and target-size searches may go down to.
 pub const MIN_QUALITY: u8 = 30;
@@ -46,6 +46,8 @@ pub struct Settings {
     pub resize_long_edge: Option<u32>,
     /// Upper bound in bytes (JPEG only; PNG is lossless and can only report a miss).
     pub target_bytes: Option<u64>,
+    /// Active pixel editing; `None` preserves the compression-only contracts.
+    pub frame: Option<frame::Options>,
 }
 
 /// Output codec of a result.
@@ -130,9 +132,9 @@ pub struct Output {
     /// Quality the auto-quality search picked on its own. Equal to `quality` unless a target
     /// size forced it down; `None` for PNG or a kept original.
     pub auto_quality: Option<u8>,
-    /// SSIM between the pixels handed to the encoder and the decoded output (JPEG only; `None`
-    /// for PNG or a kept original). Auto quality keeps it >= [`TARGET_SSIM`]; a binding target
-    /// size may push it lower.
+    /// SSIM between encoder input and decoded JPEG (content region only for a framed result).
+    /// `None` for PNG or a kept original. Auto quality searches for [`TARGET_SSIM`]; the quality
+    /// ceiling or a binding byte target can still leave the measured score below it.
     pub ssim: Option<f64>,
     /// Re-encoding was not smaller, so `bytes` is the original file. UI marks 「未压小」.
     pub kept_original: bool,
@@ -140,8 +142,10 @@ pub struct Output {
     pub target_missed: bool,
     /// JPG was requested, but the source has transparency, so PNG was produced instead.
     pub alpha_to_png: bool,
-    /// Pixels were downscaled to the requested long edge.
+    /// Content pixels were downscaled (with framing, the cap applies to the final canvas).
     pub resized: bool,
+    /// A real card was rendered; its result is kept even when larger than the source.
+    pub frame_applied: bool,
 }
 
 /// Reads the file and compresses it. Thin wrapper over [`compress_bytes`].
@@ -180,20 +184,28 @@ pub fn compress_bytes(original: &[u8], settings: &Settings) -> Result<Output, Co
     };
     let alpha_to_png = settings.format == OutputFormat::Jpg && alpha;
 
-    // Downscale with Lanczos when the long edge exceeds the requested cap; never upscale.
-    let longest = decoded.width().max(decoded.height());
-    let (decoded, resized) = match settings.resize_long_edge {
-        Some(edge) if edge >= 1 && longest > edge => {
-            let (nw, nh) = scaled_dims(decoded.width(), decoded.height(), edge);
-            (decoded.resize_exact(nw, nh, FilterType::Lanczos3), true)
-        }
-        _ => (decoded, false),
+    // Editing is deliberately separate: resize fits the whole card and the original-byte
+    // fallback below must not erase a requested frame. Compression-only behavior is unchanged.
+    let (decoded, resized, content_rect) = if let Some(options) = settings.frame {
+        let framed = frame::apply(decoded, options, settings.resize_long_edge)
+            .map_err(|error| CompressError::Encode(format!("美化失败：{error}")))?;
+        (framed.image, framed.resized, Some(framed.content_rect))
+    } else {
+        let longest = decoded.width().max(decoded.height());
+        let (decoded, resized) = match settings.resize_long_edge {
+            Some(edge) if edge >= 1 && longest > edge => {
+                let (nw, nh) = scaled_dims(decoded.width(), decoded.height(), edge);
+                (decoded.resize_exact(nw, nh, FilterType::Lanczos3), true)
+            }
+            _ => (decoded, false),
+        };
+        (decoded, resized, None)
     };
     let (width, height) = (decoded.width(), decoded.height());
 
     let (bytes, auto_quality, quality, ssim, target_missed) = match codec {
         Codec::Jpeg => {
-            let picked = encode_jpeg_auto(&decoded, settings.target_bytes)?;
+            let picked = encode_jpeg_auto(&decoded, settings.target_bytes, content_rect)?;
             (
                 picked.bytes,
                 Some(picked.auto_quality),
@@ -211,8 +223,9 @@ pub fn compress_bytes(original: &[u8], settings: &Settings) -> Result<Output, Co
         }
     };
 
-    // Honest handling: if re-encoding did not get smaller, keep the original file untouched.
-    if bytes.len() >= original.len() {
+    // Compression-only keeps the untouched original if it is smaller. Active card editing may
+    // legitimately grow the file and must never silently discard the requested effect.
+    if content_rect.is_none() && bytes.len() >= original.len() {
         let target_missed = settings
             .target_bytes
             .is_some_and(|t| original.len() as u64 > t);
@@ -228,6 +241,7 @@ pub fn compress_bytes(original: &[u8], settings: &Settings) -> Result<Output, Co
             target_missed,
             alpha_to_png: false,
             resized: false,
+            frame_applied: false,
         });
     }
 
@@ -243,6 +257,7 @@ pub fn compress_bytes(original: &[u8], settings: &Settings) -> Result<Output, Co
         target_missed,
         alpha_to_png,
         resized,
+        frame_applied: content_rect.is_some(),
     })
 }
 
@@ -272,6 +287,7 @@ struct JpegResult {
 fn encode_jpeg_auto(
     img: &DynamicImage,
     target_bytes: Option<u64>,
+    content_rect: Option<frame::Rect>,
 ) -> Result<JpegResult, CompressError> {
     // Borrow the RGB pixels when the decoded image already is RGB8 (JPEG and opaque PNG always
     // are); converting would clone the whole bitmap, which matters for 6+ MP photos.
@@ -283,9 +299,12 @@ fn encode_jpeg_auto(
             &converted
         }
     };
-    let prepared = ssim::Prepared::new(rgb)
-        .ok_or_else(|| CompressError::Encode("图像为空，无法计算 SSIM".to_owned()))?;
-    let (bytes, auto_quality, auto_score) = auto_quality(rgb, &prepared)?;
+    let prepared = match content_rect {
+        Some(rect) => ssim::Prepared::new_region(rgb, rect.x, rect.y, rect.width, rect.height),
+        None => ssim::Prepared::new(rgb),
+    }
+    .ok_or_else(|| CompressError::Encode("图像为空或内容区域无效，无法计算 SSIM".to_owned()))?;
+    let (bytes, auto_quality, auto_score) = auto_quality(rgb, &prepared, content_rect)?;
     let picked = |bytes, quality, ssim, target_missed| JpegResult {
         bytes,
         quality,
@@ -308,7 +327,7 @@ fn encode_jpeg_auto(
     let (mut lo, mut hi) = (MIN_QUALITY, auto_quality);
     let mut lo_bytes = encode_jpeg(rgb, MIN_QUALITY)?;
     if lo_bytes.len() as u64 > target {
-        let score = ssim_of(&prepared, &lo_bytes)?;
+        let score = ssim_of(&prepared, &lo_bytes, content_rect)?;
         return Ok(picked(lo_bytes, MIN_QUALITY, score, true));
     }
     while hi - lo > 1 {
@@ -321,7 +340,7 @@ fn encode_jpeg_auto(
             hi = mid;
         }
     }
-    let score = ssim_of(&prepared, &lo_bytes)?;
+    let score = ssim_of(&prepared, &lo_bytes, content_rect)?;
     Ok(picked(lo_bytes, lo, score, false))
 }
 
@@ -334,10 +353,11 @@ fn encode_jpeg_auto(
 fn auto_quality(
     rgb: &RgbImage,
     prepared: &ssim::Prepared,
+    content_rect: Option<frame::Rect>,
 ) -> Result<(Vec<u8>, u8, f64), CompressError> {
     let probe = |q: u8| -> Result<(Vec<u8>, f64), CompressError> {
         let bytes = encode_jpeg(rgb, q)?;
-        let score = ssim_of(prepared, &bytes)?;
+        let score = ssim_of(prepared, &bytes, content_rect)?;
         Ok((bytes, score))
     };
 
@@ -368,7 +388,11 @@ fn auto_quality(
 }
 
 /// SSIM between the pixels handed to the encoder and the decoded JPEG output.
-fn ssim_of(prepared: &ssim::Prepared, jpeg: &[u8]) -> Result<f64, CompressError> {
+fn ssim_of(
+    prepared: &ssim::Prepared,
+    jpeg: &[u8],
+    content_rect: Option<frame::Rect>,
+) -> Result<f64, CompressError> {
     let decoded = image::load_from_memory_with_format(jpeg, ImageFormat::Jpeg)
         .map_err(|e| CompressError::Decode(e.to_string()))?;
     // JPEG decodes to RGB8 already; avoid `to_rgb8()`'s full-buffer clone when we can.
@@ -380,9 +404,11 @@ fn ssim_of(prepared: &ssim::Prepared, jpeg: &[u8]) -> Result<f64, CompressError>
             &converted
         }
     };
-    prepared
-        .compare(rgb)
-        .ok_or_else(|| CompressError::Encode("图像为空，无法计算 SSIM".to_owned()))
+    match content_rect {
+        Some(rect) => prepared.compare_region(rgb, rect.x, rect.y, rect.width, rect.height),
+        None => prepared.compare(rgb),
+    }
+    .ok_or_else(|| CompressError::Encode("图像为空或内容区域无效，无法计算 SSIM".to_owned()))
 }
 
 /// JPEG encode with optimized Huffman tables and 4:2:0 chroma subsampling — the usual trade-off
@@ -503,6 +529,7 @@ mod tests {
             format,
             resize_long_edge: None,
             target_bytes: None,
+            frame: None,
         }
     }
 
@@ -805,6 +832,7 @@ mod tests {
             format: OutputFormat::Jpg,
             resize_long_edge: Some(200),
             target_bytes: None,
+            frame: None,
         };
         let out = compress_bytes(&source, &s).unwrap();
         assert!(out.resized);
@@ -825,6 +853,7 @@ mod tests {
             format: OutputFormat::Png,
             resize_long_edge: Some(3840),
             target_bytes: None,
+            frame: None,
         };
         let out = compress_bytes(&source, &s).unwrap();
         assert!(!out.resized);
@@ -852,6 +881,7 @@ mod tests {
             format: OutputFormat::Jpg,
             resize_long_edge: Some(100),
             target_bytes: None,
+            frame: None,
         };
         let out = compress_bytes(&source, &s).unwrap();
         assert!(out.resized);
@@ -871,6 +901,7 @@ mod tests {
             format: OutputFormat::Jpg,
             resize_long_edge: Some(32),
             target_bytes: None,
+            frame: None,
         };
         let out = compress_bytes(&source, &s).unwrap();
         assert!(
@@ -900,6 +931,7 @@ mod tests {
             format: OutputFormat::Jpg,
             resize_long_edge: None,
             target_bytes: Some(target),
+            frame: None,
         };
         let out = compress_bytes(&source, &s).unwrap();
         assert!(!out.kept_original);
@@ -941,6 +973,7 @@ mod tests {
             format: OutputFormat::Jpg,
             resize_long_edge: None,
             target_bytes: Some(auto.bytes.len() as u64),
+            frame: None,
         };
         let out = compress_bytes(&source, &s).unwrap();
         assert_eq!(
@@ -960,6 +993,7 @@ mod tests {
             format: OutputFormat::Jpg,
             resize_long_edge: None,
             target_bytes: Some(10),
+            frame: None,
         };
         let out = compress_bytes(&source, &s).unwrap();
         assert!(out.target_missed);
@@ -984,6 +1018,7 @@ mod tests {
             format: OutputFormat::Png,
             resize_long_edge: None,
             target_bytes: Some(10),
+            frame: None,
         };
         let out = compress_bytes(&source, &s).unwrap();
         assert_eq!(out.codec, Codec::Png);
@@ -1071,6 +1106,138 @@ mod tests {
         let out = compress_bytes(&source, &settings(OutputFormat::Jpg)).unwrap();
         assert!(!out.kept_original);
         assert_eq!(jpeg_sampling_factors(&out.bytes), [0x22, 0x11, 0x11]);
+    }
+
+    #[test]
+    fn active_card_keeps_the_effect_even_when_the_result_grows() {
+        let source = png_bytes(&DynamicImage::ImageRgb8(RgbImage::from_pixel(
+            1,
+            1,
+            image::Rgb([80, 90, 100]),
+        )));
+        let s = Settings {
+            frame: Some(frame::Options::default()),
+            target_bytes: Some(1),
+            ..settings(OutputFormat::Png)
+        };
+        let out = compress_bytes(&source, &s).unwrap();
+        assert!(out.frame_applied && !out.kept_original);
+        assert!(
+            out.bytes.len() > source.len(),
+            "tiny PNG should grow: {} -> {}",
+            source.len(),
+            out.bytes.len()
+        );
+        assert!(out.width > 1 && out.height > 1);
+        assert!(out.target_missed);
+        assert_eq!(out.codec, Codec::Png);
+    }
+
+    #[test]
+    fn framed_png_losslessly_encodes_the_rendered_pixels() {
+        let original_image = transparent_image(80, 60);
+        let source = png_bytes(&original_image);
+        let options = frame::Options {
+            shadow: true,
+            ..frame::Options::default()
+        };
+        let expected =
+            frame::apply(image::load_from_memory(&source).unwrap(), options, None).unwrap();
+        let s = Settings {
+            frame: Some(options),
+            ..settings(OutputFormat::Png)
+        };
+        let out = compress_bytes(&source, &s).unwrap();
+        let decoded = image::load_from_memory(&out.bytes).unwrap();
+        assert!(out.frame_applied && !out.kept_original);
+        assert_eq!(
+            (out.width, out.height),
+            (expected.image.width(), expected.image.height())
+        );
+        assert_eq!(decoded.to_rgba8(), expected.image.to_rgba8());
+        assert!(!out.resized);
+    }
+
+    #[test]
+    fn framing_does_not_silently_remove_source_alpha_codec_safeguard() {
+        let source = png_bytes(&transparent_image(80, 60));
+        let s = Settings {
+            frame: Some(frame::Options::default()),
+            ..settings(OutputFormat::Jpg)
+        };
+        let out = compress_bytes(&source, &s).unwrap();
+        assert_eq!(out.codec, Codec::Png);
+        assert!(out.alpha_to_png && out.frame_applied && !out.kept_original);
+        assert!(
+            image::load_from_memory(&out.bytes)
+                .unwrap()
+                .to_rgba8()
+                .pixels()
+                .all(|pixel| pixel.0[3] == 255)
+        );
+    }
+
+    #[test]
+    fn framed_canvas_obeys_resize_cap_and_does_not_modify_source_file() {
+        let dir =
+            std::env::temp_dir().join(format!("anypic-frame-pipeline-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("source.png");
+        let source = png_bytes(&synthetic_photo(400, 260));
+        fs::write(&path, &source).unwrap();
+        let s = Settings {
+            resize_long_edge: Some(200),
+            frame: Some(frame::Options::default()),
+            ..settings(OutputFormat::Png)
+        };
+        let out = compress_file(&path, &s).unwrap();
+        assert!(out.frame_applied && out.resized);
+        assert!(out.width.max(out.height) <= 200);
+        let decoded = image::load_from_memory(&out.bytes).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (out.width, out.height));
+        assert_eq!(fs::read(&path).unwrap(), source);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn framed_jpeg_reports_content_region_ssim_not_background_average() {
+        let source = jpeg_bytes(&sine_noise(160, 120, 1), 97);
+        let options = frame::Options {
+            padding: frame::Padding::Wide,
+            ..frame::Options::default()
+        };
+        let expected =
+            frame::apply(image::load_from_memory(&source).unwrap(), options, None).unwrap();
+        let s = Settings {
+            frame: Some(options),
+            ..settings(OutputFormat::Jpg)
+        };
+        let out = compress_bytes(&source, &s).unwrap();
+        let rect = expected.content_rect;
+        let reference = expected.image.to_rgb8();
+        let result = image::load_from_memory(&out.bytes).unwrap().to_rgb8();
+        let measured =
+            ssim::Prepared::new_region(&reference, rect.x, rect.y, rect.width, rect.height)
+                .unwrap()
+                .compare_region(&result, rect.x, rect.y, rect.width, rect.height)
+                .unwrap();
+        assert!((out.ssim.unwrap() - measured).abs() < 1e-12);
+        assert!(out.frame_applied && !out.kept_original);
+        assert_eq!(out.codec, Codec::Jpeg);
+        assert!((MIN_QUALITY..=MAX_QUALITY).contains(&out.quality.unwrap()));
+    }
+
+    #[test]
+    fn impossible_framed_size_returns_an_error_instead_of_original_bytes() {
+        let source = png_bytes(&synthetic_photo(8, 8));
+        let s = Settings {
+            frame: Some(frame::Options::default()),
+            resize_long_edge: Some(1),
+            ..settings(OutputFormat::Png)
+        };
+        assert!(
+            matches!(compress_bytes(&source, &s), Err(CompressError::Encode(message)) if message.contains("美化"))
+        );
     }
 
     #[test]

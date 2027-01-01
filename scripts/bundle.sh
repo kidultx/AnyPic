@@ -24,8 +24,8 @@ MIN_MACOS="13.0"
 MAKE_DMG=1
 [ "${1:-}" = "--no-dmg" ] && MAKE_DMG=0
 
-echo "==> cargo build --release"
-cargo build --release
+echo "==> cargo build --release --locked"
+cargo build --release --locked
 
 echo "==> assembling $APP (version $VERSION)"
 rm -rf "$APP"

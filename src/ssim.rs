@@ -30,6 +30,51 @@ pub struct Prepared {
     mean_sq: Vec<f64>,
 }
 
+/// Borrowed rectangular RGB view. Row slices retain the original image stride: quality probes
+/// never allocate a full-sized cropped bitmap just to ignore the decorative background.
+#[derive(Clone, Copy)]
+struct View<'a> {
+    image: &'a RgbImage,
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+}
+
+impl<'a> View<'a> {
+    fn full(image: &'a RgbImage) -> Self {
+        Self {
+            image,
+            x: 0,
+            y: 0,
+            width: image.width(),
+            height: image.height(),
+        }
+    }
+
+    fn region(image: &'a RgbImage, x: u32, y: u32, width: u32, height: u32) -> Option<Self> {
+        if width == 0
+            || height == 0
+            || x.checked_add(width)? > image.width()
+            || y.checked_add(height)? > image.height()
+        {
+            return None;
+        }
+        Some(Self {
+            image,
+            x,
+            y,
+            width,
+            height,
+        })
+    }
+
+    fn row(self, y: u32) -> &'a [u8] {
+        let start = ((self.y + y) as usize * self.image.width() as usize + self.x as usize) * 3;
+        &self.image.as_raw()[start..start + self.width as usize * 3]
+    }
+}
+
 impl Prepared {
     /// Prepares `img` at the SSIM working size (long edge capped at 1024 px). `None` for an
     /// empty image.
@@ -38,10 +83,18 @@ impl Prepared {
             return None;
         }
         let (w, h) = cap_size(img.width(), img.height());
-        Some(Self::from_size(img, w, h))
+        Some(Self::from_size(View::full(img), w, h))
     }
 
-    fn from_size(img: &RgbImage, w: u32, h: u32) -> Self {
+    /// Prepares only the encoder's content rectangle, excluding any frame background.
+    /// Invalid / empty rectangles are rejected before sampling.
+    pub fn new_region(img: &RgbImage, x: u32, y: u32, width: u32, height: u32) -> Option<Self> {
+        let view = View::region(img, x, y, width, height)?;
+        let (w, h) = cap_size(width, height);
+        Some(Self::from_size(view, w, h))
+    }
+
+    fn from_size(img: View<'_>, w: u32, h: u32) -> Self {
         let plane = gray_at(img, w, h);
         let (wu, hu) = (w as usize, h as usize);
         let mean = blur_plane(&plane, wu, hu);
@@ -62,6 +115,22 @@ impl Prepared {
         if other.width() == 0 || other.height() == 0 {
             return None;
         }
+        Some(self.compare_view(View::full(other)))
+    }
+
+    /// Compares the same content rectangle in a decoded JPEG without cloning a crop.
+    pub fn compare_region(
+        &self,
+        other: &RgbImage,
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+    ) -> Option<f64> {
+        Some(self.compare_view(View::region(other, x, y, width, height)?))
+    }
+
+    fn compare_view(&self, other: View<'_>) -> f64 {
         let (wu, hu) = (self.w as usize, self.h as usize);
         let plane_b = gray_at(other, self.w, self.h);
         let mean_b = blur_plane(&plane_b, wu, hu);
@@ -86,7 +155,7 @@ impl Prepared {
             let denominator = (ma * ma + mb * mb + C1) * (va + vb + C2);
             total += numerator / denominator;
         }
-        Some((total / plane_b.len() as f64).clamp(0.0, 1.0))
+        (total / plane_b.len() as f64).clamp(0.0, 1.0)
     }
 }
 
@@ -107,7 +176,7 @@ pub fn ssim(a: &RgbImage, b: &RgbImage) -> Option<f64> {
         (aw, ah)
     };
     let (w, h) = cap_size(w, h);
-    Prepared::from_size(a, w, h).compare(b)
+    Prepared::from_size(View::full(a), w, h).compare(b)
 }
 
 /// Working size for an image: long edge capped at `MAX_SIDE`, aspect kept (integer division,
@@ -125,8 +194,10 @@ fn cap_size(w: u32, h: u32) -> (u32, u32) {
 }
 
 /// Rec. 709 luma, one float per pixel.
-fn gray_plane(img: &RgbImage) -> Vec<f64> {
-    img.pixels().map(|p| luma(p.0)).collect()
+fn gray_plane(img: View<'_>) -> Vec<f64> {
+    (0..img.height)
+        .flat_map(|y| img.row(y).as_chunks::<3>().0.iter().map(|p| luma(*p)))
+        .collect()
 }
 
 fn luma(p: [u8; 3]) -> f64 {
@@ -134,10 +205,8 @@ fn luma(p: [u8; 3]) -> f64 {
 }
 
 /// Luma of one source row, one float per pixel.
-fn gray_row(img: &RgbImage, y: u32) -> Vec<f64> {
-    let w = img.width() as usize;
-    let start = y as usize * w * 3;
-    img.as_raw()[start..start + w * 3]
+fn gray_row(img: View<'_>, y: u32) -> Vec<f64> {
+    img.row(y)
         .as_chunks::<3>()
         .0
         .iter()
@@ -146,8 +215,8 @@ fn gray_row(img: &RgbImage, y: u32) -> Vec<f64> {
 }
 
 /// The luma plane of `img` resampled to `w × h` with Lanczos-3 (no-op when already that size).
-fn gray_at(img: &RgbImage, w: u32, h: u32) -> Vec<f64> {
-    if img.width() == w && img.height() == h {
+fn gray_at(img: View<'_>, w: u32, h: u32) -> Vec<f64> {
+    if img.width == w && img.height == h {
         return gray_plane(img);
     }
     resample_gray(img, w as usize, h as usize)
@@ -157,8 +226,8 @@ fn gray_at(img: &RgbImage, w: u32, h: u32) -> Vec<f64> {
 /// horizontal. Source rows are turned into luma only while the vertical window still needs
 /// them, so a 12 MP photo never materialises a full-resolution float plane (that alone would be
 /// ~100 MB); the rows in flight are a few dozen at most.
-fn resample_gray(img: &RgbImage, dw: usize, dh: usize) -> Vec<f64> {
-    let (sw, sh) = (img.width() as usize, img.height() as usize);
+fn resample_gray(img: View<'_>, dw: usize, dh: usize) -> Vec<f64> {
+    let (sw, sh) = (img.width as usize, img.height as usize);
     let x_taps = lanczos_taps(sw, dw);
     let y_taps = lanczos_taps(sh, dh);
 
@@ -462,9 +531,9 @@ mod tests {
             (1600, 1200, 1024, 768),
         ] {
             let img = textured(sw, sh);
-            let streamed = gray_at(&img, dw, dh);
+            let streamed = gray_at(View::full(&img), dw, dh);
             let reference = resample_lanczos(
-                &gray_plane(&img),
+                &gray_plane(View::full(&img)),
                 sw as usize,
                 sh as usize,
                 dw as usize,
@@ -477,6 +546,77 @@ mod tests {
                 .map(|(a, b)| (a - b).abs())
                 .fold(0.0, f64::max);
             assert!(worst < 1e-9, "{sw}x{sh} -> {dw}x{dh}: max diff {worst}");
+        }
+    }
+
+    #[test]
+    fn region_views_match_explicit_crops_including_capped_and_narrow_images() {
+        for (cw, ch, x, y, w, h) in [
+            (200, 150, 50, 20, 80, 60),
+            (1500, 160, 75, 10, 1300, 120),
+            (37, 79, 3, 4, 1, 63),
+        ] {
+            let a = textured(cw, ch);
+            let mut b = a.clone();
+            for cy in y..y + h {
+                for cx in x..x + w {
+                    let pixel = b.get_pixel_mut(cx, cy);
+                    pixel.0[1] = pixel.0[1].saturating_add(7);
+                }
+            }
+            let crop_a = image::imageops::crop_imm(&a, x, y, w, h).to_image();
+            let crop_b = image::imageops::crop_imm(&b, x, y, w, h).to_image();
+            let expected = Prepared::new(&crop_a).unwrap().compare(&crop_b).unwrap();
+            let prepared = Prepared::new_region(&a, x, y, w, h).unwrap();
+            let actual = prepared.compare_region(&b, x, y, w, h).unwrap();
+            assert!(
+                (actual - expected).abs() < 1e-12,
+                "{w}x{h}: {actual} vs {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn uniform_background_cannot_inflate_content_region_score() {
+        let content = textured(64, 48);
+        let mut a = RgbImage::from_pixel(256, 192, Rgb([238, 242, 255]));
+        let mut b = a.clone();
+        for y in 0..48 {
+            for x in 0..64 {
+                let pixel = content.get_pixel(x, y);
+                a.put_pixel(x + 96, y + 72, *pixel);
+                b.put_pixel(x + 96, y + 72, Rgb(pixel.0.map(|v| 255 - v)));
+            }
+        }
+        let region = Prepared::new_region(&a, 96, 72, 64, 48)
+            .unwrap()
+            .compare_region(&b, 96, 72, 64, 48)
+            .unwrap();
+        let whole = Prepared::new(&a).unwrap().compare(&b).unwrap();
+        assert!(whole > region + 0.2, "whole {whole}, content {region}");
+        let distorted = image::imageops::crop_imm(&b, 96, 72, 64, 48).to_image();
+        let direct = Prepared::new(&content)
+            .unwrap()
+            .compare(&distorted)
+            .unwrap();
+        assert!((region - direct).abs() < 1e-12);
+    }
+
+    #[test]
+    fn empty_overflowing_or_out_of_bounds_regions_have_no_score() {
+        let img = textured(32, 24);
+        let prepared = Prepared::new(&img).unwrap();
+        for (x, y, w, h) in [
+            (0, 0, 0, 1),
+            (0, 0, 1, 0),
+            (32, 0, 1, 1),
+            (0, 24, 1, 1),
+            (30, 20, 3, 4),
+            (u32::MAX, 0, 1, 1),
+            (0, u32::MAX, 1, 1),
+        ] {
+            assert!(Prepared::new_region(&img, x, y, w, h).is_none());
+            assert!(prepared.compare_region(&img, x, y, w, h).is_none());
         }
     }
 
