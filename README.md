@@ -1,15 +1,102 @@
-# AnyPic v2 · M8（队列多选与批量操作）
+# AnyPic v2 · M9（一键交付、响应式布局、开机启动与截图快捷键）
 
-AnyPic 重写为 **Rust + CPUI**（立即模式、CPU 渲染、无 webview）后的版本，当前代码为 **0.9.0 开发版**，尚未正式发布：
-JPEG / PNG 批量压缩、自动 JPEG 质量、主屏框选截图、剪贴板、后台缩略图、参数记忆、轻量卡片美化与完整成品预览；M8 增加行级多选、文件名 / 状态筛选、压缩 / 重试 / 导出所选和确认后批量移出，**不做原图 / 成品对比**。下面的 M1–M7 章节保留为历史记录，当前行为以 M8 为准；现有 `dist/` 仍保留 0.6.0 候选包。
+AnyPic 重写为 **Rust + CPUI**（立即模式、CPU 渲染、无 webview）后的版本，当前代码为 **0.10.0 开发版**，尚未正式发布：
+JPEG / PNG 批量压缩、自动 JPEG 质量、主屏框选截图、剪贴板、参数记忆、美化、完整成品预览与队列多选 / 筛选；M9 将交付简化为 **截图 / 导入 → 直接复制成品或导出**，无需先点压缩。已有成品直接复用，未完成项在明确点击后自动处理，**不做原图 / 成品对比，不增加预设或模板管理**。按用户追加要求，同版增加一个默认关闭的「开机启动」开关，直接管理系统登录启动登记，不增加启动模式或管理弹层。本轮进一步重构主窗口：常规窗口左侧设置、右侧图片队列，小窗口改为顶部紧凑设置带；底部明确「导出全部」，批量动作只在有选择时出现。截图快捷键现可点击直接录入、自动保存；冲突或保存失败保留旧键。
 
-0.8.0 提交 `8ddbd94` 的 [macOS CI](https://github.com/kidultx/AnyPic/actions/runs/53138341730) 与 [Windows CI](https://github.com/kidultx/AnyPic/actions/runs/53138341728) 已成功生成三平台开发包。**0.9.0 本次按用户明确要求提交推送开发分支，触发现有三平台原生 CI 开发包构建**；实际成功与附件以对应提交的 Actions 运行记录为准，历史 CI、启动冒烟和真机验收不作为本期通过的证明。本机未重建或覆盖 `dist/` 历史候选。
+下面的 M1–M8 章节保留为历史记录，当前行为以 M9 为准；现有 `dist/` 仍保留 0.6.0 候选包。
+
+0.9.0 提交 `d481f7f` 对应的 [macOS CI](https://github.com/kidultx/AnyPic/actions/runs/53150716497) 与 [Windows CI](https://github.com/kidultx/AnyPic/actions/runs/53150716472) 已成功生成三平台开发包；这些属于历史版本。**0.10.0 本次按用户明确要求提交推送开发分支，由 GitHub 原生 CI 生成 Intel / ARM macOS DMG 与 Windows x64 便携 ZIP**；实际成功、附件及校验和以对应提交的 Actions 记录为准，不把历史包或启动冒烟当作本期通过的证明。本机不重建或覆盖 `dist/` 历史候选。
 范围见 [SCOPE.md](SCOPE.md)；**2026-12-27 19:49 Kelvin 收窄：主要处理截图，只做 JPEG / PNG；WebP / HEIC / 动图 / 元数据都不做。**
 M4 的起因是 Kelvin：「再添加一个是否截屏快捷键设置与截屏是否直接复制到剪切板就可以发版了」。
 
 M1 的设计调整（2026-12-27）也仍然有效：没有「质量」滑杆，JPEG 在 30–92 内以 SSIM ≥ 0.98 为搜索目标自动选最低质量，质量只在悬停时显示。Q92 仍未达标时会用 Q92；目标体积约束也可能降低质量，因此 SSIM 不是无条件保证。
 
-## M8 做了什么（0.9.0 开发版，2027-01-01）
+## M9 做了什么（0.10.0 开发版，2027-01-02）
+
+### 直接得到成品，不必先压缩
+
+1. 截图、拖入、粘贴或选择 JPEG / PNG 入队。
+2. 直接点击行级「复制」、预览内「复制成品 / 导出当前」、选择后的「导出所选」或底部「导出全部」。未处理项自动按当前已生效参数处理，再交付成品；已完成项直接复用。
+3. 查看明确的成功或失败提示。压缩 / 重试仍是可选操作，不是交付前的必经步骤。
+
+| 入口 | 交付范围 |
+| --- | --- |
+| 行级复制 / 预览内复制成品 | 仅这一张图片 |
+| 预览内导出当前 | 仅当前稳定 ID，不连带其它行 |
+| 导出所选 | 点击时的全部所选，包含隐藏选择 |
+| 底部「导出全部」 | 完整队列，不受搜索 / 状态筛选收窄 |
+
+- Pending / Failed 在本次明确点击后处理，失败项重试一次；不后台循环重试，不在导入时无提示复制 / 导出。沿用记住的格式、长边、已应用目标体积和美化参数，一键交付本身不增加配置开关、预设或模板。
+- Done 复用完整 `Arc<Output>`，不重新压缩、不交付预览的裁切 / 缩放像素；原文件删除后已有成品仍可交付。JPEG 的剪贴板 PNG 准备仍走原有单飞 worker，不修改队列成品。
+- 点击冻结真实队列顺序的 ID 和导出位置，之后改变选择 / 搜索 / 筛选不会改掉本次任务。处理中及阶段衔接都锁定结构与参数，未选结果和导出状态不变；已有成品仍可按单飞规则复制。
+- 复制处理失败不写剪贴板，也不拿原图或旧结果替代。导出仅保存本范围的成功成品，分别报告处理失败、导出失败和真正不适用的跳过项；全部处理失败时不启动写入。
+- 导出沿用 `-anypic` 后缀、真实扩展名、编号避让、相同字节复用与失败残片清理，不覆盖原图。已知无效目录先拒绝，不为无效导出先处理图片。
+- 预览内一键处理完成后自动显示成品，再绑定最终复制来源；手动打开 / 切图 / 关闭仍取消未提交复制，保留运行中的 receiver 至收尾。已接受的导出在关闭 / 切图后继续完成。带输入的整帧仍延后剪贴板提交。
+- 原始截图保存及已有「截图后复制到剪贴板」行为不变：仍交付无美化的原始 PNG；新增处理后交付只由明确点击触发。
+
+### 图片队列成为主工作区
+
+- 宽度 **≥800px**：左侧约 **232px** 设置栏，右侧队列填满剩余空间；顶栏和底部交付栏贯穿窗口。宽而矮的窗口仍使用双栏，不再由高度机械切换布局。
+- 宽度 **<800px**：格式、缩放、目标体积在顶部等宽重排，队列使用全宽。处理设置带最多约 112px，超出的自定义输入、错误和导出位置在其中滚动，不挤走应用开关或交付动作。
+- 参数与导出位置独立滚动；两个截图开关及开机启动留在「应用行为」区域，常规窗口固定在设置栏底部。不增加「更多设置」、折叠步骤或新管理弹层。
+- 无选择时不显示四个批量动作和「取消选择」；选择后始终使用完整的「压缩所选 / 重试所选 / 导出所选 / 移出所选」文案，继续披露隐藏选择。
+- 底部固定约 20px 反馈 / 进度行和 40px 动作行，主要动作明确为「导出全部」，「压缩全部 / 重试失败」仍是可选次要操作。长通知截断但保留完整值和 tooltip，失败关键文字仍直接可见。
+- 保留 64px 行高、64×48 缩略图、稳定 ID 和原生虚拟列表；断点重排和批量栏收起不重置搜索焦点、编辑光标或队列滚动。空队列与零匹配使用居中的独立引导。
+
+### 截图快捷键可以直接修改
+
+1. 在「应用行为」中点击当前组合键（默认 macOS **⌥⌘S**、Windows **Ctrl+Alt+S**）。也可用 Tab 聚焦进入录入。
+2. 按下新组合键，成功后自动生效并记住，下次启动继续使用；不需要输入配置语法或再点保存。
+3. Esc、Tab、点击其它控件或窗口失焦取消，原键不变。冲突 / 不支持显示「未修改」及详情，可直接按另一组合重试；保存失败也保留旧登记和旧配置，不假成功。
+
+- 字母、数字、支持的标点 / 编辑键需要 Command、Ctrl 或 Alt；F1–F12 可单独使用。Esc / Tab 是取消键，不接受裸字母、仅 Shift 或不支持的字符。
+- 「启用截图快捷键」关闭时仍可修改并保存，但不登记系统；再次开启使用已保存的键。启用意图与运行时可用状态分别处理，启动暂时拒绝不抹掉已保存的选择。
+- 先取得新键并保存，成功后才释放旧键。录入不会同时截图、复制文字或粘贴图片，也不会激活旁边的按钮；不影响完整成品、已接受复制 / 导出或开机启动观察。
+- 新配置成员是 `v2_shot_shortcut_binding`，保存规范文本；旧文件缺失 / 无效时使用默认，读取不修复写回，未知 / 旧版成员继续保留。
+
+### 一个默认关闭的「开机启动」开关
+
+- 在「应用行为」区域的两个截图开关下方直接开启 / 关闭，支持单击和 Tab / Space；含义是**登录系统后正常打开 AnyPic 主应用**，不增加后台隐藏 / 最小化启动或托盘模式。
+- 首次安装没有本应用登记时默认关闭，已有登记从系统读取，不擅自重置。只在明确改变开关时修改系统启动项；不另存 `settings.json` 布尔值，不因打开应用、重绘、保存其它参数或退出而重新登记 / 注销。
+- 后台检查 / 设置单飞，期间禁用重复操作，完成后回读实际状态。明确显示关闭、已登记 / 已启用、待系统允许、不可用或错误，不把 API 失败或未知状态显示成成功；主窗口重新获得焦点只读取外部更改，不自动重建启动项。
+- **macOS 13+**：使用系统主应用登录项；从 `/Applications` 或 `~/Applications` 下的已安装 `.app` 运行，需满足系统签名要求。裸开发二进制、临时包或 DMG 中运行时提示安装到「应用程序」。待允许显示「已登记，尚未生效」，可用同一开关取消，不绕过系统授权。
+- **Windows**：只管理当前用户 Run 中固定的 `AnyPic` 值，存带引号的当前绝对 EXE 路径；无管理员权限、启动参数或计划任务。同名项冲突 / 异常时不覆盖或删除；「已登记」不保证系统启动应用开关或策略允许运行。建议在长期保留的位置开启，移动 EXE 后旧登记不会自动改写。
+- 退出不取消启动登记，关闭开关不退出当前应用；不影响已接受的一键复制 / 导出、完整成品或其它参数保存。原有模态、截图与关闭淡出护栏继续生效。
+
+### 本期验证与分发状态
+
+快捷键 / 配置新增 **35 项回归**，覆盖规范文本与兼容、先登记 / 保存 / 释放的事务、关闭修改零登记、拒绝 / 保存失败保持旧键、真实组合键与当前全局键事件、焦点 / 同帧护栏、复制及处理中结果保持。`cargo test --locked shortcut` 筛选的 **38 项通过**，其它配置回归也包含在全量检查中；均使用受控临时配置与 fake，不改实际系统快捷键。
+
+最终生成并校验 **48 张**快捷键合成 PNG（六尺寸 × 浅色 1× / 深色 2× × 录入 / 成功 / 冲突 / 关闭保存），已实际查看 **9 张**；CRC、尺寸、解压行与 SHA-256 通过。下方此前布局 / 启动图保留为历史，不冒充本次录入画面。
+
+可修改截图快捷键完成后的本机全量 **355 项测试通过**（较 0.9.0 新增 101 项：一键交付 28 + 开机启动 29 + 布局 9 + 快捷键 / 配置 35），`cargo fmt --check`、严格全 targets Clippy 与 release 构建通过。当前 release 是 x86_64 Mach-O，包含 ServiceManagement framework 加载依赖。Windows MSVC 普通 / 静态 CRT 两套 flags 的全 targets check / 严格 Clippy 四项均在最后输入护栏修改后重新通过；这些是 Mac 上的跨目标检查，不是 Windows 原生执行。
+
+启动专项 `startup_` **30 项通过**（29 项新增 + 1 项历史），覆盖惰性构造、系统回读 / 焦点恢复、明确开 / 关、拒绝 / 待允许 / 断开、单飞与退出不注销、Windows UTF-16 / 长度 / 冲突，以及原生单击 / Tab / Space、模态 / 淡出和一键交付保持。
+
+新增 **9 项布局回归**通过：640×520 / 860×680 / 640×800 / 980×520 / 799×520 / 800×520、浅 / 深色、1× / 2× 共 24 组基础几何；最小窗口无选择时至少两行完整图片，长设置 / 错误 / 选择 / 进度组合至少一行。另验证独立滚动、跨断点焦点 / 光标 / 列表位置、隐藏选择、自定义目标 Enter / 应用和批量栏收起不误触。
+
+快捷键追加前的布局阶段曾生成并校验 **35 张**合成 PNG，已实际查看 **9 张**：常规、最小、宽矮、窄高、2× 深色、隐藏选择、组合错误 / 进度、空队列和零匹配；校验包含 PNG CRC、尺寸、解压行与 SHA-256。它们与此前启动设置的 12 张图 / 7 张已查看、更早交付阶段的 16 张图 / 5 张已查看均保留为历史证据，不冒充最新快捷键画面。这些图使用 fake 启动后端，不是原生窗口或用户桌面截图。详细结果见 [0.10.0 开发说明](docs/releases/0.10.0.md)。
+
+重生成合成证据（新目录、受控后端；不启动真实窗口，不访问系统启动项、剪贴板或用户桌面）：
+
+```sh
+qa_dir=$(mktemp -d "$PWD/target/qa-m9-offscreen.XXXXXX") &&
+ANYPIC_M9_SNAPSHOTS="$qa_dir" cargo test --locked delivery_ -- --nocapture
+
+startup_dir=$(mktemp -d "$PWD/target/qa-startup-offscreen.XXXXXX") &&
+ANYPIC_STARTUP_SNAPSHOTS="$startup_dir" cargo test --locked startup_ -- --nocapture
+
+layout_dir=$(mktemp -d "$PWD/target/qa-layout-offscreen.XXXXXX") &&
+ANYPIC_LAYOUT_SNAPSHOTS="$layout_dir" cargo test --locked main_ui::tests -- --nocapture
+
+shortcut_dir=$(mktemp -d "$PWD/target/qa-shortcut-offscreen.XXXXXX") &&
+ANYPIC_SHORTCUT_SNAPSHOTS="$shortcut_dir" \
+  cargo test --locked shortcut_native_controls -- --nocapture
+```
+
+本次仅按用户要求提交推送、由 CI 生成开发包，不自动创建 PR、合并、tag 或正式发布；不覆盖历史 `dist/`，也未替用户修改实际系统快捷键或开启 / 关闭系统启动项。原生窗口 / 真实系统剪贴板与截图、实际快捷键登记与重启恢复、macOS 签名 / 授权接受、两平台真实登录启动及 Windows 客户端完整验收 **未执行**，fake、离屏帧、框架链接、跨目标检查和历史 CI 不替代它们。
+
+## M8 历史功能（0.9.0 开发版，2027-01-01）
 
 ### 选择与查找
 
@@ -178,7 +265,7 @@ ANYPIC_M6_SNAPSHOTS="$qa_dir" cargo test --locked card_style_preview_is_bounded_
 
 ## 0.7.0 历史 CI 与 Windows 增量
 
-以下保留 0.7.0 的流程与提交前验证记录。两套工作流读取 Cargo 版本；随后 M7 按用户要求推送并成功生成 0.8.0 附件，记录见 [0.8.0 开发说明](docs/releases/0.8.0.md)。当前 0.9.0 按本次要求提交推送并触发 CI，历史流程不代表已生成本期附件。
+以下保留 0.7.0 的流程与提交前验证记录。两套工作流读取 Cargo 版本；随后 M7 / M8 按用户要求推送并成功生成 0.8.0 / 0.9.0 附件，记录见相应开发说明。本次 0.10.0 按用户要求提交推送；本期附件与实际成功以对应提交的 CI 记录为准，历史流程不代表本期结果。
 
 [0.7.0 构建说明与安装边界](docs/releases/0.7.0.md)。工作流为 `.github/workflows/macos-ci.yml`，在 GitHub Actions 中显示为 **macOS CI**：
 
@@ -213,7 +300,7 @@ ANYPIC_M6_SNAPSHOTS="$qa_dir" cargo test --locked card_style_preview_is_bounded_
 
 ## 构建、运行与打包（macOS）
 
-**注意：** 下面的打包命令会按当前代码生成 0.9.0，并重新组装 `dist/AnyPic.app`。本轮开发没有运行它，现有 `dist/` 的 0.6.0 候选包保持不变；需要保留旧候选时，请先另存副本。
+**注意：** 下面的打包命令会按当前代码生成 0.10.0，并重新组装 `dist/AnyPic.app`。本轮开发没有运行它，现有 `dist/` 的 0.6.0 候选包保持不变；需要保留旧候选时，请先另存副本。
 
 需要 Rust stable（edition 2024；本机 1.101）和 macOS 13+（`LSMinimumSystemVersion 13.0`）。图片编解码全部是纯 Rust crate，不需要任何 C 库 / 系统图像库。
 
@@ -223,7 +310,7 @@ cargo build --release --locked # 产物：target/release/anypic
 ./target/release/anypic         # 直接启动主窗口（可带文件/文件夹参数：./target/release/anypic a.jpg b.png）
 cargo test --locked            # 单元测试（含状态、配置与后台任务回归）
 
-./scripts/bundle.sh          # 打包当前代码：dist/AnyPic.app（ad-hoc 签名）+ dist/AnyPic-0.9.0.dmg
+./scripts/bundle.sh          # 打包当前代码：dist/AnyPic.app（ad-hoc 签名）+ dist/AnyPic-0.10.0.dmg
 ./scripts/bundle.sh --no-dmg # 只做 .app 和签名，不出 DMG
 open dist/AnyPic.app         # 启动打包好的 app
 ```
@@ -233,9 +320,9 @@ open dist/AnyPic.app         # 启动打包好的 app
 1. `cargo build --release --locked`；
 2. 组装 `dist/AnyPic.app/Contents/{MacOS/anypic, Info.plist, PkgInfo, Resources/AppIcon.icns}`；
 3. 图标：`assets/icon.png`（1024×1024，复制自旧仓库 `~/Project/anypic/resources/icon.png`）用 `sips` 生成 16–1024 每个尺寸，`iconutil -c icns` 打成 `AppIcon.icns`；
-4. `Info.plist`：`CFBundleIdentifier com.anypic.desktop`、`CFBundleName` / `CFBundleDisplayName AnyPic`、`CFBundleExecutable anypic`、`CFBundleShortVersionString` / `CFBundleVersion` = Cargo.toml 的 version（当前代码为 0.9.0）、`CFBundlePackageType APPL`、`LSMinimumSystemVersion 13.0`、`CFBundleIconFile AppIcon`、`NSHighResolutionCapable`、`NSPrincipalClass NSApplication`、`CFBundleDevelopmentRegion zh-Hans`；`plutil -lint` 校验；
+4. `Info.plist`：`CFBundleIdentifier com.anypic.desktop`、`CFBundleName` / `CFBundleDisplayName AnyPic`、`CFBundleExecutable anypic`、`CFBundleShortVersionString` / `CFBundleVersion` = Cargo.toml 的 version（当前代码为 0.10.0）、`CFBundlePackageType APPL`、`LSMinimumSystemVersion 13.0`、`CFBundleIconFile AppIcon`、`NSHighResolutionCapable`、`NSPrincipalClass NSApplication`、`CFBundleDevelopmentRegion zh-Hans`；`plutil -lint` 校验；
 5. `codesign --force --deep --sign - dist/AnyPic.app`（ad-hoc），再 `codesign --verify --strict`；
-6. `hdiutil create -format UDZO` 生成 `dist/AnyPic-<version>.dmg`（当前代码为 0.9.0，内含 `AnyPic.app` 和指向 `/Applications` 的链接）。
+6. `hdiutil create -format UDZO` 生成 `dist/AnyPic-<version>.dmg`（当前代码为 0.10.0，内含 `AnyPic.app` 和指向 `/Applications` 的链接）。
 
 启动到窗口出现的时间可以用 `scripts/measure_startup.swift` 量（macOS，按 CGWindowList 里首个窗口出现时刻算）：
 
@@ -815,7 +902,7 @@ anypic-v2/
 
 ## 历史版本的已知问题 / 限制（M1–M4）
 
-以下保留历史记录，M5 已补齐参数记忆、队列恢复等能力，M6 增加轻量卡片美化，M7 增加轻量成品预览；当前行为见前面的 M7 章节，各里程碑验证记录只描述对应版本，不互相代替。
+以下保留历史记录，M5 已补齐参数记忆、队列恢复等能力，M6 增加轻量卡片美化，M7 增加轻量成品预览；当前行为见前面的 M9 章节，各里程碑验证记录只描述对应版本，不互相代替。
 
 **M4 新引入的**
 

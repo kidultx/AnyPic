@@ -1,8 +1,8 @@
 [package]
 name = "anypic"
-version = "0.9.0"
+version = "0.10.0"
 edition = "2024"
-description = "AnyPic v2 (M8): screenshot compression with result preview, queue filtering and selected batch operations, on Rust + CPUI"
+description = "AnyPic v2 (M9): one-click result copying and scoped export with automatic processing, on Rust + CPUI"
 license = "MIT"
 
 [dependencies]
@@ -25,9 +25,9 @@ jpeg-encoder = "0.7"
 objc2 = "0.6"
 
 [target.'cfg(windows)'.dependencies]
-# Native primary-display capture, redirected Pictures folder and local timestamps.
+# Native capture, redirected Pictures folder, timestamps and per-user login startup.
 # This version is already used by CPUI; keep the existing dependency graph locked.
-windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_Shell", "Win32_System_Com", "Win32_System_SystemInformation"] }
+windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_Shell", "Win32_System_Com", "Win32_System_SystemInformation", "Win32_System_Registry"] }
 
 [profile.release]
 strip = true

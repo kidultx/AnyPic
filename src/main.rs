@@ -1,34 +1,27 @@
-//! AnyPic v2 (M8): screenshot compression, result preview and selected batch operations.
+//! AnyPic v2 (M9): one-click delivery, responsive workspace and native login startup.
 //!
-//! - Queue: add via the file dialog, by dropping files / folders onto the window, by pasting an
-//!   image from the clipboard (⌘V), or by taking a screenshot (「截图」 button or the global hot
-//!   key ⌥⌘S). JPEG / PNG, up to 500 per batch, de-duplicated.
-//! - Settings: output format (Auto / JPG / PNG; WebP is shown disabled, not supported),
-//!   long-edge downscale (Lanczos), target size (500 KB / 1 MB / 2 MB). There is no quality
-//!   knob: JPEG quality is chosen per image — the lowest quality whose output still measures
-//!   SSIM >= 0.98 against the encoder input (and lower still only when a target size cannot be
-//!   met otherwise).
-//! - Compression runs on a background thread and reports each image as it finishes; the UI stays
-//!   responsive. Rows update in place: `→ new size · saved %`, or badges such as 「未压小」.
-//! - Export: the primary button turns into 「导出」 once every image is processed. Files are
-//!   written next to the originals as `name-anypic.ext`, or into a chosen folder, without
-//!   clobbering unrelated files.
-//! - Clipboard: 「复制」 on a finished row puts the compressed result on the system clipboard as
-//!   PNG (PNG results as-is, JPEG results re-encoded). ⌘V saves the clipboard image to
-//!   `~/Pictures/AnyPic/paste-YYYYMMDD-HHMMSS.png` and queues it.
-//! - Screenshot: hides the main window, captures the main display with `screencapture`, shows a
-//!   borderless overlay (raised above the menu bar and Dock) with the frozen picture, and lets
-//!   the user drag a rectangle: everything outside dims, a white frame and a live pixel-size
-//!   pill follow the drag. Release saves `~/Pictures/AnyPic/shot-YYYYMMDD-HHMMSS.png` and queues
-//!   it; Esc or a right click cancels.
-//! - Thumbnails: every queue row shows a 64 × 48 thumbnail of the original picture, so a
-//!   screenshot can be recognised in the list. Decoding and scaling run on background workers;
-//!   the row shows a plain tile until the bitmap (128 × 96) arrives, and a file icon when the
-//!   file is not a readable image. Compressing and exporting leave the thumbnail unchanged.
-//! - Two switches in the settings card, saved between runs in `settings.json` (see `prefs`):
-//!   「启用截图快捷键」 (default on) holds the system-wide hot key ⌥⌘S; off means nothing is
-//!   registered and the 「截图」 button is the only way in. 「截图后复制到剪贴板」 (default on)
-//!   puts each saved screenshot on the clipboard as PNG, through the same path as 「复制」.
+//! - Queue: JPEG / PNG, up to 500 de-duplicated items, via the file dialog, drop, image paste or
+//!   screenshot. Selection uses stable IDs; search/filter never narrow the all-queue action.
+//! - Settings: Auto / JPG / PNG, Lanczos downscale and a size target, including an applied custom
+//!   KB value. JPEG quality is automatic, aiming for SSIM >= 0.98 with target-size trade-offs.
+//!   WebP is shown disabled; there is no quality knob, preset library or template manager.
+//! - Delivery: row copy, preview copy/export, selected export and 「导出全部」 process Pending /
+//!   Failed on explicit click, then deliver the complete result. Done reuses `Arc<Output>`.
+//!   Processing stays on workers; failures never substitute originals or stale clipboard data.
+//! - Export: `name-anypic.ext` beside the source or in a chosen folder, with collision avoidance
+//!   and partial-write cleanup. Copy prepares PNG without changing the encoded queue result.
+//! - Screenshot: hide the main window, freeze the primary display (macOS screencapture / Windows
+//!   GDI), then select a rectangle in a borderless overlay. Esc/right click cancels. Original PNG
+//!   screenshots and pasted images are saved under the platform Pictures / AnyPic directory.
+//! - Presentation: a 232px settings sidebar at widths >= 800px, a compact settings strip below
+//!   that; independent parameter and virtual-queue scrolling, selection-only batch actions, and
+//!   fixed feedback / all-queue delivery rows. The frame/input arbitration remains here.
+//! - Thumbnails: stable 64 x 48 tiles of original pictures, decoded on workers; processing and
+//!   export leave them unchanged. The modal preview presents the complete result, no comparison.
+//! - Application behavior: screenshot switches and the editable binding persist in `settings.json`.
+//!   Recording is inline; a candidate is acquired and saved before the old key is released. Login startup
+//!   instead reads native system registration; only an explicit switch change writes it, never
+//!   redraw, other parameter saves or exit. Startup does not cancel accepted copy/export work.
 
 #![cfg_attr(
     all(windows, not(debug_assertions), not(test)),
@@ -39,13 +32,16 @@ mod capture;
 mod clipboard;
 mod compress;
 mod frame;
+mod main_ui;
 mod paths;
 mod prefs;
 mod preview;
 mod queue;
 mod queue_view;
 mod selection;
+mod shot_shortcut;
 mod ssim;
+mod startup;
 mod thumb;
 
 use std::path::{Path, PathBuf};
@@ -58,7 +54,7 @@ use cpui::{
     App, AppControl, Bitmap, ClipboardImage, Color, CursorIcon, FileDialog, Font, Frame, IconName,
     Key, Options, Rect, Shortcut, Sizing, Ui, Waker, Window,
 };
-use cpui_desktop::{Event as ShortcutEvent, GlobalShortcuts};
+use cpui_desktop::{Error as ShortcutError, Event as ShortcutEvent, GlobalShortcuts};
 
 use compress::{Codec, CompressError, Output, OutputFormat, Settings};
 use prefs::{DestKind, Prefs};
@@ -72,8 +68,6 @@ const REMOVE_DIALOG: &str = "anypic-remove-selected";
 /// Bundle identifier (`Info.plist` CFBundleIdentifier); the system also knows global shortcuts
 /// by it.
 const APP_ID: &str = "com.anypic.desktop";
-/// The screenshot hot key, system-wide: ⌥⌘S on macOS (`mod` is Command on Apple platforms).
-const SHOT_SHORTCUT_TEXT: &str = "mod-alt-s";
 /// How long the main window gets to leave the screen before `screencapture` runs: `hide_window`
 /// takes effect at the end of the frame, and the window server needs a moment more.
 const HIDE_SETTLE: Duration = Duration::from_millis(180);
@@ -162,6 +156,60 @@ enum ExportScope<'a> {
     Selected(&'a [u64]),
 }
 
+impl ExportScope<'_> {
+    fn includes(self, id: u64) -> bool {
+        match self {
+            Self::All => true,
+            Self::Item(item_id) => item_id == id,
+            Self::Selected(ids) => ids.contains(&id),
+        }
+    }
+}
+
+/// Frozen at the delivery click, never read back from live destination controls.
+enum ExportDestination {
+    Beside,
+    Folder(PathBuf),
+}
+
+impl ExportDestination {
+    fn label(&self) -> String {
+        match self {
+            Self::Beside => "原图旁（后缀 -anypic）".to_owned(),
+            Self::Folder(folder) => folder.display().to_string(),
+        }
+    }
+
+    fn directory_for(&self, source: &Path) -> PathBuf {
+        match self {
+            Self::Beside => source
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| PathBuf::from(".")),
+            Self::Folder(folder) => folder.clone(),
+        }
+    }
+}
+
+type ExportJob = (usize, PathBuf, String, Arc<Output>);
+
+/// One accepted continuation; the existing workers still own all processing and writing.
+enum Delivery {
+    Copy {
+        id: u64,
+        intent: u64,
+        settings: Settings,
+    },
+    Export {
+        ids: Vec<u64>,
+        destination: ExportDestination,
+        selected: Option<usize>,
+        settings: Settings,
+        processing_failed: usize,
+        export_started: bool,
+    },
+}
+
 #[derive(Clone, Copy)]
 enum RowAction {
     Select(u64, bool),
@@ -226,6 +274,7 @@ struct Item {
     thumb: Thumb,
 }
 
+#[derive(Debug)]
 enum Notice {
     Info(String),
     Warn(String),
@@ -370,15 +419,23 @@ enum Stage {
     Exported,
 }
 
-/// The system side of the global screenshot hot key: CPUI Desktop's `GlobalShortcuts` in the
-/// app, a stand-in in tests so the on/off switch can be checked without the system.
+/// The system side of the screenshot hot key; tests inject a stand-in, never the host registry.
 trait HotKey {
-    /// Requests a wake whenever the hot key is pressed.
     fn wake_with(&self, waker: Waker);
-    /// What happened to the hot key since the last call, oldest first.
     fn events(&self) -> Vec<ShortcutEvent>;
-    /// Gives the hot key back to the system.
+    /// Acquire a candidate while still holding the current binding.
+    fn register(&self, shortcut: Shortcut) -> Result<(), Notice>;
     fn unregister(&self, shortcut: Shortcut);
+}
+
+fn shortcut_registration_warning(shortcut: Shortcut, error: ShortcutError) -> Notice {
+    eprintln!("[anypic] register {shortcut}: {error}");
+    let reason = match error {
+        ShortcutError::Taken => "已被其它应用占用".to_owned(),
+        ShortcutError::Unsupported => "系统不支持这组按键".to_owned(),
+        _ => error.to_string(),
+    };
+    Notice::Warn(format!("全局快捷键 {shortcut} 注册失败（{reason}）"))
 }
 
 impl HotKey for GlobalShortcuts {
@@ -390,27 +447,40 @@ impl HotKey for GlobalShortcuts {
         GlobalShortcuts::events(self).collect()
     }
 
+    fn register(&self, shortcut: Shortcut) -> Result<(), Notice> {
+        GlobalShortcuts::register(self, shortcut, "AnyPic 截图")
+            .map_err(|error| shortcut_registration_warning(shortcut, error))
+    }
+
     fn unregister(&self, shortcut: Shortcut) {
         GlobalShortcuts::unregister(self, shortcut);
     }
 }
 
-/// Asks the system for the global screenshot hot key. `Err` carries the warning to show; the
-/// switch then goes back off. On macOS this must run on the main thread (Carbon hot keys).
+/// Carbon registration stays on the main thread. No new manager is needed for a rebind.
 fn open_shot_shortcut(shortcut: Shortcut) -> Result<Box<dyn HotKey>, Notice> {
     let shortcuts = GlobalShortcuts::new(APP_ID).map_err(|error| {
         eprintln!("[anypic] global shortcuts unavailable: {error}");
         Notice::Warn(format!("全局快捷键不可用（{error}），请用「截图」按钮。"))
     })?;
-    shortcuts
-        .register(shortcut, "AnyPic 截图")
-        .map_err(|error| {
-            eprintln!("[anypic] register {shortcut}: {error}");
-            Notice::Warn(format!(
-                "全局快捷键 {shortcut} 注册失败（{error}），请用「截图」按钮。"
-            ))
-        })?;
+    HotKey::register(&shortcuts, shortcut)?;
     Ok(Box::new(shortcuts))
+}
+
+/// Inline keyboard ownership, not a modal or a second shortcut registry.
+#[derive(Default)]
+struct ShortcutRecorder {
+    active: bool,
+    focused: bool,
+    response: Option<cpui::Response>,
+    entered_frame: Option<Duration>,
+    blocked_frame: Option<Duration>,
+    handled_frame: Option<Duration>,
+    input: Option<Shortcut>,
+    native_press: Option<Shortcut>,
+    /// Covers an update between the terminal input frame and its requested quiet repaint.
+    block_native: bool,
+    error: Option<String>,
 }
 
 /// Modal drafts never affect the active batch until Apply.
@@ -451,6 +521,30 @@ fn selection_suffix(selected: Option<usize>, submitted: usize) -> String {
     })
 }
 
+fn delivery_export_notice(
+    saved: usize,
+    processing_failed: usize,
+    save_failed: usize,
+    selected: Option<usize>,
+    targets: usize,
+    destination: &str,
+) -> Notice {
+    let mut message = format!("已导出 {saved} 张");
+    if processing_failed > 0 {
+        message.push_str(&format!("，{processing_failed} 张处理失败"));
+    }
+    if save_failed > 0 {
+        message.push_str(&format!("，{save_failed} 张导出失败"));
+    }
+    message.push_str(&selection_suffix(selected, targets));
+    message.push_str(&format!(" → {destination}"));
+    if processing_failed > 0 || save_failed > 0 {
+        Notice::Warn(message)
+    } else {
+        Notice::Info(message)
+    }
+}
+
 #[cfg(test)]
 std::thread_local! {
     static PASTE_IMAGE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -471,6 +565,8 @@ fn clipboard_image_for_paste(ui: &Ui<'_>) -> Option<ClipboardImage> {
 }
 
 struct AnyPicApp {
+    #[cfg(test)]
+    layout_probe: main_ui::Probe,
     items: Vec<Item>,
     queue_view: queue_view::View,
     remove_draft: Option<RemoveDraft>,
@@ -508,22 +604,27 @@ struct AnyPicApp {
     folder_check: Option<FolderCheck>,
     checked_folder: Option<(PathBuf, bool)>,
     stage: Stage,
+    /// Keeps the accepted scope and busy lock across compression and final delivery.
+    delivery: Option<Delivery>,
     notice: Option<Notice>,
-    /// 「启用截图快捷键」: hold the system-wide hot key (⌥⌘S). Off means nothing is registered
+    /// 「启用截图快捷键」: hold the configured system-wide key. Off means nothing is registered
     /// with the system at all.
     shot_shortcut_enabled: bool,
     /// Saved user intent, kept even if startup registration is temporarily refused.
     shot_shortcut_requested: bool,
     /// 「截图后复制到剪贴板」: put every saved screenshot on the clipboard as PNG.
     shot_copy_to_clipboard: bool,
+    /// Native login registration, independent of queue settings and clipboard intents.
+    startup: startup::Controller,
     /// No path in tests or when the environment names no home folder.
     prefs_path: Option<PathBuf>,
     /// Last submitted snapshot, including failed saves, so drawing never repeats disk writes.
     last_prefs: Prefs,
     /// System-wide screenshot hot key, while the switch is on and the system let us register it.
     shortcuts: Option<Box<dyn HotKey>>,
-    /// The screenshot shortcut (⌥⌘S), for the switch, tooltips and messages.
+    /// Configured binding; runtime registration and saved enable intent remain separate.
     shot_shortcut: Shortcut,
+    shortcut_recorder: ShortcutRecorder,
     /// Set by `update` when the hot key fired; the next main-window frame starts the capture,
     /// exactly as the 「截图」 button does.
     hotkey_pending: bool,
@@ -563,8 +664,10 @@ impl AnyPicApp {
             target_bytes: None,
             frame: None,
         };
-        let shot_shortcut = Shortcut::parse(SHOT_SHORTCUT_TEXT).expect("valid default shortcut");
+        let shot_shortcut = shot_shortcut::default_shortcut();
         Self {
+            #[cfg(test)]
+            layout_probe: main_ui::Probe::default(),
             items: Vec::new(),
             queue_view: queue_view::View::default(),
             remove_draft: None,
@@ -595,14 +698,17 @@ impl AnyPicApp {
             folder_check: None,
             checked_folder: None,
             stage: Stage::Idle,
+            delivery: None,
             notice: None,
             shot_shortcut_enabled: true,
             shot_shortcut_requested: true,
             shot_copy_to_clipboard: true,
+            startup: startup::Controller::default(),
             prefs_path: None,
             last_prefs: Prefs::default(),
             shortcuts: None,
             shot_shortcut,
+            shortcut_recorder: ShortcutRecorder::default(),
             hotkey_pending: false,
             shot: ShotPhase::Idle,
             shot_inbox: None,
@@ -628,6 +734,7 @@ impl AnyPicApp {
         app.prefs_path = Some(path);
         app.shot_shortcut_enabled = saved.shot_shortcut;
         app.shot_shortcut_requested = saved.shot_shortcut;
+        app.shot_shortcut = saved.shot_shortcut_binding;
         app.shot_copy_to_clipboard = saved.shot_copy_to_clipboard;
         app.format = saved.format;
         app.resize_edge = saved.resize_edge;
@@ -650,9 +757,44 @@ impl AnyPicApp {
         app
     }
 
+    fn startup_switched(&mut self, enabled: bool, waker: Waker) -> bool {
+        if self.modal_active() || !matches!(self.shot, ShotPhase::Idle) {
+            return false;
+        }
+        self.startup.change(enabled, waker)
+    }
+
+    fn startup_settings_ui(&mut self, ui: &mut Ui<'_>, wide: bool) {
+        let mut layout = ui.column().w_fill().gap(4);
+        if !wide {
+            layout = layout.flex_row().items_center().gap(12);
+        }
+        layout.children(|ui| {
+            let mut checked = self.startup.checked();
+            let disabled = !self.startup.can_change() || !matches!(self.shot, ShotPhase::Idle);
+            let tooltip = self.startup.tooltip();
+            if ui.key("startup-toggle", |ui| {
+                ui.switch(&mut checked, "开机启动")
+                    .disabled(disabled)
+                    .tooltip(tooltip)
+                    .changed()
+            }) {
+                self.startup_switched(checked, ui.waker());
+            }
+            let message = self.startup.message();
+            ui.text(&message)
+                .text_sm()
+                .muted()
+                .w_fill()
+                .truncate()
+                .tooltip(&message);
+        });
+    }
+
     fn prefs(&self) -> Prefs {
         Prefs {
             shot_shortcut: self.shot_shortcut_requested,
+            shot_shortcut_binding: self.shot_shortcut,
             shot_copy_to_clipboard: self.shot_copy_to_clipboard,
             format: self.format,
             resize_edge: self.resize_edge,
@@ -718,6 +860,7 @@ impl AnyPicApp {
         open: impl FnOnce(Shortcut) -> Result<Box<dyn HotKey>, Notice>,
         waker: Waker,
     ) {
+        self.shortcut_recorder.error = None;
         self.shot_shortcut_requested = self.shot_shortcut_enabled;
         self.apply_shot_shortcut(open);
         // An explicit failed toggle retains M4's off-on-refusal behavior. A startup refusal,
@@ -738,8 +881,289 @@ impl AnyPicApp {
         self.hotkey_pending = false;
     }
 
-    /// Compressing or exporting: inputs that would change the queue are refused.
+    /// Acquire, persist, then release: a failed edit never gives up the working shortcut.
+    fn change_shot_shortcut(
+        &mut self,
+        candidate: Shortcut,
+        open: impl FnOnce(Shortcut) -> Result<Box<dyn HotKey>, Notice>,
+        waker: Waker,
+    ) -> Result<(), Notice> {
+        if self.modal_active() || !matches!(self.shot, ShotPhase::Idle) {
+            return Err(Notice::Warn("当前无法修改截图快捷键。".to_owned()));
+        }
+        let candidate = shot_shortcut::normalize(candidate).map_err(Notice::Warn)?;
+        let previous = self.shot_shortcut;
+        let should_register =
+            self.shot_shortcut_requested && (candidate != previous || self.shortcuts.is_none());
+        if candidate == previous && !should_register {
+            return Ok(());
+        }
+        let mut new_manager = None;
+        if should_register {
+            if let Some(shortcuts) = &self.shortcuts {
+                shortcuts.register(candidate)?;
+            } else {
+                new_manager = Some(open(candidate)?);
+            }
+        }
+        let mut saved = self.prefs();
+        saved.shot_shortcut_binding = candidate;
+        if let Some(path) = &self.prefs_path
+            && let Err(error) = prefs::save(path, &saved)
+        {
+            if should_register
+                && let Some(shortcuts) = new_manager.as_ref().or(self.shortcuts.as_ref())
+            {
+                shortcuts.unregister(candidate);
+            }
+            return Err(Notice::Warn(format!(
+                "快捷键保存失败：{error}；仍使用 {previous}。"
+            )));
+        }
+        if let Some(shortcuts) = new_manager {
+            shortcuts.wake_with(waker);
+            self.shortcuts = Some(shortcuts);
+        } else if should_register
+            && candidate != previous
+            && let Some(shortcuts) = &self.shortcuts
+        {
+            shortcuts.unregister(previous);
+        }
+        self.shot_shortcut = candidate;
+        self.shot_shortcut_enabled = self.shot_shortcut_requested && self.shortcuts.is_some();
+        self.last_prefs = saved;
+        self.hotkey_pending = false;
+        Ok(())
+    }
+
+    fn begin_shortcut_recording(&mut self, frame: Duration) {
+        self.shortcut_recorder.active = true;
+        self.shortcut_recorder.entered_frame = Some(frame);
+        self.shortcut_recorder.blocked_frame = Some(frame);
+        self.shortcut_recorder.block_native = true;
+        self.shortcut_recorder.input = None;
+        self.shortcut_recorder.native_press = None;
+        self.shortcut_recorder.error = None;
+        self.hotkey_pending = false;
+    }
+
+    fn cancel_shortcut_recording(&mut self, frame: Duration) {
+        self.shortcut_recorder.active = false;
+        self.shortcut_recorder.blocked_frame = Some(frame);
+        self.shortcut_recorder.block_native = true;
+        self.shortcut_recorder.input = None;
+        self.shortcut_recorder.native_press = None;
+        self.shortcut_recorder.error = None;
+        self.hotkey_pending = false;
+    }
+
+    fn shortcut_input_blocked(&self, frame: Duration) -> bool {
+        self.shortcut_recorder.active || self.shortcut_recorder.blocked_frame == Some(frame)
+    }
+
+    /// Capture raw chords before consuming named keys. A native button never runs text editing
+    /// or clipboard commands, unlike a read-only text input (which still supports Copy).
+    fn prepare_shortcut_recording(&mut self, ui: &mut Ui<'_>) {
+        let frame = ui.elapsed();
+        self.shortcut_recorder.input = None;
+        if !self.shortcut_recorder.active && self.shortcut_recorder.blocked_frame != Some(frame) {
+            self.shortcut_recorder.block_native = false;
+        }
+        if self.modal_active() || !matches!(self.shot, ShotPhase::Idle) || !ui.window_focused() {
+            if self.shortcut_recorder.active {
+                self.cancel_shortcut_recording(frame);
+                ui.request_repaint();
+            }
+            return; // Existing modals still own their Escape and other input.
+        }
+        let pointer_entry = ui.input().pressed
+            && self.shortcut_recorder.response.is_some_and(|response| {
+                ui.input()
+                    .pointer
+                    .is_some_and(|point| response.rect().contains(point.0, point.1))
+            });
+        if pointer_entry && !self.shortcut_recorder.active {
+            self.begin_shortcut_recording(frame);
+            ui.request_repaint();
+        }
+        if self.shortcut_recorder.active {
+            self.shortcut_recorder.blocked_frame = Some(frame);
+            if ui.input().keys.contains(&Key::Escape) || ui.input().keys.contains(&Key::Tab) {
+                self.cancel_shortcut_recording(frame);
+                ui.request_repaint();
+            } else if self.shortcut_recorder.entered_frame != Some(frame)
+                && self.shortcut_recorder.handled_frame != Some(frame)
+            {
+                self.shortcut_recorder.input = ui.input().shortcuts.first().copied();
+                if self.shortcut_recorder.input.is_none() && !ui.input().text.is_empty() {
+                    self.shortcut_recorder.error =
+                        Some("请按组合键，不能输入文字作为截图快捷键。".to_owned());
+                }
+            } else {
+                self.shortcut_recorder.native_press = None;
+            }
+        }
+        if self.shortcut_input_blocked(frame) {
+            Self::consume_shortcut_keys(ui);
+        }
+    }
+
+    fn consume_shortcut_keys(ui: &mut Ui<'_>) {
+        // Tab is allowed to move focus after cancelling. Other named keys cannot activate a
+        // neighbor, even in later passes of the terminal frame.
+        for key in ui.input().keys.clone() {
+            if key != Key::Tab {
+                ui.take_key(key);
+            }
+        }
+    }
+
+    fn shortcut_recorder_ui(&mut self, ui: &mut Ui<'_>, wide: bool) {
+        let frame = ui.elapsed();
+        let allowed = !self.modal_active()
+            && self.modal_frame != Some(frame)
+            && matches!(self.shot, ShotPhase::Idle)
+            && ui.window_focused();
+        let label = if self.shortcut_recorder.active && self.shortcut_recorder.error.is_none() {
+            "请按组合键…".to_owned()
+        } else {
+            self.shot_shortcut.to_string()
+        };
+        let tooltip = self.shortcut_recorder.error.clone().unwrap_or_else(|| {
+            format!(
+                "点击修改截图快捷键（当前 {}）；按组合键自动保存，Esc / Tab 取消。关闭时只保存，不登记系统。",
+                self.shot_shortcut
+            )
+        });
+        let response = ui.key("shot-shortcut-input", |ui| {
+            ui.button(label)
+                .small()
+                .outline()
+                .w(if wide { 140 } else { 136 })
+                .aria_label("修改截图快捷键")
+                .tooltip(tooltip)
+                .disabled(!allowed)
+                .response()
+        });
+        let focused = response.focused() && allowed;
+        if self.shortcut_recorder.active
+            && !focused
+            && self.shortcut_recorder.entered_frame != Some(frame)
+        {
+            self.cancel_shortcut_recording(frame);
+            ui.request_repaint();
+        } else if !self.shortcut_recorder.active
+            && allowed
+            && self.shortcut_recorder.blocked_frame != Some(frame)
+            && (response.clicked() || (focused && !self.shortcut_recorder.focused))
+        {
+            self.begin_shortcut_recording(frame);
+            ui.request_repaint();
+        }
+        self.shortcut_recorder.focused = focused;
+        self.shortcut_recorder.response = Some(response);
+        if self.shortcut_recorder.active
+            && self.shortcut_recorder.entered_frame != Some(frame)
+            && self.shortcut_recorder.handled_frame != Some(frame)
+            && let Some(candidate) = self
+                .shortcut_recorder
+                .native_press
+                .take()
+                .or(self.shortcut_recorder.input.take())
+        {
+            self.shortcut_recorder.handled_frame = Some(frame);
+            match self.change_shot_shortcut(candidate, open_shot_shortcut, ui.waker()) {
+                Ok(()) => {
+                    self.shortcut_recorder.active = false;
+                    self.shortcut_recorder.error = None;
+                    self.notice = Some(Notice::Info(if self.shot_shortcut_requested {
+                        format!("截图快捷键已生效：{}", self.shot_shortcut)
+                    } else {
+                        format!("截图快捷键已保存：{}（未启用）", self.shot_shortcut)
+                    }));
+                }
+                Err(Notice::Warn(message) | Notice::Info(message)) => {
+                    self.shortcut_recorder.error = Some(message.clone());
+                    self.notice = Some(Notice::Warn(message));
+                }
+            }
+            ui.request_repaint();
+        }
+        if self.shortcut_input_blocked(frame) {
+            Self::consume_shortcut_keys(ui);
+        }
+        if self.shortcut_recorder.error.is_some() {
+            let color = ui.theme().danger;
+            ui.text(
+                if !self.shot_shortcut_enabled && self.shot_shortcut_requested {
+                    "未启用"
+                } else {
+                    "未修改"
+                },
+            )
+            .text_sm()
+            .text_color(color);
+        }
+    }
+
+    /// Returns whether the native event should reveal the main window. Recording never does.
+    fn handle_shortcut_event(&mut self, event: ShortcutEvent) -> bool {
+        match event {
+            ShortcutEvent::Pressed(shortcut)
+                if shortcut == self.shot_shortcut && self.shot_shortcut_enabled =>
+            {
+                if self.shortcut_recorder.active {
+                    self.shortcut_recorder.native_press = Some(shortcut);
+                } else if self.shortcut_recorder.block_native {
+                    // Terminal frame: do not replay the chord as a screenshot.
+                } else if matches!(self.shot, ShotPhase::Idle) {
+                    if self.modal_active() {
+                        self.notice = Some(Notice::Warn(self.modal_capture_warning()));
+                    } else if self.busy() {
+                        self.notice =
+                            Some(Notice::Warn("正在压缩 / 导出，完成后再截图。".to_owned()));
+                    } else if !self.hotkey_pending {
+                        self.hotkey_pending = true;
+                        return true;
+                    }
+                }
+            }
+            ShortcutEvent::Rejected(shortcut)
+                if shortcut == self.shot_shortcut && self.shortcuts.is_some() =>
+            {
+                let message = format!(
+                    "全局快捷键 {shortcut} 被系统拒绝，尚未启用；请修改组合键或用「截图」按钮。"
+                );
+                self.release_shot_shortcut();
+                self.shot_shortcut_enabled = false;
+                self.shortcut_recorder.native_press = None;
+                self.shortcut_recorder.error = Some(message.clone());
+                self.notice = Some(Notice::Warn(message));
+            }
+            _ => {}
+        }
+        false
+    }
+
+    fn dispatch_pending_shortcut(&mut self, ui: &mut Ui<'_>, modal_blocked: bool) {
+        if std::mem::take(&mut self.hotkey_pending) {
+            if self.shortcut_input_blocked(ui.elapsed()) {
+                return;
+            }
+            if modal_blocked || self.modal_active() {
+                self.notice = Some(Notice::Warn(self.modal_capture_warning()));
+            } else {
+                self.start_capture(ui);
+            }
+        }
+    }
+
+    /// Also protect the gap between necessary processing and the accepted final action.
     fn busy(&self) -> bool {
+        self.delivery.is_some() || self.worker_busy()
+    }
+
+    fn worker_busy(&self) -> bool {
         matches!(
             &self.stage,
             Stage::Compressing { .. } | Stage::Exporting { .. }
@@ -808,11 +1232,55 @@ impl AnyPicApp {
             .items
             .iter()
             .any(|item| matches!(item.status, Status::Done(_)));
-        let has_destination = self.dest_kind == DestKind::Beside
+        has_result && self.has_export_destination()
+    }
+
+    fn has_export_destination(&self) -> bool {
+        self.dest_kind == DestKind::Beside
             || self.dest_folder.as_ref().is_some_and(|folder| {
                 !matches!(&self.checked_folder, Some((checked, false)) if checked == folder)
-            });
-        has_result && has_destination
+            })
+    }
+
+    fn export_destination(&self) -> Option<ExportDestination> {
+        if !self.has_export_destination() {
+            return None;
+        }
+        match self.dest_kind {
+            DestKind::Beside => Some(ExportDestination::Beside),
+            DestKind::Folder => self.dest_folder.clone().map(ExportDestination::Folder),
+        }
+    }
+
+    fn can_deliver_export(&self) -> bool {
+        self.has_export_destination()
+            && self
+                .items
+                .iter()
+                .any(|item| !matches!(item.status, Status::Working))
+    }
+
+    /// Only a current preview may own an action through its own modal panel.
+    fn delivery_modal_allowed(&self, id: Option<u64>) -> bool {
+        matches!(self.shot, ShotPhase::Idle)
+            && self.frame_draft.is_none()
+            && self.remove_draft.is_none()
+            && (!self.modal_active()
+                || id.is_some_and(|id| {
+                    self.preview
+                        .current()
+                        .is_some_and(|current| current.id == id)
+                }))
+    }
+
+    fn copying_item(&self) -> Option<u64> {
+        self.copy_task
+            .as_ref()
+            .map(|task| task.item_id)
+            .or(match &self.delivery {
+                Some(Delivery::Copy { id, .. }) => Some(*id),
+                _ => None,
+            })
     }
 
     fn set_export_folder(&mut self, folder: PathBuf) {
@@ -1001,6 +1469,203 @@ impl AnyPicApp {
         }
     }
 
+    /// A click may request processing, but never queues another clipboard worker behind one.
+    fn start_delivery_copy(&mut self, id: u64, waker: Waker) -> bool {
+        if self.copying_item().is_some() || !self.delivery_modal_allowed(Some(id)) {
+            return false;
+        }
+        let Some(item) = self.items.iter().find(|item| item.id == id) else {
+            return false;
+        };
+        if matches!(item.status, Status::Done(_)) {
+            // A complete result can still be copied while an unrelated queue worker runs.
+            let started = self.start_copy(id, waker);
+            if started {
+                self.notice = Some(Notice::Info("正在复制成品…".to_owned()));
+            }
+            return started;
+        }
+        if self.busy() || !matches!(item.status, Status::Pending | Status::Failed(_)) {
+            return false;
+        }
+        let settings = self.settings();
+        let jobs = self.compression_jobs(CompressScope::Selected(&[id]));
+        self.invalidate_copy();
+        self.delivery = Some(Delivery::Copy {
+            id,
+            intent: self.copy_intent,
+            settings,
+        });
+        self.submit_compress_jobs(jobs, settings, None, waker);
+        self.notice = Some(Notice::Info("正在处理并复制成品…".to_owned()));
+        true
+    }
+
+    fn start_delivery_export(&mut self, scope: ExportScope<'_>, waker: Waker) -> bool {
+        let item_id = match scope {
+            ExportScope::Item(id) => Some(id),
+            _ => None,
+        };
+        if self.busy() || !self.delivery_modal_allowed(item_id) {
+            return false;
+        }
+        let Some(destination) = self.export_destination() else {
+            return false;
+        };
+        let selected = match scope {
+            ExportScope::Selected(ids) => Some(ids.len()),
+            _ => None,
+        };
+        let ids: Vec<_> = self
+            .items
+            .iter()
+            .filter(|item| scope.includes(item.id) && !matches!(item.status, Status::Working))
+            .map(|item| item.id)
+            .collect();
+        if ids.is_empty() {
+            if let Some(selected) = selected {
+                self.notice = Some(Notice::Info(format!(
+                    "已选 {selected} 张 · 本次可交付 0 张，跳过 {selected} 张"
+                )));
+            }
+            return false;
+        }
+        let settings = self.settings();
+        let jobs = self.compression_jobs(CompressScope::Selected(&ids));
+        let export_started = jobs.is_empty();
+        if export_started {
+            if !self.start_export_scope(scope, waker) {
+                return false;
+            }
+        } else {
+            self.submit_compress_jobs(jobs, settings, selected, waker);
+            self.notice = Some(Notice::Info("正在处理图片，完成后导出成品…".to_owned()));
+        }
+        self.delivery = Some(Delivery::Export {
+            ids,
+            destination,
+            selected,
+            settings,
+            processing_failed: 0,
+            export_started,
+        });
+        true
+    }
+
+    /// Run after preview synchronization, before accepting new UI input. Never wait or do IO here.
+    fn advance_delivery(&mut self, waker: Waker) {
+        if self.worker_busy() {
+            return;
+        }
+        let Some(delivery) = self.delivery.take() else {
+            return;
+        };
+        match delivery {
+            Delivery::Copy {
+                id,
+                intent,
+                settings,
+            } => {
+                if !self.copy_is_current(id, intent) {
+                    return;
+                }
+                if settings != self.settings() {
+                    self.invalidate_copy();
+                    self.notice = Some(Notice::Warn("复制已取消：处理参数已改变。".to_owned()));
+                    return;
+                }
+                if self.copy_task.is_some() {
+                    self.delivery = Some(Delivery::Copy {
+                        id,
+                        intent,
+                        settings,
+                    });
+                    return;
+                }
+                let item = self
+                    .items
+                    .iter()
+                    .find(|item| item.id == id)
+                    .expect("checked above");
+                match &item.status {
+                    Status::Done(_) => {
+                        if self.start_copy(id, waker) {
+                            self.notice = Some(Notice::Info("正在复制成品…".to_owned()));
+                        }
+                    }
+                    Status::Failed(error) => {
+                        self.notice = Some(Notice::Warn(format!(
+                            "复制失败：图片处理失败（{error}），剪贴板未更改。"
+                        )));
+                    }
+                    _ => {
+                        self.notice = Some(Notice::Warn(
+                            "复制失败：没有可交付的成品，剪贴板未更改。".to_owned(),
+                        ));
+                    }
+                }
+            }
+            Delivery::Export {
+                ids,
+                destination,
+                selected,
+                settings,
+                processing_failed,
+                export_started,
+            } => {
+                if export_started {
+                    let (mut saved, mut save_failed) = (0, 0);
+                    for item in &self.items {
+                        if !ids.contains(&item.id) || !matches!(item.status, Status::Done(_)) {
+                            continue;
+                        }
+                        match item.exported {
+                            Exported::Yes(_) => saved += 1,
+                            Exported::Failed(_) => save_failed += 1,
+                            Exported::No => {}
+                        }
+                    }
+                    self.notice = Some(delivery_export_notice(
+                        saved,
+                        processing_failed,
+                        save_failed,
+                        selected,
+                        ids.len(),
+                        &destination.label(),
+                    ));
+                } else {
+                    if settings != self.settings() {
+                        self.notice = Some(Notice::Warn("导出已取消：处理参数已改变。".to_owned()));
+                        return;
+                    }
+                    let jobs = self.export_jobs(ExportScope::Selected(&ids), &destination);
+                    let processing_failed = ids.len().saturating_sub(jobs.len());
+                    if jobs.is_empty() {
+                        self.notice = Some(delivery_export_notice(
+                            0,
+                            processing_failed,
+                            0,
+                            selected,
+                            ids.len(),
+                            &destination.label(),
+                        ));
+                    } else {
+                        self.submit_export_jobs(jobs, destination.label(), None, waker);
+                        self.delivery = Some(Delivery::Export {
+                            ids,
+                            destination,
+                            selected,
+                            settings,
+                            processing_failed,
+                            export_started: true,
+                        });
+                    }
+                }
+            }
+        }
+        self.reconcile_queue_stage();
+    }
+
     /// 「复制」: encode the compressed result as PNG on a worker thread (JPEG results are decoded
     /// and re-encoded; PNG results are already done), then hand it to `ui.copy_image` on the next
     /// frame.
@@ -1039,10 +1704,24 @@ impl AnyPicApp {
     /// Cancel the intent, not the worker. Its receiver remains until it completes, preventing
     /// an invalidation followed by another click from creating parallel PNG transcodes.
     fn invalidate_copy(&mut self) {
+        let cancelled = matches!(&self.delivery, Some(Delivery::Copy { intent, .. }) if *intent == self.copy_intent)
+            || self
+                .copy_task
+                .as_ref()
+                .is_some_and(|task| task.intent == self.copy_intent)
+            || self.pending_copy.as_ref().is_some_and(|pending| {
+                pending.item_id.is_some() && pending.intent == self.copy_intent
+            });
         self.copy_intent = self.copy_intent.wrapping_add(1);
         self.pending_copy = None;
+        if matches!(&self.delivery, Some(Delivery::Copy { .. })) {
+            self.delivery = None;
+        }
         if let Some(frame) = &mut self.copy_frame {
             frame.had_input = true;
+        }
+        if cancelled {
+            self.notice = Some(Notice::Info("已取消这次复制。".to_owned()));
         }
     }
 
@@ -1068,7 +1747,7 @@ impl AnyPicApp {
                             item_id: Some(id),
                             intent,
                             notice: Some(Notice::Info(format!(
-                                "已复制压缩结果 · 原 {} → {}",
+                                "已复制成品 · 原 {} → {}",
                                 format_bytes(done.original_bytes),
                                 format_bytes(done.output_bytes)
                             ))),
@@ -1115,7 +1794,8 @@ impl AnyPicApp {
             || !input.dropped.is_empty()
             || input.file_dialog.is_some()
             || input.scroll != 0.0
-            || input.scroll_x != 0.0;
+            || input.scroll_x != 0.0
+            || self.shortcut_recorder.native_press.is_some();
         match &mut self.copy_frame {
             Some(frame) if frame.at == at => frame.had_input |= had_input,
             frame => *frame = Some(CopyFrame { at, had_input }),
@@ -1171,11 +1851,11 @@ impl AnyPicApp {
         let paste = Shortcut::command('v');
         if self.shot_shortcut_enabled {
             format!(
-                "拖入、粘贴（{paste}）或截图（{}）图片，压小一点再导出。支持 JPEG / PNG。",
+                "拖入、粘贴（{paste}）或截图（{}）图片，直接复制成品或导出。支持 JPEG / PNG。",
                 self.shot_shortcut
             )
         } else {
-            format!("拖入、粘贴（{paste}）或截图图片，压小一点再导出。支持 JPEG / PNG。")
+            format!("拖入、粘贴（{paste}）或截图图片，直接复制成品或导出。支持 JPEG / PNG。")
         }
     }
 
@@ -1283,7 +1963,12 @@ impl AnyPicApp {
             target.bounds.x, target.bounds.y, target.bounds.w, target.bounds.h
         );
         std::thread::spawn(move || {
-            let result = capture::capture_primary_display(HIDE_SETTLE);
+            // Offscreen tests must never read the host desktop, even if input routing regresses.
+            let result = if cfg!(test) {
+                Err("测试中禁止真实屏幕捕获".to_owned())
+            } else {
+                capture::capture_primary_display(HIDE_SETTLE)
+            };
             let _ = sender.send(result);
             waker.wake();
         });
@@ -1594,7 +2279,7 @@ impl AnyPicApp {
     }
 
     fn reconcile_queue_stage(&mut self) {
-        if self.busy() {
+        if self.worker_busy() {
             return;
         }
         self.stage = if self.items.is_empty() || self.pending_count() > 0 {
@@ -1621,8 +2306,21 @@ impl AnyPicApp {
         {
             return false;
         }
-        let jobs: Vec<(usize, PathBuf)> = self
-            .items
+        let jobs = self.compression_jobs(scope);
+        if jobs.is_empty() {
+            if let Some(selected) = selected {
+                self.notice = Some(Notice::Info(format!(
+                    "已选 {selected} 张 · 本次可处理 0 张，跳过 {selected} 张"
+                )));
+            }
+            return false;
+        }
+        self.submit_compress_jobs(jobs, self.settings(), selected, waker);
+        true
+    }
+
+    fn compression_jobs(&self, scope: CompressScope<'_>) -> Vec<(usize, PathBuf)> {
+        self.items
             .iter()
             .enumerate()
             .filter(|(_, item)| match scope {
@@ -1642,20 +2340,21 @@ impl AnyPicApp {
                 }
             })
             .map(|(index, item)| (index, item.path.clone()))
-            .collect();
-        if jobs.is_empty() {
-            if let Some(selected) = selected {
-                self.notice = Some(Notice::Info(format!(
-                    "已选 {selected} 张 · 本次可处理 0 张，跳过 {selected} 张"
-                )));
-            }
-            return false;
-        }
+            .collect()
+    }
+
+    fn submit_compress_jobs(
+        &mut self,
+        jobs: Vec<(usize, PathBuf)>,
+        settings: Settings,
+        selected: Option<usize>,
+        waker: Waker,
+    ) {
+        debug_assert!(!jobs.is_empty());
         for (index, _) in &jobs {
             self.items[*index].status = Status::Working;
             self.items[*index].exported = Exported::No;
         }
-        let settings = self.settings();
         let total = jobs.len();
         let indices = jobs.iter().map(|(index, _)| *index).collect();
         let (tx, rx) = mpsc::channel::<JobDone>();
@@ -1676,11 +2375,10 @@ impl AnyPicApp {
             selected,
         };
         self.notice = None;
-        true
     }
 
     fn start_export(&mut self, waker: Waker) {
-        self.start_export_scope(ExportScope::All, waker);
+        self.start_delivery_export(ExportScope::All, waker);
     }
 
     fn start_export_scope(&mut self, scope: ExportScope<'_>, waker: Waker) -> bool {
@@ -1695,38 +2393,10 @@ impl AnyPicApp {
         {
             return false;
         }
-        let destination = match self.dest_kind {
-            DestKind::Beside => "原图旁（后缀 -anypic）".to_owned(),
-            DestKind::Folder => match &self.dest_folder {
-                Some(dir) => dir.display().to_string(),
-                None => return false,
-            },
+        let Some(destination) = self.export_destination() else {
+            return false;
         };
-        let mut jobs: Vec<(usize, PathBuf, String, Arc<Output>)> = Vec::new();
-        // Enumerate before filtering: replies retain the original vector index, not a view index.
-        for (index, item) in self.items.iter().enumerate() {
-            let included = match scope {
-                ExportScope::All => true,
-                ExportScope::Item(id) => item.id == id,
-                ExportScope::Selected(ids) => ids.contains(&item.id),
-            };
-            if !included {
-                continue;
-            }
-            let Status::Done(output) = &item.status else {
-                continue;
-            };
-            let dir = match self.dest_kind {
-                DestKind::Beside => item
-                    .path
-                    .parent()
-                    .map(Path::to_path_buf)
-                    .unwrap_or_else(|| PathBuf::from(".")),
-                DestKind::Folder => self.dest_folder.clone().expect("checked above"),
-            };
-            let file_name = queue::output_file_name(&item.path, output.codec.extension());
-            jobs.push((index, dir, file_name, Arc::clone(output)));
-        }
+        let jobs = self.export_jobs(scope, &destination);
         if jobs.is_empty() {
             if let Some(selected) = selected {
                 self.notice = Some(Notice::Info(format!(
@@ -1735,6 +2405,43 @@ impl AnyPicApp {
             }
             return false;
         }
+        self.submit_export_jobs(jobs, destination.label(), selected, waker);
+        true
+    }
+
+    fn export_jobs(
+        &self,
+        scope: ExportScope<'_>,
+        destination: &ExportDestination,
+    ) -> Vec<ExportJob> {
+        let mut jobs = Vec::new();
+        // Enumerate before filtering: replies retain the original vector index, not a view index.
+        for (index, item) in self.items.iter().enumerate() {
+            if !scope.includes(item.id) {
+                continue;
+            }
+            let Status::Done(output) = &item.status else {
+                continue;
+            };
+            let file_name = queue::output_file_name(&item.path, output.codec.extension());
+            jobs.push((
+                index,
+                destination.directory_for(&item.path),
+                file_name,
+                Arc::clone(output),
+            ));
+        }
+        jobs
+    }
+
+    fn submit_export_jobs(
+        &mut self,
+        jobs: Vec<ExportJob>,
+        destination: String,
+        selected: Option<usize>,
+        waker: Waker,
+    ) {
+        debug_assert!(!jobs.is_empty());
         let indices: Vec<usize> = jobs.iter().map(|(index, ..)| *index).collect();
         for &index in &indices {
             self.items[index].exported = Exported::No;
@@ -1760,7 +2467,6 @@ impl AnyPicApp {
             selected,
         };
         self.notice = None;
-        true
     }
 
     /// Applies finished background work (called from `App::update` whenever the worker wakes us).
@@ -1924,6 +2630,40 @@ impl AnyPicApp {
     }
 
     fn footer_summary(&self) -> String {
+        if let Some(delivery) = &self.delivery {
+            let progress = match &self.stage {
+                Stage::Compressing {
+                    total, remaining, ..
+                } => {
+                    format!("处理中 {}/{}", total - remaining, total)
+                }
+                Stage::Exporting {
+                    total, remaining, ..
+                } => {
+                    format!("导出中 {}/{}", total - remaining, total)
+                }
+                _ => "正在准备成品".to_owned(),
+            };
+            return match delivery {
+                Delivery::Copy { .. } => format!("{progress} · 完成后复制成品"),
+                Delivery::Export {
+                    ids,
+                    selected,
+                    processing_failed,
+                    ..
+                } => {
+                    let mut summary = format!(
+                        "{progress} · 本次交付 {} 张{}",
+                        ids.len(),
+                        selection_suffix(*selected, ids.len())
+                    );
+                    if *processing_failed > 0 {
+                        summary.push_str(&format!(" · {processing_failed} 张处理失败"));
+                    }
+                    summary
+                }
+            };
+        }
         let n = self.items.len();
         if n == 0 {
             return format!("队列为空 · 单批最多 {} 张", queue::MAX_BATCH);
@@ -2272,12 +3012,45 @@ impl AnyPicApp {
     }
 
     fn sync_preview(&mut self) {
-        if let Some(current) = self.preview.current() {
-            let id = current.id;
+        if let Some((id, was_original)) = self.preview.current().map(|current| {
+            (
+                current.id,
+                matches!(&current.source, preview::Source::Original(_)),
+            )
+        }) {
             match self.preview_source(id) {
                 Some(source) => {
+                    // Only an accepted wait for this exact Original → Output transition can
+                    // rebase. Manual navigation and every other source change still cancel.
+                    let waiting_copy =
+                        if was_original && matches!(&source, preview::Source::Output(_)) {
+                            match &self.delivery {
+                                Some(Delivery::Copy {
+                                    id: waiting_id,
+                                    intent,
+                                    settings,
+                                }) if *waiting_id == id
+                                    && self.copy_is_current(id, *intent)
+                                    && *settings == self.settings() =>
+                                {
+                                    Some(*settings)
+                                }
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        };
                     if self.preview.select(id, source) {
+                        let waiting_notice = waiting_copy.and_then(|_| self.notice.take());
                         self.invalidate_copy();
+                        if let Some(settings) = waiting_copy {
+                            self.delivery = Some(Delivery::Copy {
+                                id,
+                                intent: self.copy_intent,
+                                settings,
+                            });
+                            self.notice = waiting_notice;
+                        }
                     }
                 }
                 None => self.close_preview(),
@@ -2307,10 +3080,10 @@ impl AnyPicApp {
                 self.preview.drag = None;
             }
             PreviewAction::Copy => {
-                self.start_copy(id, waker);
+                self.start_delivery_copy(id, waker);
             }
             PreviewAction::Export => {
-                self.start_export_scope(ExportScope::Item(id), waker);
+                self.start_delivery_export(ExportScope::Item(id), waker);
             }
             PreviewAction::Close => self.close_preview(),
         }
@@ -2332,10 +3105,23 @@ impl AnyPicApp {
             .and_then(|current| self.items.iter().position(|item| item.id == current.id));
         let active = current.is_some() && ui.is_dialog_open(PREVIEW_DIALOG);
         let item = index.map(|index| &self.items[index]);
-        let finished = item.is_some_and(|item| matches!(item.status, Status::Done(_)));
-        let can_export = finished && !self.busy() && self.can_export();
-        let copying = self.copy_task.is_some();
+        let can_copy = item.is_some_and(|item| {
+            !matches!(item.status, Status::Working)
+                && (!self.busy() || matches!(item.status, Status::Done(_)))
+        });
+        let can_export = item.is_some_and(|item| !matches!(item.status, Status::Working))
+            && !self.busy()
+            && self.has_export_destination();
+        let copying = self.copying_item().is_some();
+        let preparing_copy = matches!(&self.delivery, Some(Delivery::Copy { .. }));
         let exporting = matches!(self.stage, Stage::Exporting { .. });
+        let preparing_export = matches!(
+            &self.delivery,
+            Some(Delivery::Export {
+                export_started: false,
+                ..
+            })
+        );
         let mut handled = false;
         let result = ui
             .dialog(PREVIEW_DIALOG)
@@ -2554,14 +3340,19 @@ impl AnyPicApp {
                             ui.row().gap(6).children(|ui| {
                                 if ui.key("preview-copy", |ui| {
                                     let response = ui
-                                        .button(if copying {
+                                        .button(if preparing_copy {
+                                            "处理中…"
+                                        } else if copying {
                                             "复制中…"
                                         } else {
                                             "复制成品"
                                         })
                                         .outline()
                                         .small()
-                                        .disabled(!active || !finished || copying)
+                                        .disabled(!active || !can_copy || copying)
+                                        .tooltip(
+                                            "按当前参数处理并复制完整成品；已完成直接复用（PNG）",
+                                        )
                                         .response();
                                     preview_control_clicked(ui, response, &mut action)
                                 }) {
@@ -2569,7 +3360,9 @@ impl AnyPicApp {
                                 }
                                 if ui.key("preview-export", |ui| {
                                     let response = ui
-                                        .button(if exporting {
+                                        .button(if preparing_export {
+                                            "处理中…"
+                                        } else if exporting {
                                             "导出中…"
                                         } else {
                                             "导出当前"
@@ -2577,6 +3370,7 @@ impl AnyPicApp {
                                         .primary()
                                         .small()
                                         .disabled(!active || !can_export)
+                                        .tooltip("按当前参数处理并导出当前图片；不覆盖原图")
                                         .response();
                                     preview_control_clicked(ui, response, &mut action)
                                 }) {
@@ -2814,16 +3608,13 @@ impl AnyPicApp {
     }
 
     /// Declare the editable input before checking the unclaimed application paste shortcut.
-    fn queue_controls_ui(&mut self, ui: &mut Ui<'_>, compact: bool, modal_blocked: bool) -> bool {
+    fn queue_controls_ui(&mut self, ui: &mut Ui<'_>, modal_blocked: bool) -> bool {
         self.queue_view
             .retain_ids(self.items.iter().map(|item| item.id));
         let mut pasted = false;
         let blocked = modal_blocked || self.modal_active();
-        ui.column()
-            .w_fill()
-            .gap(6)
-            .disabled(blocked)
-            .children(|ui| {
+        ui.column().w_fill().gap(6).disabled(blocked).children(|ui| {
+            ui.key("queue-search-controls", |ui| {
                 ui.row().w_fill().gap(8).items_center().children(|ui| {
                     let mut query = self.queue_view.query().to_owned();
                     let response = ui.key("queue-search", |ui| {
@@ -2840,46 +3631,35 @@ impl AnyPicApp {
                         self.focus_search_pending = false;
                     }
                     let mut filter = self.queue_view.filter();
-                    let options =
-                        queue_view::Filter::ALL.map(|filter| (filter, filter.to_string()));
+                    let options = queue_view::Filter::ALL.map(|filter| (filter, filter.to_string()));
                     ui.key("queue-filter", |ui| {
-                        ui.select(&mut filter, &options)
-                            .w(130)
-                            .aria_label("队列状态筛选");
+                        ui.select(&mut filter, &options).w(130).aria_label("队列状态筛选");
                     });
                     self.queue_view.set_filter(filter);
                     if ui.key("queue-reset-filter", |ui| {
-                        ui.button("清除")
-                            .ghost()
-                            .small()
-                            .aria_label("清除搜索和筛选")
-                            .disabled(
-                                self.queue_view.query().is_empty()
-                                    && filter == queue_view::Filter::All,
-                            )
+                        ui.button("清除").ghost().small().aria_label("清除搜索和筛选")
+                            .disabled(self.queue_view.query().is_empty() && filter == queue_view::Filter::All)
                             .clicked()
                     }) {
                         self.queue_view.set_query("");
                         self.queue_view.set_filter(queue_view::Filter::All);
                     }
                     let counts = self.queue_view.counts(self.queue_facts());
-                    ui.text(format!("可见 {} / 共 {}", counts.visible, counts.total))
-                        .text_sm()
-                        .muted();
+                    ui.text(format!("可见 {} / 共 {}", counts.visible, counts.total)).text_sm().muted();
                 });
+            });
+            if self.items.is_empty() {
+                return;
+            }
+            ui.key("selection-summary", |ui| {
                 ui.row().w_fill().gap(6).items_center().children(|ui| {
                     let visible = self.queue_view.visible_indices(self.queue_facts());
-                    let visible_ids: Vec<_> =
-                        visible.iter().map(|&index| self.items[index].id).collect();
-                    let (mut all, some) = self
-                        .queue_view
-                        .visible_selection(visible_ids.iter().copied());
+                    let visible_ids: Vec<_> = visible.iter().map(|&index| self.items[index].id).collect();
+                    let (mut all, some) = self.queue_view.visible_selection(visible_ids.iter().copied());
                     if ui.key("queue-select-visible", |ui| {
                         ui.checkbox(&mut all, "全选可见")
                             .aria_label("全选当前可见结果")
-                            .indeterminate(some)
-                            .disabled(visible_ids.is_empty())
-                            .changed()
+                            .indeterminate(some).disabled(visible_ids.is_empty()).changed()
                     }) {
                         self.queue_view.set_visible_selected(visible_ids, all);
                     }
@@ -2889,99 +3669,65 @@ impl AnyPicApp {
                     } else {
                         format!("已选 {} · 隐藏 {}", counts.selected, counts.hidden_selected)
                     };
-                    ui.text(&selected_text)
-                        .text_sm()
-                        .muted()
-                        .w_fill()
-                        .truncate()
-                        .tooltip(&selected_text);
-                    if ui.key("queue-clear-selection", |ui| {
-                        ui.button("取消选择")
-                            .ghost()
-                            .small()
-                            .disabled(counts.selected == 0)
-                            .clicked()
+                    ui.text(&selected_text).text_sm().muted().w_fill().truncate().tooltip(&selected_text);
+                    if counts.selected > 0 && ui.key("queue-clear-selection", |ui| {
+                        ui.button("取消选择").ghost().small().clicked()
                     }) {
                         self.queue_view.clear_selection();
                     }
-                    let blocked =
-                        self.busy() || self.modal_active() || !matches!(self.shot, ShotPhase::Idle);
-                    let mut action = None;
-                    for (key, label, eligible, next) in [
-                        (
-                            "batch-compress",
-                            if compact { "压缩" } else { "压缩所选" },
-                            counts.compressible,
-                            BatchAction::Compress,
-                        ),
-                        (
-                            "batch-retry",
-                            if compact { "重试" } else { "重试所选" },
-                            counts.retryable,
-                            BatchAction::Retry,
-                        ),
-                        (
-                            "batch-export",
-                            if compact { "导出" } else { "导出所选" },
-                            counts.exportable,
-                            BatchAction::Export,
-                        ),
-                        (
-                            "batch-remove",
-                            if compact { "移出" } else { "移出所选" },
-                            counts.selected,
-                            BatchAction::Remove,
-                        ),
-                    ] {
-                        let tooltip = format!(
-                            "{label}：已选 {} 张，可处理 {eligible} 张，跳过 {} 张（含隐藏选择）",
-                            counts.selected,
-                            counts.selected.saturating_sub(eligible)
-                        );
-                        if ui.key(key, |ui| {
-                            ui.button(format!("{label} {eligible}"))
-                                .outline()
-                                .small()
-                                .disabled(
-                                    blocked
-                                        || eligible == 0
-                                        || (matches!(next, BatchAction::Export)
-                                            && !self.can_export()),
-                                )
-                                .tooltip(tooltip)
-                                .clicked()
-                        }) {
-                            action = Some(next);
-                        }
-                    }
-                    if let Some(action) = action {
-                        let ids = self.queue_view.selected_ids();
-                        match action {
-                            BatchAction::Compress => {
-                                self.start_compress_scope(
-                                    CompressScope::Selected(&ids),
-                                    ui.waker(),
-                                );
-                            }
-                            BatchAction::Retry => {
-                                self.start_compress_scope(
-                                    CompressScope::FailedSelected(&ids),
-                                    ui.waker(),
-                                );
-                            }
-                            BatchAction::Export => {
-                                self.start_export_scope(ExportScope::Selected(&ids), ui.waker());
-                            }
-                            BatchAction::Remove => {
-                                if self.open_remove_confirmation() {
-                                    self.modal_frame = Some(ui.elapsed());
-                                }
-                            }
-                        }
-                        ui.request_repaint();
-                    }
                 });
             });
+            // Re-read after native select-all/cancel callbacks; a removed selection must not
+            // leave an obsolete action bar or act on the counts from before that click.
+            let counts = self.queue_view.counts(self.queue_facts());
+            if counts.selected > 0 {
+                ui.key("selection-actions", |ui| {
+                    ui.row().w_fill().gap(6).flex_wrap().items_center().children(|ui| {
+                        let blocked = self.busy() || self.modal_active() || !matches!(self.shot, ShotPhase::Idle);
+                        let mut action = None;
+                        for (key, label, eligible, next) in [
+                            ("batch-compress", "压缩所选", counts.compressible, BatchAction::Compress),
+                            ("batch-retry", "重试所选", counts.retryable, BatchAction::Retry),
+                            ("batch-export", "导出所选", counts.exportable + counts.compressible, BatchAction::Export),
+                            ("batch-remove", "移出所选", counts.selected, BatchAction::Remove),
+                        ] {
+                            let tooltip = format!(
+                                "{label}：已选 {} 张，可处理 {eligible} 张，跳过 {} 张（含隐藏选择）",
+                                counts.selected, counts.selected.saturating_sub(eligible)
+                            );
+                            if ui.key(key, |ui| {
+                                ui.button(format!("{label} {eligible}"))
+                                    .outline().small()
+                                    .disabled(blocked || eligible == 0 || (matches!(next, BatchAction::Export) && !self.has_export_destination()))
+                                    .tooltip(tooltip).clicked()
+                            }) {
+                                action = Some(next);
+                            }
+                        }
+                        if let Some(action) = action {
+                            let ids = self.queue_view.selected_ids();
+                            match action {
+                                BatchAction::Compress => {
+                                    self.start_compress_scope(CompressScope::Selected(&ids), ui.waker());
+                                }
+                                BatchAction::Retry => {
+                                    self.start_compress_scope(CompressScope::FailedSelected(&ids), ui.waker());
+                                }
+                                BatchAction::Export => {
+                                    self.start_delivery_export(ExportScope::Selected(&ids), ui.waker());
+                                }
+                                BatchAction::Remove => {
+                                    if self.open_remove_confirmation() {
+                                        self.modal_frame = Some(ui.elapsed());
+                                    }
+                                }
+                            }
+                            ui.request_repaint();
+                        }
+                    });
+                });
+            }
+        });
         pasted
     }
 
@@ -2993,6 +3739,8 @@ impl AnyPicApp {
             self.paste_transition_frame = Some(ui.elapsed());
         }
         self.sync_preview();
+        self.advance_delivery(ui.waker());
+        self.startup.observe_focus(ui.window_focused(), ui.waker());
         let busy = self.busy();
         if self.modal_active()
             || ui.is_dialog_open(PREVIEW_DIALOG)
@@ -3002,441 +3750,81 @@ impl AnyPicApp {
             self.modal_frame = Some(ui.elapsed());
         }
         let modal_blocked = self.modal_active() || self.modal_frame == Some(ui.elapsed());
-        if !modal_blocked {
+        if modal_blocked {
+            if self.shortcut_recorder.active {
+                self.cancel_shortcut_recording(ui.elapsed());
+                ui.request_repaint();
+            }
+        } else {
+            self.prepare_shortcut_recording(ui);
             self.take_inputs(ui, busy);
         }
 
-        // Modal and closing/fading panels cannot be bypassed by raw app-level input.
-        if std::mem::take(&mut self.hotkey_pending) {
-            if !modal_blocked {
-                self.start_capture(ui);
-            } else {
-                self.notice = Some(Notice::Warn(self.modal_capture_warning()));
-            }
-        }
         let (width, height) = ui.window_size();
-        let compact = width < 740.0 || height < 600.0;
+        let layout = main_ui::Layout::new(width, height);
+        #[cfg(test)]
+        {
+            self.layout_probe = main_ui::Probe::default();
+        }
         ui.column()
             .fill()
-            .p(if compact { 14 } else { 20 })
-            .gap(if compact { 8 } else { 12 })
+            .p(layout.padding)
+            .gap(layout.gap)
             .disabled(modal_blocked)
             .children(|ui| {
-                // Header: title on the left, screenshot + add buttons on the right.
-                ui.row()
-                    .w_fill()
-                    .items_center()
-                    .justify_between()
-                    .gap(12)
-                    .children(|ui| {
-                        ui.column().w_fill().gap(2).children(|ui| {
-                            ui.heading("AnyPic");
-                            ui.text(self.header_hint())
-                                .text_sm()
-                                .muted()
-                                .w_fill()
-                                .truncate()
-                                .tooltip(self.header_hint());
+                self.main_header_ui(ui, busy);
+
+                ui.key("main-workspace", |ui| {
+                    let mut workspace = ui
+                        .column()
+                        .fill()
+                        .gap(layout.gap)
+                        .items_stretch()
+                        .disabled(modal_blocked || self.modal_active());
+                    if layout.wide {
+                        workspace = workspace.flex_row();
+                    }
+                    workspace.children(|ui| {
+                        ui.key("settings-column", |ui| {
+                            self.main_settings_ui(ui, layout, busy);
                         });
-                        ui.row().gap(8).items_center().children(|ui| {
-                            let shooting = !matches!(self.shot, ShotPhase::Idle);
-                            if ui
-                                .button("截图")
-                                .outline()
-                                .disabled(busy || shooting)
-                                .tooltip(self.shot_button_tooltip())
-                                .clicked()
-                            {
-                                self.start_capture(ui);
-                            }
-                            if ui.button("添加图片…").outline().disabled(busy).clicked() {
-                                let dialog = FileDialog::open_files()
-                                    .title("添加图片")
-                                    .filter("图片 (JPEG / PNG)", &["jpg", "jpeg", "png"]);
-                                ui.show_file_dialog(ADD_DIALOG, dialog);
-                            }
-                            let frame_label = if self.frame_enabled {
-                                "美化：开"
-                            } else {
-                                "美化…"
-                            };
-                            if ui.key("frame-open", |ui| {
-                                ui.button(frame_label)
-                                .outline()
-                                .w(90)
-                                .disabled(busy || shooting)
-                                .tooltip(
-                                    "设置纯色背景、留白、圆角和边框；仅作用于处理后的复制 / 导出",
-                                )
-                                .clicked()
-                            }) && self.open_frame_settings()
-                            {
-                                ui.open_dialog(FRAME_DIALOG);
-                            }
+                        // Resolve recording entry / terminal input before starting any screenshot.
+                        self.dispatch_pending_shortcut(ui, modal_blocked);
+                        ui.key("queue-column", |ui| {
+                            ui.column().fill().gap(8).children(|ui| {
+                                if self.settings() != self.last_settings {
+                                    self.on_settings_changed();
+                                }
+
+                                let search_pasted = self.queue_controls_ui(ui, modal_blocked);
+                                // Inputs claim their text paste first, including focus changes within this frame.
+                                if !modal_blocked
+                                    && !self.modal_active()
+                                    && !search_pasted
+                                    && !self.shortcut_input_blocked(ui.elapsed())
+                                    && self.paste_transition_frame != Some(ui.elapsed())
+                                    && ui.shortcut_pressed(Shortcut::command('v'))
+                                {
+                                    if self.busy() {
+                                        self.notice = Some(Notice::Warn(
+                                            "正在压缩 / 导出，完成后再添加新的图片。".to_owned(),
+                                        ));
+                                    } else {
+                                        self.paste_from_clipboard(ui);
+                                    }
+                                }
+                                // New rows still submit thumbnail work in the frame that added them.
+                                self.pump_thumbnails(ui.waker());
+
+                                ui.key("queue-body", |ui| {
+                                    self.main_queue_ui(ui);
+                                });
+                            });
                         });
                     });
-
-                // Settings card.
-                let border = ui.theme().border;
-                ui.card().children(|ui| {
-                    ui.column()
-                        .w_fill()
-                        .gap(if compact { 8 } else { 12 })
-                        .children(|ui| {
-                            ui.row().w_fill().gap(20).items_start().children(|ui| {
-                                ui.column().gap(6).children(|ui| {
-                                    let hint = if self.frame_enabled {
-                                        frame_format_hint(self.format)
-                                    } else {
-                                        format_hint(self.format)
-                                    };
-                                    ui.text("输出格式").text_sm().muted().tooltip(hint);
-                                    ui.select(&mut self.format, FORMAT_OPTIONS)
-                                        .w(150)
-                                        .disabled_options(&[OutputFormat::Webp])
-                                        .disabled(busy);
-                                });
-                                ui.column().gap(6).children(|ui| {
-                                    ui.text("缩放").text_sm().muted();
-                                    ui.select(&mut self.resize_edge, RESIZE_OPTIONS)
-                                        .w(140)
-                                        .disabled(busy);
-                                });
-                                ui.column().gap(6).children(|ui| {
-                                    ui.text("目标体积").text_sm().muted();
-                                    let before = self.target_choice;
-                                    ui.select(&mut self.target_choice, TARGET_OPTIONS)
-                                        .w(130)
-                                        .disabled(busy);
-                                    if before != self.target_choice {
-                                        self.select_target(self.target_choice);
-                                    }
-                                });
-                            });
-
-                            if self.target_choice == TargetChoice::Custom {
-                                ui.row().w_fill().gap(8).items_center().children(|ui| {
-                                    ui.text("自定义目标").text_sm().muted();
-                                    let submitted = ui
-                                        .text_input(&mut self.custom_target_input)
-                                        .placeholder("正整数")
-                                        .w(110)
-                                        .disabled(busy)
-                                        .submitted();
-                                    ui.text("KB").text_sm().muted();
-                                    let apply = ui
-                                        .button("应用")
-                                        .outline()
-                                        .small()
-                                        .disabled(busy)
-                                        .clicked();
-                                    if submitted || apply {
-                                        self.apply_custom_target();
-                                    }
-                                    let current = if self.target_kib == 0 {
-                                        "当前：关闭".to_owned()
-                                    } else {
-                                        format!("当前：{} KB", self.target_kib)
-                                    };
-                                    ui.text(current)
-                                        .text_sm()
-                                        .muted()
-                                        .tooltip("应用或按 Enter 后生效；1 KB = 1024 字节");
-                                });
-                                if let Some(error) = &self.custom_target_error {
-                                    let danger = ui.theme().danger;
-                                    ui.text(error).text_sm().text_color(danger);
-                                }
-                            }
-
-                            ui.container(cpui::Style::default().w_fill().h(1).bg(border));
-
-                            ui.row()
-                                .w_fill()
-                                .gap(10)
-                                .items_center()
-                                .disabled(busy)
-                                .children(|ui| {
-                                    ui.text("导出到").text_sm().muted();
-                                    ui.segmented(&mut self.dest_kind).small().children(|group| {
-                                        group.item(DestKind::Beside, "原图旁（文件名加 -anypic）");
-                                        group.item(DestKind::Folder, "指定文件夹");
-                                    });
-                                    if self.dest_kind == DestKind::Folder {
-                                        if ui
-                                            .button("选择文件夹…")
-                                            .outline()
-                                            .small()
-                                            .disabled(busy)
-                                            .clicked()
-                                        {
-                                            let dialog =
-                                                FileDialog::open_folder().title("选择导出文件夹");
-                                            ui.show_file_dialog(EXPORT_DIR_DIALOG, dialog);
-                                        }
-                                        match &self.dest_folder {
-                                            Some(dir) => {
-                                                ui.text(dir.display())
-                                                    .text_sm()
-                                                    .muted()
-                                                    .truncate()
-                                                    .tooltip(dir.display().to_string());
-                                            }
-                                            None => {
-                                                ui.text("尚未选择").text_sm().muted();
-                                            }
-                                        };
-                                    }
-                                });
-
-                            ui.container(cpui::Style::default().w_fill().h(1).bg(border));
-
-                            // The two switches that are saved between runs (see `prefs`).
-                            ui.row().w_fill().gap(24).items_center().children(|ui| {
-                                ui.row().gap(8).items_center().children(|ui| {
-                            let shortcut = self.shot_shortcut;
-                            let shortcut_tip = if self.shot_shortcut_enabled {
-                                format!(
-                                    "在任何窗口按 {shortcut} 都能开始截图；关闭后不再注册全局快捷键"
-                                )
-                            } else {
-                                "已关闭：不注册全局快捷键，右上角「截图」按钮照常可用".to_owned()
-                            };
-                            let changed = ui
-                                .switch(&mut self.shot_shortcut_enabled, "启用截图快捷键")
-                                .tooltip(shortcut_tip)
-                                .changed();
-                            // The key the switch is about, right next to it.
-                            ui.text(format_args!("{shortcut}")).text_sm().muted();
-                            if changed {
-                                self.shot_shortcut_switched(open_shot_shortcut, ui.waker());
-                            }
-                        });
-                                if ui
-                                .switch(&mut self.shot_copy_to_clipboard, "截图后复制到剪贴板")
-                                .tooltip(
-                                    "截图保存并加入队列后，把这张 PNG 放到系统剪贴板，可以直接粘贴",
-                                )
-                                .changed()
-                            {
-                                self.save_prefs();
-                            }
-                            });
-
-                            let hint = if self.frame_enabled {
-                                frame_format_hint(self.format)
-                            } else {
-                                format_hint(self.format)
-                            };
-                            if !compact {
-                                ui.text(hint).text_sm().muted();
-                            }
-                        });
                 });
 
-                if self.settings() != self.last_settings {
-                    self.on_settings_changed();
-                }
-
-                let search_pasted = self.queue_controls_ui(ui, compact, modal_blocked);
-                // Inputs claim their text paste first, including focus changes within this frame.
-                if !modal_blocked
-                    && !self.modal_active()
-                    && !search_pasted
-                    && self.paste_transition_frame != Some(ui.elapsed())
-                    && ui.shortcut_pressed(Shortcut::command('v'))
-                {
-                    if self.busy() {
-                        self.notice = Some(Notice::Warn(
-                            "正在压缩 / 导出，完成后再添加新的图片。".to_owned(),
-                        ));
-                    } else {
-                        self.paste_from_clipboard(ui);
-                    }
-                }
-                // New rows still submit thumbnail work in the frame that added them.
-                self.pump_thumbnails(ui.waker());
-
-                // Filtering is an original-index view; workers and preview retain the full queue.
-                let visible = self.queue_view.visible_indices(self.queue_facts());
-                let busy = self.busy();
-                let hovering = ui.files_hovering();
-                if self.items.is_empty() {
-                    ui.column()
-                        .fill()
-                        .w_fill()
-                        .items_center()
-                        .justify_center()
-                        .gap(6)
-                        .rounded(10)
-                        .border(1, border)
-                        .border_dashed()
-                        .children(|ui| {
-                            if hovering {
-                                ui.text("松开鼠标，把图片 / 文件夹加入队列").font_medium();
-                            } else {
-                                ui.text("把图片或文件夹拖到这里").font_medium();
-                                ui.text(self.empty_hint()).text_sm().muted();
-                            }
-                        });
-                } else {
-                    ui.card().fill().w_fill().children(|ui| {
-                        if hovering {
-                            ui.text("松开鼠标，把新文件加入队列").text_sm().muted();
-                        }
-                        let mut actions = Vec::new();
-                        {
-                            let items = &self.items;
-                            let copying = self.copy_task.as_ref().map(|task| task.item_id);
-                            if visible.is_empty() {
-                                ui.column()
-                                    .fill()
-                                    .items_center()
-                                    .justify_center()
-                                    .gap(6)
-                                    .children(|ui| {
-                                        ui.text("没有匹配图片").font_medium();
-                                        ui.text(
-                                            "调整文件名搜索或状态筛选；队列中的图片没有被移出。",
-                                        )
-                                        .text_sm()
-                                        .muted();
-                                    });
-                            } else {
-                                ui.list(visible.len())
-                                    .row_height(ROW_HEIGHT)
-                                    .fill()
-                                    .row_key(|view_index| items[visible[view_index]].id)
-                                    .show(|ui, view_index| {
-                                        let item = &items[visible[view_index]];
-                                        let selected = self.queue_view.is_selected(item.id);
-                                        if let Some(action) =
-                                            item_row(ui, item, selected, busy, copying)
-                                        {
-                                            actions.push(action);
-                                        }
-                                    });
-                            }
-                        }
-                        // Never mutate the virtual list while it is borrowing its rows. Actions
-                        // carry stable IDs, and handlers re-check busy state and row existence.
-                        for action in actions {
-                            if self.modal_active() {
-                                break;
-                            }
-                            match action {
-                                RowAction::Select(id, selected) => {
-                                    self.queue_view.set_selected(id, selected);
-                                    ui.request_repaint();
-                                }
-                                RowAction::Preview(id) => {
-                                    if self.open_preview(id) {
-                                        self.modal_frame = Some(ui.elapsed());
-                                    }
-                                }
-                                RowAction::Copy(id) => {
-                                    self.start_copy(id, ui.waker());
-                                }
-                                RowAction::Retry(id) => {
-                                    self.start_compress_scope(
-                                        CompressScope::FailedItem(id),
-                                        ui.waker(),
-                                    );
-                                }
-                                RowAction::Remove(id) => {
-                                    self.remove_item(id);
-                                }
-                            }
-                        }
-                    });
-                }
-
-                if let Some(notice) = &self.notice {
-                    match notice {
-                        Notice::Info(message) => {
-                            ui.text(message).text_sm().muted();
-                        }
-                        Notice::Warn(message) => {
-                            ui.alert(message).warning();
-                        }
-                    }
-                }
-
-                if let Stage::Compressing {
-                    total, remaining, ..
-                } = &self.stage
-                {
-                    let fraction = (total - remaining) as f64 / (*total).max(1) as f64;
-                    ui.progress(fraction);
-                }
-
-                // Footer: row actions above may just have started a retry or opened preview.
-                let busy = self.busy();
-                let modal_blocked = modal_blocked || self.modal_active();
-                let summary = self.footer_summary();
-                let pending = self.pending_count();
-                let failed = self.failed_count();
-                let can_export = self.can_export();
-                let has_items = !self.items.is_empty();
-                let is_idle = matches!(self.stage, Stage::Idle);
-                let is_ready = matches!(self.stage, Stage::Done | Stage::Exported);
-                let loading = busy;
-                let (label, enabled) = match &self.stage {
-                    Stage::Idle => ("压缩", pending > 0),
-                    Stage::Compressing { .. } => ("压缩中…", false),
-                    Stage::Done | Stage::Exported => ("导出", can_export),
-                    Stage::Exporting { .. } => ("导出中…", false),
-                };
-                ui.row()
-                    .w_fill()
-                    .items_center()
-                    .justify_between()
-                    .gap(12)
-                    .disabled(modal_blocked)
-                    .children(|ui| {
-                        ui.text(summary)
-                            .text_sm()
-                            .muted()
-                            .truncate()
-                            .tooltip(self.footer_summary());
-                        ui.row().gap(8).items_center().children(|ui| {
-                            if failed > 0
-                                && ui.key("retry-failed", |ui| {
-                                    ui.button(format!("重试失败（{failed}）"))
-                                        .outline()
-                                        .small()
-                                        .disabled(busy)
-                                        .clicked()
-                                })
-                            {
-                                self.start_compress_scope(CompressScope::Failed, ui.waker());
-                            }
-                            if has_items
-                                && !busy
-                                && ui.key("clear-queue", |ui| {
-                                    ui.button("清空").ghost().small().clicked()
-                                })
-                            {
-                                self.clear_queue();
-                            }
-                            if ui.key("primary-action", |ui| {
-                                ui.button(label)
-                                    .primary()
-                                    .large()
-                                    .w(132)
-                                    .disabled(!enabled)
-                                    .loading(loading)
-                                    .clicked()
-                            }) {
-                                let waker = ui.waker();
-                                if is_idle {
-                                    self.start_compress(waker);
-                                } else if is_ready {
-                                    self.start_export(waker);
-                                }
-                            }
-                        });
-                    });
+                self.main_footer_ui(ui, modal_blocked);
             });
         let was_visible = self.modal_visible;
         let frame_visible = self.frame_dialog_ui(ui);
@@ -3484,37 +3872,18 @@ impl App for AnyPicApp {
         self.preview.pump(app.waker());
         self.drain_copy();
         self.drain_folder_check();
+        self.startup.pump(app.waker());
+        self.advance_delivery(app.waker());
 
-        // Global screenshot hot key: remember the press, then let the next main-window frame run
-        // the same `start_capture` as the 「截图」 button.
-        if let Some(shortcuts) = &self.shortcuts {
+        // Drain before mutating registration: a matching rejection can release the manager.
+        let shortcut_events = self.shortcuts.as_ref().map_or_else(Vec::new, |shortcuts| {
             shortcuts.wake_with(app.waker());
-            for event in shortcuts.events() {
-                match event {
-                    ShortcutEvent::Pressed(shortcut) if shortcut == self.shot_shortcut => {
-                        if matches!(self.shot, ShotPhase::Idle) {
-                            if self.modal_active() {
-                                self.notice = Some(Notice::Warn(self.modal_capture_warning()));
-                            } else if self.busy() {
-                                self.notice = Some(Notice::Warn(
-                                    "正在压缩 / 导出，完成后再截图。".to_owned(),
-                                ));
-                            } else if !self.hotkey_pending {
-                                self.hotkey_pending = true;
-                                // A minimized or hidden main window is brought back first: the
-                                // capture starts from its frame, which hides it again.
-                                app.show_window(Window::MAIN);
-                                app.focus_window(Window::MAIN);
-                            }
-                        }
-                    }
-                    ShortcutEvent::Rejected(shortcut) => {
-                        self.notice = Some(Notice::Warn(format!(
-                            "全局快捷键 {shortcut} 被系统拒绝，请用「截图」按钮。"
-                        )));
-                    }
-                    _ => {}
-                }
+            shortcuts.events()
+        });
+        for event in shortcut_events {
+            if self.handle_shortcut_event(event) {
+                app.show_window(Window::MAIN);
+                app.focus_window(Window::MAIN);
             }
         }
 
@@ -3828,20 +4197,26 @@ fn item_row(
                 }
             });
             ui.row().gap(6).items_center().children(|ui| {
-                if matches!(item.status, Status::Done(_))
-                    && ui.key("copy-result", |ui| {
-                        ui.button(if copying == Some(item.id) {
-                            "复制中…"
+                if ui.key("copy-result", |ui| {
+                    ui.button(if copying == Some(item.id) {
+                        if matches!(item.status, Status::Working) {
+                            "处理中…"
                         } else {
-                            "复制"
-                        })
-                        .outline()
-                        .small()
-                        .disabled(copying.is_some())
-                        .tooltip("把压缩结果复制到剪贴板（PNG）；一次只准备一张")
-                        .clicked()
+                            "复制中…"
+                        }
+                    } else {
+                        "复制"
                     })
-                {
+                    .outline()
+                    .small()
+                    .disabled(
+                        copying.is_some()
+                            || matches!(item.status, Status::Working)
+                            || (busy && !matches!(item.status, Status::Done(_))),
+                    )
+                    .tooltip("按当前参数处理并复制完整成品（PNG）；一次只准备一张")
+                    .clicked()
+                }) {
                     action = Some(RowAction::Copy(item.id));
                 }
                 if matches!(item.status, Status::Failed(_))
@@ -4146,6 +4521,8 @@ fn main() -> Result<(), cpui::Error> {
     // window instead of stopping the app; the switch goes back off for this run and the saved
     // setting is left as it was, so the next start tries again.
     app.apply_shot_shortcut(open_shot_shortcut);
+    // Constructors and offscreen tests remain inert; only the actual runtime gets OS access.
+    app.startup = startup::Controller::with_backend(startup::system_backend(APP_ID));
     cpui::run(options, app)
 }
 
@@ -4155,7 +4532,7 @@ mod tests {
 
     #[test]
     fn default_screenshot_shortcut_is_option_command_s() {
-        let parsed = Shortcut::parse(SHOT_SHORTCUT_TEXT).unwrap();
+        let parsed = shot_shortcut::default_shortcut();
         assert_eq!(parsed, Shortcut::command('s').alt());
         #[cfg(target_os = "macos")]
         assert_eq!(parsed.to_string(), "⌥⌘S");
@@ -4209,6 +4586,14 @@ mod tests {
 
         fn events(&self) -> Vec<ShortcutEvent> {
             Vec::new()
+        }
+
+        fn register(&self, shortcut: Shortcut) -> Result<(), Notice> {
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("register {shortcut}"));
+            Ok(())
         }
 
         fn unregister(&self, shortcut: Shortcut) {
@@ -4418,6 +4803,739 @@ mod tests {
         );
         assert!(!prefs::load(&path).shot_shortcut);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Queued native events and controlled refusals, without touching the system hot keys.
+    struct QueuedHotKey {
+        log: Arc<std::sync::Mutex<Vec<String>>>,
+        events: Arc<std::sync::Mutex<Vec<ShortcutEvent>>>,
+        refusal: Option<Shortcut>,
+        release_check: Option<(PathBuf, Shortcut, Shortcut)>,
+    }
+
+    impl HotKey for QueuedHotKey {
+        fn wake_with(&self, _waker: Waker) {
+            self.log.lock().unwrap().push("wake".to_owned());
+        }
+
+        fn events(&self) -> Vec<ShortcutEvent> {
+            std::mem::take(&mut *self.events.lock().unwrap())
+        }
+
+        fn register(&self, shortcut: Shortcut) -> Result<(), Notice> {
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("register {shortcut}"));
+            if self.refusal == Some(shortcut) {
+                return Err(shortcut_registration_warning(
+                    shortcut,
+                    ShortcutError::Taken,
+                ));
+            }
+            Ok(())
+        }
+
+        fn unregister(&self, shortcut: Shortcut) {
+            if let Some((path, previous, candidate)) = &self.release_check
+                && shortcut == *previous
+            {
+                assert_eq!(
+                    prefs::load(path).shot_shortcut_binding,
+                    *candidate,
+                    "the new binding must be saved before releasing the old one"
+                );
+            }
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("unregister {shortcut}"));
+        }
+    }
+
+    struct ShortcutFixture {
+        dir: PathBuf,
+        app: AnyPicApp,
+        output: Arc<Output>,
+        log: Arc<std::sync::Mutex<Vec<String>>>,
+        events: Arc<std::sync::Mutex<Vec<ShortcutEvent>>>,
+    }
+
+    impl ShortcutFixture {
+        fn new(tag: &str, refusal: Option<Shortcut>) -> Self {
+            let (dir, mut app, output) = batch_ui_fixture(tag);
+            let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+            app.shortcuts = Some(Box::new(QueuedHotKey {
+                log: Arc::clone(&log),
+                events: Arc::clone(&events),
+                refusal,
+                release_check: None,
+            }));
+            Self {
+                dir,
+                app,
+                output,
+                log,
+                events,
+            }
+        }
+
+        fn drain_events(&mut self) -> Vec<bool> {
+            let events = self.app.shortcuts.as_ref().unwrap().events();
+            events
+                .into_iter()
+                .map(|event| self.app.handle_shortcut_event(event))
+                .collect()
+        }
+    }
+
+    fn shortcut_context(
+        width: f32,
+        height: f32,
+        dark: bool,
+        dpp: f32,
+    ) -> (cpui::Context, cpui::Offscreen) {
+        let mut theme = if dark {
+            cpui::Theme::dark()
+        } else {
+            cpui::Theme::light()
+        };
+        theme.motion = 0.0;
+        (
+            cpui::Context::new(theme),
+            cpui::Offscreen::new(width, height, dpp).unwrap(),
+        )
+    }
+
+    #[test]
+    fn shortcut_binding_restores_without_registering_or_rewriting_on_first_frame() {
+        let dir = temp_dir("shortcut-restore");
+        let path = dir.join("settings.json");
+        let original = "{\n  \"shot_shortcut\": true, \"v2_shot_shortcut_binding\": \"mod-alt-d\",\n  \"legacy\": { \"raw\" : [1, 2] }\n}\n";
+        std::fs::write(&path, original).unwrap();
+        let mut app = AnyPicApp::with_prefs(path.clone());
+        assert_eq!(app.shot_shortcut, Shortcut::command('d').alt());
+        assert!(app.shot_shortcut_requested && app.shortcuts.is_none());
+        let (mut ctx, mut target) = shortcut_context(640.0, 520.0, false, 1.0);
+        batch_frame(&mut ctx, &mut target, &mut app);
+        assert_eq!(std::fs::read_to_string(path).unwrap(), original);
+        assert!(!app.shortcut_recorder.active);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn shortcut_binding_acquires_and_persists_before_releasing_current_manager() {
+        let mut fixture = ShortcutFixture::new("shortcut-order", None);
+        let previous = fixture.app.shot_shortcut;
+        let candidate = Shortcut::command('d').alt();
+        let path = fixture.app.prefs_path.clone().unwrap();
+        fixture.app.shortcuts = Some(Box::new(QueuedHotKey {
+            log: Arc::clone(&fixture.log),
+            events: Arc::clone(&fixture.events),
+            refusal: None,
+            release_check: Some((path.clone(), previous, candidate)),
+        }));
+        fixture
+            .app
+            .change_shot_shortcut(
+                candidate,
+                |_| unreachable!("reuse manager"),
+                Waker::new(|| {}),
+            )
+            .unwrap();
+        assert_eq!(
+            *fixture.log.lock().unwrap(),
+            vec![
+                format!("register {candidate}"),
+                format!("unregister {previous}")
+            ]
+        );
+        assert_eq!(fixture.app.shot_shortcut, candidate);
+        assert!(fixture.app.shot_shortcut_enabled && fixture.app.shot_shortcut_requested);
+        assert_eq!(prefs::load(&path).shot_shortcut_binding, candidate);
+        assert_eq!(AnyPicApp::with_prefs(path).shot_shortcut, candidate);
+        assert!(
+            matches!(&fixture.app.items[0].status, Status::Done(output) if Arc::ptr_eq(output, &fixture.output))
+        );
+        assert_eq!(fixture.app.settings(), fixture.app.last_settings);
+        let _ = std::fs::remove_dir_all(fixture.dir);
+    }
+
+    #[test]
+    fn shortcut_binding_refusal_and_unsupported_input_keep_old_key_and_config() {
+        let candidate = Shortcut::command('x').alt();
+        let mut fixture = ShortcutFixture::new("shortcut-refusal", Some(candidate));
+        let path = fixture.app.prefs_path.clone().unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let previous = fixture.app.shot_shortcut;
+        let snapshot = fixture.app.last_prefs.clone();
+        let error = fixture
+            .app
+            .change_shot_shortcut(candidate, |_| unreachable!(), Waker::new(|| {}))
+            .unwrap_err();
+        assert!(matches!(error, Notice::Warn(message) if message.contains("占用")));
+        assert_eq!(
+            *fixture.log.lock().unwrap(),
+            vec![format!("register {candidate}")]
+        );
+        assert_eq!(fixture.app.shot_shortcut, previous);
+        assert!(fixture.app.shot_shortcut_enabled && fixture.app.shortcuts.is_some());
+        assert_eq!(fixture.app.last_prefs, snapshot);
+        fixture.app.sync_prefs();
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert!(
+            fixture
+                .app
+                .change_shot_shortcut(
+                    Shortcut::command('é'),
+                    |_| unreachable!(),
+                    Waker::new(|| {})
+                )
+                .is_err()
+        );
+        assert_eq!(fixture.log.lock().unwrap().len(), 1);
+        assert_eq!(std::fs::read(path).unwrap(), before);
+        let _ = std::fs::remove_dir_all(fixture.dir);
+    }
+
+    #[test]
+    fn shortcut_binding_save_failure_releases_only_candidate_without_automatic_retry() {
+        let mut fixture = ShortcutFixture::new("shortcut-save-failure", None);
+        let previous = fixture.app.shot_shortcut;
+        let candidate = Shortcut::command('d').alt();
+        let original_path = fixture.app.prefs_path.clone().unwrap();
+        let before = std::fs::read(&original_path).unwrap();
+        let blocked = fixture.dir.join("directory-not-settings");
+        std::fs::create_dir(&blocked).unwrap();
+        fixture.app.prefs_path = Some(blocked.clone());
+        let snapshot = fixture.app.last_prefs.clone();
+        let error = fixture
+            .app
+            .change_shot_shortcut(candidate, |_| unreachable!(), Waker::new(|| {}))
+            .unwrap_err();
+        assert!(
+            matches!(error, Notice::Warn(message) if message.contains("保存失败") && message.contains("仍使用"))
+        );
+        assert_eq!(
+            *fixture.log.lock().unwrap(),
+            vec![
+                format!("register {candidate}"),
+                format!("unregister {candidate}")
+            ]
+        );
+        assert_eq!(fixture.app.shot_shortcut, previous);
+        assert!(fixture.app.shot_shortcut_enabled && fixture.app.shortcuts.is_some());
+        assert_eq!(fixture.app.last_prefs, snapshot);
+        fixture.app.sync_prefs();
+        assert_eq!(std::fs::read(original_path).unwrap(), before);
+        assert!(!blocked.with_extension("tmp").exists());
+        let _ = std::fs::remove_dir_all(fixture.dir);
+    }
+
+    #[test]
+    fn shortcut_binding_off_saves_without_registration_and_next_enable_uses_new_key() {
+        let mut fixture = ShortcutFixture::new("shortcut-off-edit", None);
+        fixture.app.shot_shortcut_enabled = false;
+        fixture.app.shot_shortcut_requested = false;
+        fixture.app.release_shot_shortcut();
+        fixture.app.save_prefs();
+        fixture.log.lock().unwrap().clear();
+        let candidate = Shortcut::command('d').alt();
+        fixture
+            .app
+            .change_shot_shortcut(
+                candidate,
+                |_| unreachable!("off must not open manager"),
+                Waker::new(|| {}),
+            )
+            .unwrap();
+        assert!(fixture.log.lock().unwrap().is_empty());
+        assert!(!fixture.app.shot_shortcut_enabled && fixture.app.shortcuts.is_none());
+        let path = fixture.app.prefs_path.clone().unwrap();
+        let saved = prefs::load(&path);
+        assert!(!saved.shot_shortcut);
+        assert_eq!(saved.shot_shortcut_binding, candidate);
+        fixture.app.shot_shortcut_enabled = true;
+        fixture.app.shot_shortcut_switched(
+            |got| {
+                assert_eq!(got, candidate);
+                Ok(Box::new(QueuedHotKey {
+                    log: Arc::clone(&fixture.log),
+                    events: Arc::clone(&fixture.events),
+                    refusal: None,
+                    release_check: None,
+                }))
+            },
+            Waker::new(|| {}),
+        );
+        assert_eq!(*fixture.log.lock().unwrap(), vec!["wake"]);
+        assert!(prefs::load(&path).shot_shortcut);
+        let _ = std::fs::remove_dir_all(fixture.dir);
+    }
+
+    #[test]
+    fn shortcut_binding_explicit_edit_recovers_saved_on_refusal_and_wakes_new_manager() {
+        let mut fixture = ShortcutFixture::new("shortcut-recover-on", None);
+        fixture.app.release_shot_shortcut();
+        fixture
+            .app
+            .apply_shot_shortcut(|_| Err(Notice::Warn("refused at startup".to_owned())));
+        assert!(!fixture.app.shot_shortcut_enabled && fixture.app.shot_shortcut_requested);
+        fixture.log.lock().unwrap().clear();
+        let candidate = Shortcut::command('d').alt();
+        fixture
+            .app
+            .change_shot_shortcut(
+                candidate,
+                |got| {
+                    assert_eq!(got, candidate);
+                    fixture.log.lock().unwrap().push(format!("open {got}"));
+                    Ok(Box::new(QueuedHotKey {
+                        log: Arc::clone(&fixture.log),
+                        events: Arc::clone(&fixture.events),
+                        refusal: None,
+                        release_check: None,
+                    }))
+                },
+                Waker::new(|| {}),
+            )
+            .unwrap();
+        assert_eq!(
+            *fixture.log.lock().unwrap(),
+            vec![format!("open {candidate}"), "wake".to_owned()]
+        );
+        assert!(fixture.app.shot_shortcut_enabled && fixture.app.shot_shortcut_requested);
+        assert!(prefs::load(fixture.app.prefs_path.as_ref().unwrap()).shot_shortcut);
+        let _ = std::fs::remove_dir_all(fixture.dir);
+    }
+
+    #[test]
+    fn shortcut_binding_same_key_is_idempotent_and_does_not_rewrite_json() {
+        let mut fixture = ShortcutFixture::new("shortcut-idempotent", None);
+        let before = std::fs::read(fixture.app.prefs_path.as_ref().unwrap()).unwrap();
+        fixture
+            .app
+            .change_shot_shortcut(
+                fixture.app.shot_shortcut,
+                |_| unreachable!(),
+                Waker::new(|| {}),
+            )
+            .unwrap();
+        assert!(fixture.log.lock().unwrap().is_empty());
+        assert_eq!(
+            std::fs::read(fixture.app.prefs_path.as_ref().unwrap()).unwrap(),
+            before
+        );
+        let _ = std::fs::remove_dir_all(fixture.dir);
+    }
+
+    #[test]
+    fn shortcut_native_queue_ignores_stale_keys_and_rejection_preserves_saved_intent() {
+        let mut fixture = ShortcutFixture::new("shortcut-native-events", None);
+        let previous = fixture.app.shot_shortcut;
+        let candidate = Shortcut::command('d').alt();
+        fixture
+            .app
+            .change_shot_shortcut(candidate, |_| unreachable!(), Waker::new(|| {}))
+            .unwrap();
+        fixture.events.lock().unwrap().extend([
+            ShortcutEvent::Pressed(previous),
+            ShortcutEvent::Rejected(previous),
+            ShortcutEvent::Pressed(candidate),
+        ]);
+        assert_eq!(fixture.drain_events(), vec![false, false, true]);
+        assert!(fixture.app.hotkey_pending && fixture.app.shortcuts.is_some());
+        fixture
+            .events
+            .lock()
+            .unwrap()
+            .push(ShortcutEvent::Rejected(candidate));
+        assert_eq!(fixture.drain_events(), vec![false]);
+        assert!(
+            !fixture.app.hotkey_pending
+                && !fixture.app.shot_shortcut_enabled
+                && fixture.app.shortcuts.is_none()
+        );
+        assert!(fixture.app.shot_shortcut_requested);
+        assert_eq!(fixture.app.shot_shortcut, candidate);
+        assert_eq!(fixture.app.prefs(), fixture.app.last_prefs);
+        assert!(prefs::load(fixture.app.prefs_path.as_ref().unwrap()).shot_shortcut);
+        assert!(
+            fixture
+                .app
+                .shortcut_recorder
+                .error
+                .as_ref()
+                .unwrap()
+                .contains("尚未启用")
+        );
+        let _ = std::fs::remove_dir_all(fixture.dir);
+    }
+
+    #[test]
+    fn shortcut_native_button_captures_chords_without_text_or_image_clipboard_side_effects() {
+        for (index, candidate) in [
+            Shortcut::command('d').alt(),
+            Shortcut::command('v'),
+            Shortcut::command('c'),
+            Shortcut::command(Key::Enter).alt(),
+            Shortcut::command(Key::Space).alt(),
+            Shortcut::new(Key::F8),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut fixture = ShortcutFixture::new(&format!("shortcut-native-chord-{index}"), None);
+            fixture.app.queue_view.set_query("source");
+            let (mut ctx, mut target) = shortcut_context(860.0, 680.0, false, 1.0);
+            PASTE_IMAGE_READS.with(|reads| reads.set(0));
+            batch_frame(&mut ctx, &mut target, &mut fixture.app);
+            batch_click(&mut ctx, &mut target, &mut fixture.app, "修改截图快捷键");
+            assert!(fixture.app.shortcut_recorder.active);
+            ctx.input.push_shortcut(candidate);
+            let frame = batch_frame(&mut ctx, &mut target, &mut fixture.app);
+            assert_eq!(fixture.app.shot_shortcut, candidate);
+            assert!(!fixture.app.shortcut_recorder.active && !fixture.app.hotkey_pending);
+            assert!(
+                frame.clipboard.is_none()
+                    && frame.clipboard_image.is_none()
+                    && !frame.hide_window
+                    && !frame.focus_window
+            );
+            assert_eq!(PASTE_IMAGE_READS.with(|reads| reads.get()), 0);
+            assert_eq!(fixture.app.queue_view.query(), "source");
+            assert_eq!(fixture.app.items.len(), 6);
+            assert!(
+                matches!(&fixture.app.items[0].status, Status::Done(output) if Arc::ptr_eq(output, &fixture.output))
+            );
+            assert_eq!(
+                prefs::load(fixture.app.prefs_path.as_ref().unwrap()).shot_shortcut_binding,
+                candidate
+            );
+            batch_frame(&mut ctx, &mut target, &mut fixture.app);
+            assert!(
+                fixture
+                    .app
+                    .handle_shortcut_event(ShortcutEvent::Pressed(candidate)),
+                "new key still works outside recording"
+            );
+            fixture.app.hotkey_pending = false; // Never run a real screenshot in this fixture.
+            let _ = std::fs::remove_dir_all(fixture.dir);
+        }
+    }
+
+    #[test]
+    fn shortcut_native_escape_tab_and_outside_click_cancel_without_changing_binding() {
+        for (index, cancel) in [Some(Key::Escape), Some(Key::Tab), None]
+            .into_iter()
+            .enumerate()
+        {
+            let mut fixture = ShortcutFixture::new(&format!("shortcut-cancel-{index}"), None);
+            let previous = fixture.app.shot_shortcut;
+            let before = std::fs::read(fixture.app.prefs_path.as_ref().unwrap()).unwrap();
+            let (mut ctx, mut target) = shortcut_context(640.0, 520.0, false, 1.0);
+            batch_frame(&mut ctx, &mut target, &mut fixture.app);
+            batch_click(&mut ctx, &mut target, &mut fixture.app, "修改截图快捷键");
+            assert!(fixture.app.shortcut_recorder.active);
+            if let Some(key) = cancel {
+                ctx.input.push_key(key);
+                let frame = batch_frame(&mut ctx, &mut target, &mut fixture.app);
+                assert!(frame.clipboard_image.is_none() && !frame.hide_window);
+            } else {
+                batch_click(&mut ctx, &mut target, &mut fixture.app, "选择 source.png");
+                assert!(
+                    fixture
+                        .app
+                        .queue_view
+                        .selected_ids()
+                        .contains(&fixture.app.items[0].id),
+                    "an explicit outside click must still work"
+                );
+            }
+            assert!(!fixture.app.shortcut_recorder.active);
+            assert_eq!(fixture.app.shot_shortcut, previous);
+            assert!(fixture.log.lock().unwrap().is_empty());
+            assert_eq!(
+                std::fs::read(fixture.app.prefs_path.as_ref().unwrap()).unwrap(),
+                before
+            );
+            let _ = std::fs::remove_dir_all(fixture.dir);
+        }
+    }
+
+    #[test]
+    fn shortcut_native_current_key_without_ui_chord_never_reveals_window_and_defers_accepted_copy()
+    {
+        let mut fixture = ShortcutFixture::new("shortcut-native-current", None);
+        let (mut ctx, mut target) = shortcut_context(860.0, 680.0, false, 1.0);
+        batch_frame(&mut ctx, &mut target, &mut fixture.app);
+        batch_click(&mut ctx, &mut target, &mut fixture.app, "修改截图快捷键");
+        let png = std::fs::read(&fixture.app.items[0].path).unwrap();
+        assert!(matches!(fixture.app.copy_screenshot(png), Some(Ok(()))));
+        let intent = fixture.app.copy_intent;
+        fixture
+            .events
+            .lock()
+            .unwrap()
+            .push(ShortcutEvent::Pressed(fixture.app.shot_shortcut));
+        assert_eq!(fixture.drain_events(), vec![false]);
+        assert!(!fixture.app.hotkey_pending);
+        let frame = batch_frame(&mut ctx, &mut target, &mut fixture.app);
+        assert!(!fixture.app.shortcut_recorder.active);
+        assert!(
+            frame.clipboard_image.is_none()
+                && frame.clipboard.is_none()
+                && !frame.focus_window
+                && !frame.hide_window
+        );
+        assert!(fixture.app.pending_copy.is_some());
+        assert_eq!(fixture.app.copy_intent, intent);
+        assert!(fixture.log.lock().unwrap().is_empty());
+        let quiet = batch_frame(&mut ctx, &mut target, &mut fixture.app);
+        assert!(
+            quiet.clipboard_image.is_some(),
+            "accepted copy must finish, not be cancelled"
+        );
+        assert!(fixture.app.pending_copy.is_none());
+        let _ = std::fs::remove_dir_all(fixture.dir);
+    }
+
+    #[test]
+    fn shortcut_native_entry_commit_and_cancel_fences_survive_same_elapsed_frames() {
+        let mut fixture = ShortcutFixture::new("shortcut-frame-fence", None);
+        let (mut ctx, mut target) = shortcut_context(860.0, 680.0, false, 1.0);
+        batch_frame(&mut ctx, &mut target, &mut fixture.app);
+        let previous = fixture.app.shot_shortcut;
+        let candidate = Shortcut::command('v');
+        let time = std::time::Instant::now() + Duration::from_secs(1);
+        let point = labeled_control_center(&ctx, "修改截图快捷键");
+        ctx.input.time = Some(time);
+        ctx.input.pointer = Some(point);
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        ctx.input.push_shortcut(candidate);
+        fixture.app.hotkey_pending = true;
+        PASTE_IMAGE_READS.with(|reads| reads.set(0));
+        let entry = ctx.frame(&mut target, &mut fixture.app);
+        assert!(fixture.app.shortcut_recorder.active);
+        assert_eq!(fixture.app.shot_shortcut, previous);
+        assert!(
+            !fixture.app.hotkey_pending && !entry.hide_window && entry.clipboard_image.is_none()
+        );
+        ctx.input.time = Some(time);
+        ctx.input.down = false;
+        ctx.input.released = true;
+        ctx.input.push_shortcut(candidate);
+        ctx.frame(&mut target, &mut fixture.app);
+        assert_eq!(fixture.app.shot_shortcut, previous);
+        ctx.input.time = Some(time + Duration::from_millis(17));
+        ctx.input.push_shortcut(candidate);
+        let terminal = ctx.frame(&mut target, &mut fixture.app);
+        assert_eq!(fixture.app.shot_shortcut, candidate);
+        assert!(!fixture.app.shortcut_recorder.active && !terminal.hide_window);
+        assert!(
+            !fixture
+                .app
+                .handle_shortcut_event(ShortcutEvent::Pressed(candidate))
+        );
+        ctx.input.time = Some(time + Duration::from_millis(17));
+        ctx.input.push_shortcut(candidate);
+        let repeated = ctx.frame(&mut target, &mut fixture.app);
+        assert!(
+            repeated.clipboard.is_none()
+                && repeated.clipboard_image.is_none()
+                && !repeated.hide_window
+        );
+        assert_eq!(PASTE_IMAGE_READS.with(|reads| reads.get()), 0);
+        assert_eq!(
+            fixture
+                .log
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|entry| entry.starts_with("register "))
+                .count(),
+            1
+        );
+        ctx.input.time = Some(time + Duration::from_millis(34));
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        ctx.frame(&mut target, &mut fixture.app);
+        ctx.input.time = Some(time + Duration::from_millis(51));
+        ctx.input.down = false;
+        ctx.input.released = true;
+        ctx.frame(&mut target, &mut fixture.app);
+        assert!(fixture.app.shortcut_recorder.active);
+        ctx.input.time = Some(time + Duration::from_millis(68));
+        ctx.input.push_key(Key::Escape);
+        ctx.frame(&mut target, &mut fixture.app);
+        assert!(!fixture.app.shortcut_recorder.active);
+        ctx.input.time = Some(time + Duration::from_millis(68));
+        ctx.input.push_key(Key::Space);
+        let cancelled = ctx.frame(&mut target, &mut fixture.app);
+        assert!(!fixture.app.shortcut_recorder.active && !fixture.app.hotkey_pending);
+        assert!(
+            cancelled.clipboard_image.is_none()
+                && !cancelled.hide_window
+                && cancelled.file_dialog.is_none()
+        );
+        assert_eq!(fixture.app.shot_shortcut, candidate);
+        let _ = std::fs::remove_dir_all(fixture.dir);
+    }
+
+    #[test]
+    fn shortcut_native_keyboard_focus_invalid_key_and_window_blur_are_safe() {
+        let mut fixture = ShortcutFixture::new("shortcut-keyboard-focus", None);
+        let (mut ctx, mut target) = shortcut_context(860.0, 680.0, false, 1.0);
+        batch_frame(&mut ctx, &mut target, &mut fixture.app);
+        let mut reached = false;
+        for _ in 0..48 {
+            ctx.input.push_key(Key::Tab);
+            batch_frame(&mut ctx, &mut target, &mut fixture.app);
+            if fixture.app.shortcut_recorder.focused {
+                reached = true;
+                break;
+            }
+        }
+        assert!(reached && fixture.app.shortcut_recorder.active);
+        let previous = fixture.app.shot_shortcut;
+        ctx.input.push_shortcut(Shortcut::new('a'));
+        batch_frame(&mut ctx, &mut target, &mut fixture.app);
+        assert_eq!(fixture.app.shot_shortcut, previous);
+        assert!(fixture.app.shortcut_recorder.error.is_some());
+        assert!(fixture.log.lock().unwrap().is_empty());
+        ctx.set_window_focused(false);
+        let frame = batch_frame(&mut ctx, &mut target, &mut fixture.app);
+        assert!(!fixture.app.shortcut_recorder.active && !fixture.app.hotkey_pending);
+        assert!(!frame.focus_window && !frame.hide_window && frame.clipboard_image.is_none());
+        let _ = std::fs::remove_dir_all(fixture.dir);
+    }
+
+    #[test]
+    fn shortcut_native_edit_during_processing_preserves_stage_results_and_startup_focus_observation()
+     {
+        let mut fixture = ShortcutFixture::new("shortcut-busy-edit", None);
+        let (sender, receiver) = mpsc::channel();
+        fixture.app.stage = Stage::Compressing {
+            rx: receiver,
+            total: 1,
+            remaining: 1,
+            indices: vec![1],
+            selected: None,
+        };
+        let fake = startup::test_support::FakeBackend::new(startup::Status::Off);
+        fixture.app.startup = startup::Controller::with_backend(fake.clone());
+        startup::test_support::finish(&mut fixture.app.startup);
+        let (mut ctx, mut target) = shortcut_context(860.0, 680.0, false, 1.0);
+        batch_frame(&mut ctx, &mut target, &mut fixture.app);
+        batch_click(&mut ctx, &mut target, &mut fixture.app, "修改截图快捷键");
+        ctx.input.push_shortcut(Shortcut::command('d').alt());
+        batch_frame(&mut ctx, &mut target, &mut fixture.app);
+        assert_eq!(fixture.app.shot_shortcut, Shortcut::command('d').alt());
+        assert!(matches!(
+            fixture.app.stage,
+            Stage::Compressing { remaining: 1, .. }
+        ));
+        assert!(
+            matches!(&fixture.app.items[0].status, Status::Done(output) if Arc::ptr_eq(output, &fixture.output))
+        );
+        assert_eq!(fixture.app.settings(), fixture.app.last_settings);
+        ctx.set_window_focused(false);
+        batch_frame(&mut ctx, &mut target, &mut fixture.app);
+        ctx.set_window_focused(true);
+        batch_frame(&mut ctx, &mut target, &mut fixture.app);
+        startup::test_support::finish(&mut fixture.app.startup);
+        assert!(!fixture.app.startup.checked());
+        drop(sender);
+        let _ = std::fs::remove_dir_all(fixture.dir);
+    }
+
+    #[test]
+    fn shortcut_native_controls_long_binding_conflict_and_off_edit_fit_responsive_layout() {
+        let candidate = Shortcut::command(Key::F12).ctrl().alt().shift();
+        let conflict = Shortcut::command('x').alt();
+        for (width, height) in [
+            (640.0, 520.0),
+            (860.0, 680.0),
+            (980.0, 520.0),
+            (640.0, 800.0),
+            (799.0, 520.0),
+            (800.0, 520.0),
+        ] {
+            for (dark, dpp) in [(false, 1.0), (true, 2.0)] {
+                let name = format!(
+                    "shortcut-{width}x{height}-{}-{dpp}x",
+                    if dark { "dark" } else { "light" }
+                );
+                let mut fixture = ShortcutFixture::new(&name, Some(conflict));
+                let (mut ctx, mut target) = shortcut_context(width, height, dark, dpp);
+                batch_frame(&mut ctx, &mut target, &mut fixture.app);
+                batch_click(&mut ctx, &mut target, &mut fixture.app, "修改截图快捷键");
+                let bounds = labeled_control_rect(&ctx, "修改截图快捷键");
+                assert!(
+                    bounds.x >= 0.0
+                        && bounds.y >= 0.0
+                        && bounds.x + bounds.w <= width + 0.5
+                        && bounds.y + bounds.h <= height + 0.5,
+                    "{name}: {bounds:?}"
+                );
+                save_offscreen_qa_frame(
+                    "ANYPIC_SHORTCUT_SNAPSHOTS",
+                    &format!("{name}-recording"),
+                    &target,
+                );
+                ctx.input.push_shortcut(candidate);
+                batch_frame(&mut ctx, &mut target, &mut fixture.app);
+                batch_frame(&mut ctx, &mut target, &mut fixture.app);
+                assert_eq!(fixture.app.shot_shortcut, candidate);
+                assert!(
+                    fixture.app.layout_probe.queue.unwrap().metrics.viewport >= 2.0 * ROW_HEIGHT,
+                    "{name}: two complete rows"
+                );
+                save_offscreen_qa_frame(
+                    "ANYPIC_SHORTCUT_SNAPSHOTS",
+                    &format!("{name}-saved"),
+                    &target,
+                );
+                batch_click(&mut ctx, &mut target, &mut fixture.app, "修改截图快捷键");
+                ctx.input.push_shortcut(conflict);
+                batch_frame(&mut ctx, &mut target, &mut fixture.app);
+                assert_eq!(fixture.app.shot_shortcut, candidate);
+                assert!(
+                    fixture
+                        .app
+                        .shortcut_recorder
+                        .error
+                        .as_ref()
+                        .unwrap()
+                        .contains("占用")
+                );
+                save_offscreen_qa_frame(
+                    "ANYPIC_SHORTCUT_SNAPSHOTS",
+                    &format!("{name}-conflict"),
+                    &target,
+                );
+                ctx.input.push_key(Key::Escape);
+                batch_frame(&mut ctx, &mut target, &mut fixture.app);
+                fixture.app.shot_shortcut_enabled = false;
+                fixture.app.shot_shortcut_requested = false;
+                fixture.app.release_shot_shortcut();
+                fixture.app.save_prefs();
+                fixture.log.lock().unwrap().clear();
+                batch_click(&mut ctx, &mut target, &mut fixture.app, "修改截图快捷键");
+                ctx.input.push_shortcut(Shortcut::command('d').alt());
+                batch_frame(&mut ctx, &mut target, &mut fixture.app);
+                assert!(!fixture.app.shot_shortcut_enabled && fixture.app.shortcuts.is_none());
+                assert!(fixture.log.lock().unwrap().is_empty());
+                save_offscreen_qa_frame(
+                    "ANYPIC_SHORTCUT_SNAPSHOTS",
+                    &format!("{name}-off-saved"),
+                    &target,
+                );
+                let _ = std::fs::remove_dir_all(fixture.dir);
+            }
+        }
     }
 
     #[cfg(target_os = "macos")]
@@ -4671,10 +5789,17 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    fn poll_delivery(app: &mut AnyPicApp) {
+        app.drain_workers();
+        app.sync_preview();
+        app.drain_copy();
+        app.advance_delivery(Waker::new(|| {}));
+    }
+
     fn finish_workers(app: &mut AnyPicApp) {
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         while app.busy() {
-            app.drain_workers();
+            poll_delivery(app);
             assert!(
                 std::time::Instant::now() < deadline,
                 "worker did not finish"
@@ -5018,7 +6143,7 @@ mod tests {
         ctx.frame(target, app);
     }
 
-    fn labeled_control_rect(ctx: &cpui::Context, label: &str) -> Rect {
+    pub(super) fn labeled_control_rect(ctx: &cpui::Context, label: &str) -> Rect {
         let tree = ctx.accessibility();
         let (_, node) = tree
             .nodes
@@ -5034,7 +6159,7 @@ mod tests {
         )
     }
 
-    fn labeled_control_center(ctx: &cpui::Context, label: &str) -> (f32, f32) {
+    pub(super) fn labeled_control_center(ctx: &cpui::Context, label: &str) -> (f32, f32) {
         let tree = ctx.accessibility();
         let (_, node) = tree
             .nodes
@@ -5179,7 +6304,7 @@ mod tests {
         save_offscreen_qa_frame("ANYPIC_M8_SNAPSHOTS", name, target);
     }
 
-    fn save_offscreen_qa_frame(env: &str, name: &str, target: &cpui::Offscreen) {
+    pub(super) fn save_offscreen_qa_frame(env: &str, name: &str, target: &cpui::Offscreen) {
         use std::io::Write as _;
         let Some(dir) = std::env::var_os(env) else {
             return;
@@ -5206,7 +6331,1507 @@ mod tests {
         file.write_all(&bytes).unwrap();
     }
 
-    fn batch_ui_fixture(tag: &str) -> (PathBuf, AnyPicApp, Arc<Output>) {
+    fn startup_ui_fixture(
+        tag: &str,
+        status: startup::Status,
+    ) -> (PathBuf, AnyPicApp, Arc<startup::test_support::FakeBackend>) {
+        let (dir, mut app, _) = card_ui_fixture(tag);
+        let fake = startup::test_support::FakeBackend::new(status);
+        app.startup = startup::Controller::with_backend(fake.clone());
+        startup::test_support::finish(&mut app.startup);
+        (dir, app, fake)
+    }
+
+    fn startup_frame(ctx: &mut cpui::Context, target: &mut cpui::Offscreen, app: &mut AnyPicApp) {
+        ctx.frame(target, app);
+        startup::test_support::finish(&mut app.startup);
+        ctx.frame(target, app);
+        startup::test_support::finish(&mut app.startup);
+        ctx.frame(target, app);
+    }
+
+    #[test]
+    fn startup_native_toggle_works_with_one_click_tab_and_space_on_a_stable_control() {
+        let (dir, mut app, fake) =
+            startup_ui_fixture("startup-native-toggle", startup::Status::Off);
+        let mut theme = cpui::Theme::light();
+        theme.motion = 0.0;
+        let mut ctx = cpui::Context::new(theme);
+        let mut target = cpui::Offscreen::new(860.0, 680.0, 1.0).unwrap();
+        let prefs_before = std::fs::read(app.prefs_path.as_ref().unwrap()).unwrap();
+        startup_frame(&mut ctx, &mut target, &mut app);
+        assert!(!app.startup.checked());
+        save_offscreen_qa_frame("ANYPIC_STARTUP_SNAPSHOTS", "startup-off-before", &target);
+        click_labeled_control(&mut ctx, &mut target, &mut app, "开机启动");
+        startup_frame(&mut ctx, &mut target, &mut app);
+        assert!(app.startup.checked());
+        save_offscreen_qa_frame("ANYPIC_STARTUP_SNAPSHOTS", "startup-on-after", &target);
+        ctx.input.push_key(Key::Space);
+        startup_frame(&mut ctx, &mut target, &mut app);
+        assert!(!app.startup.checked());
+
+        let mut reached = false;
+        for _ in 0..64 {
+            ctx.input.push_key(Key::Tab);
+            ctx.frame(&mut target, &mut app);
+            let tree = ctx.accessibility();
+            if tree
+                .nodes
+                .iter()
+                .any(|(id, node)| *id == tree.focus && node.label() == Some("开机启动"))
+            {
+                reached = true;
+                break;
+            }
+        }
+        assert!(reached, "Tab must reach the enabled startup switch");
+        ctx.input.push_key(Key::Space);
+        startup_frame(&mut ctx, &mut target, &mut app);
+        assert!(app.startup.checked());
+        assert_eq!(
+            fake.calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|call| matches!(call, startup::Operation::Set(_)))
+                .copied()
+                .collect::<Vec<_>>(),
+            [
+                startup::Operation::Set(true),
+                startup::Operation::Set(false),
+                startup::Operation::Set(true)
+            ]
+        );
+        assert_eq!(
+            std::fs::read(app.prefs_path.as_ref().unwrap()).unwrap(),
+            prefs_before
+        );
+        assert!(app.copy_task.is_none() && app.pending_copy.is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn startup_native_duplicate_clicks_keep_the_accepted_single_flight_operation() {
+        let (dir, mut app, fake) =
+            startup_ui_fixture("startup-native-single-flight", startup::Status::Off);
+        let mut theme = cpui::Theme::light();
+        theme.motion = 0.0;
+        let mut ctx = cpui::Context::new(theme);
+        let mut target = cpui::Offscreen::new(860.0, 680.0, 1.0).unwrap();
+        startup_frame(&mut ctx, &mut target, &mut app);
+        let (tx, rx) = mpsc::channel();
+        *fake.gate.lock().unwrap() = Some(rx);
+        click_labeled_control(&mut ctx, &mut target, &mut app, "开机启动");
+        assert!(!app.startup.can_change() && !app.startup.checked());
+        click_labeled_control(&mut ctx, &mut target, &mut app, "开机启动");
+        assert!(app.startup.message().contains("正在开启"));
+        assert!(!app.startup_switched(false, Waker::new(|| {})));
+        tx.send(()).unwrap();
+        startup_frame(&mut ctx, &mut target, &mut app);
+        assert!(app.startup.checked());
+        assert_eq!(
+            fake.calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|call| matches!(call, startup::Operation::Set(_)))
+                .count(),
+            1
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn startup_native_errors_and_pending_approval_are_visible_and_not_false_success() {
+        for (kind, error) in [
+            ("denied", Some("访问被拒绝")),
+            ("signature", Some("系统签名无效")),
+            ("approval", None),
+        ] {
+            let (dir, mut app, fake) =
+                startup_ui_fixture(&format!("startup-native-{kind}"), startup::Status::Off);
+            let mut theme = cpui::Theme::light();
+            theme.motion = 0.0;
+            let mut ctx = cpui::Context::new(theme);
+            let mut target = cpui::Offscreen::new(860.0, 680.0, 1.0).unwrap();
+            startup_frame(&mut ctx, &mut target, &mut app);
+            if let Some(error) = error {
+                *fake.set_error.lock().unwrap() = Some(error.to_owned());
+            } else {
+                *fake.next_status.lock().unwrap() = Some(startup::Status::ApprovalRequired);
+            }
+            click_labeled_control(&mut ctx, &mut target, &mut app, "开机启动");
+            startup_frame(&mut ctx, &mut target, &mut app);
+            let needle = error.unwrap_or("尚未生效");
+            assert!(app.startup.message().contains(needle));
+            assert!(
+                ctx.accessibility()
+                    .nodes
+                    .iter()
+                    .any(|(_, node)| node.value().is_some_and(|text| text.contains(needle))),
+                "startup diagnosis must be visible, not only a tooltip"
+            );
+            assert!(!app.startup.message().contains("已开启"));
+            save_offscreen_qa_frame(
+                "ANYPIC_STARTUP_SNAPSHOTS",
+                &format!("startup-{kind}"),
+                &target,
+            );
+            if error.is_none() {
+                assert!(app.startup.checked());
+                click_labeled_control(&mut ctx, &mut target, &mut app, "开机启动");
+                startup_frame(&mut ctx, &mut target, &mut app);
+                assert!(!app.startup.checked());
+            } else {
+                assert!(!app.startup.checked());
+            }
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn startup_modal_and_native_closing_frames_cannot_change_registration() {
+        for mode in ["frame", "remove", "fade"] {
+            let (dir, mut app, fake) =
+                startup_ui_fixture(&format!("startup-modal-{mode}"), startup::Status::Off);
+            match mode {
+                "frame" => app.frame_draft = Some(app.current_frame_draft()),
+                "remove" => {
+                    app.remove_draft = Some(RemoveDraft {
+                        entries: vec![(app.items[0].id, app.items[0].name.clone())],
+                    })
+                }
+                _ => app.modal_visible = true,
+            }
+            assert!(!app.startup_switched(true, Waker::new(|| {})));
+            assert!(
+                fake.calls
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .all(|call| *call == startup::Operation::Read)
+            );
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        for motion in [0.0, 1.0] {
+            let (dir, mut app, fake) = startup_ui_fixture(
+                &format!("startup-preview-fade-{motion}"),
+                startup::Status::Off,
+            );
+            let mut theme = cpui::Theme::light();
+            theme.motion = motion;
+            let mut ctx = cpui::Context::new(theme);
+            let mut target = cpui::Offscreen::new(860.0, 680.0, 1.0).unwrap();
+            startup_frame(&mut ctx, &mut target, &mut app);
+            let point = labeled_control_center(&ctx, "开机启动");
+            let id = app.items[0].id;
+            open_preview_frame(&mut ctx, &mut target, &mut app, id);
+            assert!(!app.startup_switched(true, Waker::new(|| {})));
+            click_frame(&mut ctx, &mut target, &mut app, point);
+            startup::test_support::finish(&mut app.startup);
+            assert!(!app.startup.checked());
+            assert!(
+                fake.calls
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .all(|call| *call == startup::Operation::Read)
+            );
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn startup_changes_preserve_prefs_outputs_copy_intent_and_an_accepted_export() {
+        let (dir, mut app, fake) =
+            startup_ui_fixture("startup-independent-delivery", startup::Status::Off);
+        let prefs_before = std::fs::read(app.prefs_path.as_ref().unwrap()).unwrap();
+        let source_before = std::fs::read(&app.items[0].path).unwrap();
+        let settings = app.settings();
+        let output = match &app.items[0].status {
+            Status::Done(output) => output.clone(),
+            _ => unreachable!(),
+        };
+        let id = app.items[0].id;
+        assert!(app.start_delivery_copy(id, Waker::new(|| {})));
+        assert!(app.start_delivery_export(ExportScope::All, Waker::new(|| {})));
+        let copy_intent = app.copy_intent;
+        assert!(app.busy());
+        assert!(app.startup_switched(true, Waker::new(|| {})));
+        startup::test_support::finish(&mut app.startup);
+        assert!(app.startup.checked());
+        assert!(
+            app.busy(),
+            "startup completion must not drain or cancel an export"
+        );
+        assert_eq!(app.copy_intent, copy_intent);
+        assert_eq!(app.settings(), settings);
+        assert!(
+            matches!(&app.items[0].status, Status::Done(current) if Arc::ptr_eq(current, &output))
+        );
+        app.sync_prefs();
+        assert_eq!(
+            std::fs::read(app.prefs_path.as_ref().unwrap()).unwrap(),
+            prefs_before
+        );
+        assert_eq!(std::fs::read(&app.items[0].path).unwrap(), source_before);
+        finish_batch_workers(&mut app);
+        finish_copy_preparation(&mut app);
+        assert!(matches!(app.items[0].exported, Exported::Yes(_)));
+        assert!(app.pending_copy.is_some());
+        drop(app);
+        assert_eq!(*fake.status.lock().unwrap(), startup::Status::On);
+        assert_eq!(
+            fake.calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|call| matches!(call, startup::Operation::Set(_)))
+                .count(),
+            1
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn startup_toggle_and_diagnostics_fit_minimum_regular_dark_and_hidpi_layouts() {
+        for (width, height, dpp, mut theme, status, name) in [
+            (
+                640.0,
+                520.0,
+                1.0,
+                cpui::Theme::light(),
+                startup::Status::Off,
+                "startup-minimum-light-off",
+            ),
+            (
+                640.0,
+                520.0,
+                1.0,
+                cpui::Theme::dark(),
+                startup::Status::ApprovalRequired,
+                "startup-minimum-dark-approval",
+            ),
+            (
+                860.0,
+                680.0,
+                1.0,
+                cpui::Theme::light(),
+                startup::Status::On,
+                "startup-regular-light-on",
+            ),
+            (
+                860.0,
+                680.0,
+                1.0,
+                cpui::Theme::dark(),
+                startup::Status::Off,
+                "startup-regular-dark-off",
+            ),
+            (
+                640.0,
+                520.0,
+                2.0,
+                cpui::Theme::light(),
+                startup::Status::On,
+                "startup-minimum-hidpi-light-on",
+            ),
+            (
+                860.0,
+                680.0,
+                2.0,
+                cpui::Theme::dark(),
+                startup::Status::On,
+                "startup-hidpi-dark-on",
+            ),
+            (
+                640.0,
+                520.0,
+                1.0,
+                cpui::Theme::light(),
+                startup::Status::Unavailable(
+                    "请将 AnyPic.app 放入「应用程序」后开启开机启动".to_owned(),
+                ),
+                "startup-minimum-light-unavailable",
+            ),
+        ] {
+            let (dir, mut app, _) = startup_ui_fixture(name, status);
+            theme.motion = 0.0;
+            let mut ctx = cpui::Context::new(theme);
+            let mut target = cpui::Offscreen::new(width, height, dpp).unwrap();
+            startup_frame(&mut ctx, &mut target, &mut app);
+            for label in ["开机启动", "导出全部", "复制"] {
+                let rect = labeled_control_rect(&ctx, label);
+                assert!(
+                    rect.x >= 0.0
+                        && rect.y >= 0.0
+                        && rect.x + rect.w <= width
+                        && rect.y + rect.h <= height,
+                    "{name}: {label} outside window: {rect:?}"
+                );
+            }
+            save_offscreen_qa_frame("ANYPIC_STARTUP_SNAPSHOTS", name, &target);
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    fn unfinished_delivery_fixture(tag: &str, failed: bool) -> (PathBuf, AnyPicApp) {
+        let (dir, mut app, _) = card_ui_fixture(tag);
+        app.items[0].status = if failed {
+            Status::Failed("previous processing failure".to_owned())
+        } else {
+            Status::Pending
+        };
+        app.items[0].exported = Exported::No;
+        app.stage = Stage::Idle;
+        app.notice = None;
+        (dir, app)
+    }
+
+    fn finish_processing_only(app: &mut AnyPicApp) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while matches!(app.stage, Stage::Compressing { .. }) {
+            app.drain_workers();
+            assert!(
+                std::time::Instant::now() < deadline,
+                "processing did not finish"
+            );
+            std::thread::yield_now();
+        }
+    }
+
+    fn finish_copy_preparation(app: &mut AnyPicApp) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while app.copy_task.is_some() {
+            app.drain_copy();
+            assert!(std::time::Instant::now() < deadline, "copy did not finish");
+            std::thread::yield_now();
+        }
+    }
+
+    fn assert_no_delivery_files(dir: &Path) {
+        assert!(std::fs::read_dir(dir).unwrap().all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .contains("-anypic")
+        }));
+    }
+
+    #[test]
+    fn delivery_pending_copy_processes_current_beautification_without_export_destination() {
+        let (dir, mut app) = unfinished_delivery_fixture("delivery-pending-copy", false);
+        let id = app.items[0].id;
+        let source = std::fs::read(&app.items[0].path).unwrap();
+        app.frame_enabled = true;
+        app.last_settings = app.settings();
+        app.dest_kind = DestKind::Folder;
+        app.dest_folder = None;
+        assert!(app.start_delivery_copy(id, Waker::new(|| {})));
+        assert!(
+            matches!(&app.stage, Stage::Compressing { total: 1, indices, selected: None, .. } if indices == &[0])
+        );
+        assert!(
+            matches!(&app.delivery, Some(Delivery::Copy { id: waiting, .. }) if *waiting == id)
+        );
+        finish_workers(&mut app);
+        let Status::Done(output) = &app.items[0].status else {
+            panic!("missing result")
+        };
+        let output = Arc::clone(output);
+        assert!(output.frame_applied);
+        assert_ne!(output.bytes, source);
+        assert_eq!(std::fs::read(&app.items[0].path).unwrap(), source);
+        finish_copy_preparation(&mut app);
+        let pending = app.take_pending_copy().unwrap();
+        assert_eq!(pending.item_id, Some(id));
+        assert_eq!(pending.image.png(), output.bytes);
+        assert!(app.take_pending_copy().is_none());
+        assert!(matches!(app.items[0].exported, Exported::No));
+        assert_no_delivery_files(&dir);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn delivery_failed_copy_retries_once_per_click_and_never_falls_back_on_failure() {
+        for missing in [false, true] {
+            let (dir, mut app) =
+                unfinished_delivery_fixture(&format!("delivery-retry-{missing}"), true);
+            let id = app.items[0].id;
+            if missing {
+                std::fs::remove_file(&app.items[0].path).unwrap();
+            }
+            assert!(app.start_delivery_copy(id, Waker::new(|| {})));
+            finish_workers(&mut app);
+            finish_copy_preparation(&mut app);
+            if missing {
+                assert!(matches!(app.items[0].status, Status::Failed(_)));
+                assert!(app.take_pending_copy().is_none());
+                assert!(
+                    matches!(&app.notice, Some(Notice::Warn(message)) if message.contains("图片处理失败") && message.contains("剪贴板未更改"))
+                );
+                for _ in 0..3 {
+                    poll_delivery(&mut app);
+                }
+                assert!(app.delivery.is_none() && app.copy_task.is_none());
+                assert!(
+                    matches!(app.items[0].status, Status::Failed(_)),
+                    "must not retry in a loop"
+                );
+            } else {
+                assert!(matches!(app.items[0].status, Status::Done(_)));
+                assert!(app.take_pending_copy().is_some());
+            }
+            assert_no_delivery_files(&dir);
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn delivery_complete_copy_reuses_output_after_original_is_deleted() {
+        let (dir, mut app, output) = card_ui_fixture("delivery-complete-copy");
+        let id = app.items[0].id;
+        std::fs::remove_file(&app.items[0].path).unwrap();
+        assert!(app.start_delivery_copy(id, Waker::new(|| {})));
+        assert!(matches!(app.stage, Stage::Done));
+        assert!(app.delivery.is_none());
+        finish_copy_preparation(&mut app);
+        assert_eq!(app.take_pending_copy().unwrap().image.png(), output.bytes);
+        assert!(matches!(&app.items[0].status, Status::Done(saved) if Arc::ptr_eq(saved, &output)));
+        assert_no_delivery_files(&dir);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn delivery_pending_copy_supersedes_an_older_prepared_copy() {
+        let (dir, mut app, output) = batch_ui_fixture("delivery-new-copy-intent");
+        let old_id = app.items[0].id;
+        let old = fake_copy(&mut app, old_id);
+        old.send(copy_done(output.bytes.clone())).unwrap();
+        app.drain_copy();
+        assert!(app.pending_copy.is_some());
+        let id = app.items[1].id;
+        app.frame_enabled = true;
+        assert!(app.start_delivery_copy(id, Waker::new(|| {})));
+        assert!(app.pending_copy.is_none());
+        finish_workers(&mut app);
+        finish_copy_preparation(&mut app);
+        let Status::Done(result) = &app.items[1].status else {
+            panic!("missing new result")
+        };
+        let result = Arc::clone(result);
+        let pending = app.take_pending_copy().unwrap();
+        assert_eq!(pending.item_id, Some(id));
+        assert_eq!(pending.image.png(), result.bytes);
+        assert_ne!(pending.image.png(), output.bytes);
+        assert!(matches!(&app.items[0].status, Status::Done(saved) if Arc::ptr_eq(saved, &output)));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn delivery_copy_refuses_running_or_stale_receiver_without_starting_processing() {
+        for stale in [false, true] {
+            let (dir, mut app, output) =
+                batch_ui_fixture(&format!("delivery-single-flight-{stale}"));
+            let old_id = app.items[0].id;
+            let pending_id = app.items[1].id;
+            let old = fake_copy(&mut app, old_id);
+            if stale {
+                app.invalidate_copy();
+            }
+            let intent = app.copy_intent;
+            assert!(!app.start_delivery_copy(pending_id, Waker::new(|| {})));
+            assert_eq!(app.copy_intent, intent);
+            assert!(app.copy_task.is_some() && app.delivery.is_none());
+            assert!(matches!(app.items[1].status, Status::Pending));
+            app.notice = Some(Notice::Info("newer notice".to_owned()));
+            old.send(copy_done(output.bytes.clone())).unwrap();
+            app.drain_copy();
+            assert!(
+                matches!(&app.notice, Some(Notice::Info(message)) if message == "newer notice")
+            );
+            if stale {
+                assert!(app.pending_copy.is_none());
+            }
+            assert!(app.start_delivery_copy(pending_id, Waker::new(|| {})));
+            finish_workers(&mut app);
+            finish_copy_preparation(&mut app);
+            assert_eq!(app.take_pending_copy().unwrap().item_id, Some(pending_id));
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn delivery_selected_export_freezes_hidden_ids_directory_and_cross_phase_busy_lock() {
+        let (dir, mut app, output) = batch_ui_fixture("delivery-selected-snapshot");
+        let destination = dir.join("accepted");
+        let later = dir.join("later");
+        std::fs::create_dir(&destination).unwrap();
+        std::fs::create_dir(&later).unwrap();
+        app.dest_kind = DestKind::Folder;
+        app.dest_folder = Some(destination.clone());
+        let ids = [app.items[3].id, app.items[1].id, app.items[2].id, 999];
+        std::fs::remove_file(&app.items[2].path).unwrap();
+        app.queue_view.set_query("delta");
+        for id in &ids {
+            app.queue_view.set_selected(*id, true);
+        }
+        // The explicit snapshot includes IDs hidden by the current view, not visible indices.
+        assert!(app.start_delivery_export(ExportScope::Selected(&ids), Waker::new(|| {})));
+        assert!(
+            matches!(&app.stage, Stage::Compressing { indices, selected: Some(4), .. } if indices == &[1, 2])
+        );
+        app.queue_view.clear_selection();
+        app.queue_view.set_selected(app.items[5].id, true);
+        app.queue_view.set_filter(queue_view::Filter::Done);
+        app.set_export_folder(later.clone());
+        assert_eq!(app.dest_folder.as_ref(), Some(&destination));
+        let settings = app.settings();
+        app.select_target(TargetChoice::Preset(500));
+        assert_eq!(app.settings(), settings);
+        finish_processing_only(&mut app);
+        assert!(
+            !app.worker_busy() && app.busy(),
+            "scope must stay locked between workers"
+        );
+        let len = app.items.len();
+        app.clear_queue();
+        assert_eq!(app.items.len(), len);
+        assert!(!app.remove_item(app.items[0].id));
+        // Defensive snapshot check even if a caller bypasses the normally disabled controls.
+        app.dest_folder = Some(later.clone());
+        app.advance_delivery(Waker::new(|| {}));
+        assert!(matches!(&app.stage, Stage::Exporting { indices, .. } if indices == &[1, 3]));
+        finish_workers(&mut app);
+        for index in [1, 3] {
+            let Exported::Yes(path) = &app.items[index].exported else {
+                panic!("missing export")
+            };
+            assert_eq!(path.parent(), Some(destination.as_path()));
+            let Status::Done(result) = &app.items[index].status else {
+                panic!("missing result")
+            };
+            assert_eq!(std::fs::read(path).unwrap(), result.bytes);
+        }
+        assert_eq!(std::fs::read_dir(&later).unwrap().count(), 0);
+        assert!(matches!(&app.items[0].status, Status::Done(saved) if Arc::ptr_eq(saved, &output)));
+        assert!(matches!(app.items[0].exported, Exported::No));
+        assert!(matches!(app.items[4].status, Status::Pending));
+        assert!(
+            matches!(&app.items[5].status, Status::Failed(error) if error == "previous compression failure")
+        );
+        assert!(
+            matches!(&app.notice, Some(Notice::Warn(message)) if message.contains("已导出 2 张") && message.contains("1 张处理失败") && message.contains("已选 4 张，跳过 1 张"))
+        );
+        assert!(matches!(app.stage, Stage::Idle));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn delivery_all_export_processes_unfinished_items_even_with_zero_visible_results() {
+        let (dir, mut app, output) = batch_ui_fixture("delivery-all-scope");
+        let originals: Vec<_> = app
+            .items
+            .iter()
+            .map(|item| std::fs::read(&item.path).unwrap())
+            .collect();
+        app.queue_view.set_query("no-such-file");
+        app.queue_view.set_selected(app.items[3].id, true);
+        assert!(app.queue_view.visible_indices(app.queue_facts()).is_empty());
+        assert!(app.start_delivery_export(ExportScope::All, Waker::new(|| {})));
+        assert!(
+            matches!(&app.stage, Stage::Compressing { indices, selected: None, .. } if indices == &[1, 2, 4, 5])
+        );
+        finish_workers(&mut app);
+        for (index, item) in app.items.iter().enumerate() {
+            let Status::Done(result) = &item.status else {
+                panic!("not processed")
+            };
+            let Exported::Yes(path) = &item.exported else {
+                panic!("not exported")
+            };
+            assert_eq!(std::fs::read(path).unwrap(), result.bytes);
+            assert_eq!(std::fs::read(&item.path).unwrap(), originals[index]);
+        }
+        for index in [0, 3] {
+            assert!(
+                matches!(&app.items[index].status, Status::Done(saved) if Arc::ptr_eq(saved, &output))
+            );
+        }
+        assert!(matches!(app.stage, Stage::Exported));
+        assert!(
+            matches!(&app.notice, Some(Notice::Info(message)) if message.starts_with("已导出 6 张") && !message.contains("已选"))
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn delivery_item_export_processes_only_that_original_index() {
+        let (dir, mut app, output) = batch_ui_fixture("delivery-item-scope");
+        let id = app.items[4].id;
+        assert!(app.start_delivery_export(ExportScope::Item(id), Waker::new(|| {})));
+        assert!(
+            matches!(&app.stage, Stage::Compressing { indices, selected: None, .. } if indices == &[4])
+        );
+        finish_workers(&mut app);
+        assert!(matches!(app.items[4].status, Status::Done(_)));
+        assert!(matches!(app.items[4].exported, Exported::Yes(_)));
+        assert!(matches!(app.items[1].status, Status::Pending));
+        assert!(
+            matches!(&app.items[2].status, Status::Failed(error) if error == "previous compression failure")
+        );
+        assert!(matches!(&app.items[0].status, Status::Done(saved) if Arc::ptr_eq(saved, &output)));
+        assert!(
+            matches!(&app.items[3].exported, Exported::Failed(error) if error == "previous export failure")
+        );
+        assert!(
+            matches!(&app.notice, Some(Notice::Info(message)) if message.starts_with("已导出 1 张") && !message.contains("已选"))
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn delivery_done_export_reuses_complete_arcs_and_identical_prior_files() {
+        let (dir, mut app, output) = batch_ui_fixture("delivery-done-export");
+        let ids = [app.items[0].id, app.items[3].id];
+        std::fs::remove_file(&app.items[0].path).unwrap();
+        assert!(app.start_delivery_export(ExportScope::Selected(&ids), Waker::new(|| {})));
+        assert!(
+            matches!(&app.stage, Stage::Exporting { indices, selected: Some(2), .. } if indices == &[0, 3])
+        );
+        finish_workers(&mut app);
+        let paths: Vec<_> = [0, 3]
+            .iter()
+            .map(|&index| {
+                let Exported::Yes(path) = &app.items[index].exported else {
+                    panic!("no export")
+                };
+                assert_eq!(std::fs::read(path).unwrap(), output.bytes);
+                path.clone()
+            })
+            .collect();
+        assert!(app.start_delivery_export(ExportScope::Selected(&ids), Waker::new(|| {})));
+        finish_workers(&mut app);
+        for (position, index) in [0, 3].into_iter().enumerate() {
+            assert!(
+                matches!(&app.items[index].status, Status::Done(saved) if Arc::ptr_eq(saved, &output))
+            );
+            assert!(
+                matches!(&app.items[index].exported, Exported::Yes(path) if path == &paths[position])
+            );
+        }
+        assert!(matches!(app.items[1].status, Status::Pending));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn delivery_all_processing_failures_do_not_start_any_file_or_clipboard_write() {
+        let (dir, mut app) = unfinished_delivery_fixture("delivery-all-failed", false);
+        std::fs::remove_file(&app.items[0].path).unwrap();
+        assert!(app.start_delivery_export(ExportScope::All, Waker::new(|| {})));
+        finish_processing_only(&mut app);
+        app.advance_delivery(Waker::new(|| {}));
+        assert!(app.delivery.is_none() && !app.worker_busy());
+        assert!(matches!(app.items[0].status, Status::Failed(_)));
+        assert!(matches!(app.items[0].exported, Exported::No));
+        assert!(app.copy_task.is_none() && app.pending_copy.is_none());
+        assert!(
+            matches!(&app.notice, Some(Notice::Warn(message)) if message.contains("已导出 0 张") && message.contains("1 张处理失败") && !message.contains("导出失败"))
+        );
+        assert_no_delivery_files(&dir);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn delivery_mixed_processing_and_save_failures_are_reported_separately() {
+        let (dir, mut app, output) = batch_ui_fixture("delivery-failure-counts");
+        std::fs::remove_file(&app.items[2].path).unwrap();
+        let blocked = dir.join("not-a-folder");
+        std::fs::write(&blocked, b"keep this file").unwrap();
+        app.dest_kind = DestKind::Folder;
+        app.dest_folder = Some(blocked.clone()); // Unknown until the worker tries, no UI-thread IO.
+        let ids = [app.items[0].id, app.items[1].id, app.items[2].id];
+        assert!(app.start_delivery_export(ExportScope::Selected(&ids), Waker::new(|| {})));
+        finish_workers(&mut app);
+        assert!(
+            matches!(&app.notice, Some(Notice::Warn(message)) if message.contains("已导出 0 张") && message.contains("1 张处理失败") && message.contains("2 张导出失败") && message.contains("跳过 0 张"))
+        );
+        assert!(matches!(app.items[0].exported, Exported::Failed(_)));
+        assert!(matches!(app.items[1].exported, Exported::Failed(_)));
+        assert!(matches!(app.items[2].exported, Exported::No));
+        assert!(matches!(&app.items[0].status, Status::Done(saved) if Arc::ptr_eq(saved, &output)));
+        assert!(
+            matches!(&app.items[3].exported, Exported::Failed(error) if error == "previous export failure")
+        );
+        assert_eq!(std::fs::read(&blocked).unwrap(), b"keep this file");
+        assert_no_delivery_files(&dir);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn delivery_missing_or_known_invalid_export_destination_rejects_before_processing() {
+        for known_invalid in [false, true] {
+            let (dir, mut app) = unfinished_delivery_fixture(
+                &format!("delivery-destination-{known_invalid}"),
+                false,
+            );
+            app.dest_kind = DestKind::Folder;
+            if known_invalid {
+                let folder = dir.join("missing");
+                app.checked_folder = Some((folder.clone(), false));
+                app.dest_folder = Some(folder);
+            } else {
+                app.dest_folder = None;
+            }
+            assert!(!app.can_deliver_export());
+            assert!(!app.start_delivery_export(ExportScope::All, Waker::new(|| {})));
+            assert!(app.delivery.is_none() && !app.worker_busy());
+            assert!(matches!(app.items[0].status, Status::Pending));
+            assert_no_delivery_files(&dir);
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn delivery_duplicate_clicks_do_not_retarget_an_accepted_processing_request() {
+        let (dir, mut app, _) = batch_ui_fixture("delivery-duplicate-click");
+        let id = app.items[1].id;
+        assert!(app.start_delivery_copy(id, Waker::new(|| {})));
+        let intent = app.copy_intent;
+        assert!(!app.start_delivery_copy(app.items[0].id, Waker::new(|| {})));
+        assert!(!app.start_delivery_export(ExportScope::All, Waker::new(|| {})));
+        assert!(!app.start_compress_scope(CompressScope::Failed, Waker::new(|| {})));
+        assert_eq!(app.copy_intent, intent);
+        assert!(
+            matches!(&app.stage, Stage::Compressing { total: 1, indices, .. } if indices == &[1])
+        );
+        finish_workers(&mut app);
+        finish_copy_preparation(&mut app);
+        assert_eq!(app.take_pending_copy().unwrap().item_id, Some(id));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn delivery_complete_copy_can_coexist_with_an_accepted_export() {
+        let (dir, mut app, output) = batch_ui_fixture("delivery-copy-during-export");
+        assert!(app.start_delivery_export(ExportScope::Item(app.items[1].id), Waker::new(|| {})));
+        assert!(app.start_delivery_copy(app.items[0].id, Waker::new(|| {})));
+        assert!(matches!(&app.delivery, Some(Delivery::Export { .. })));
+        finish_workers(&mut app);
+        finish_copy_preparation(&mut app);
+        assert_eq!(app.take_pending_copy().unwrap().image.png(), output.bytes);
+        assert!(matches!(app.items[1].exported, Exported::Yes(_)));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn delivery_preview_original_to_output_rebases_only_the_waiting_copy() {
+        let (dir, mut app) = unfinished_delivery_fixture("delivery-preview-rebase", false);
+        let id = app.items[0].id;
+        let original = std::fs::read(&app.items[0].path).unwrap();
+        app.frame_enabled = true;
+        app.last_settings = app.settings();
+        assert!(app.open_preview(id));
+        let old_preview = app.preview.hold_decode();
+        assert!(app.start_delivery_copy(id, Waker::new(|| {})));
+        let before = app.copy_intent;
+        finish_processing_only(&mut app);
+        assert!(app.copy_task.is_none());
+        old_preview.send(preview::decode(&original)).unwrap();
+        app.sync_preview();
+        let Status::Done(output) = &app.items[0].status else {
+            panic!("missing result")
+        };
+        let output = Arc::clone(output);
+        assert!(
+            matches!(&app.preview.current().unwrap().source, preview::Source::Output(saved) if Arc::ptr_eq(saved, &output))
+        );
+        assert!(matches!(
+            app.preview.current().unwrap().state,
+            preview::LoadState::Loading
+        ));
+        assert_ne!(app.copy_intent, before);
+        assert!(
+            matches!(&app.notice, Some(Notice::Info(message)) if message.contains("正在处理") && !message.contains("取消")),
+            "automatic source rebase must not announce cancellation"
+        );
+        assert!(
+            matches!(&app.delivery, Some(Delivery::Copy { id: waiting, intent, .. }) if *waiting == id && *intent == app.copy_intent)
+        );
+        app.advance_delivery(Waker::new(|| {}));
+        assert!(app.copy_task.is_some() && app.delivery.is_none());
+        finish_copy_preparation(&mut app);
+        assert_eq!(app.take_pending_copy().unwrap().image.png(), output.bytes);
+        assert_ne!(output.bytes, original);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn delivery_manual_preview_open_navigation_and_close_cancel_waiting_copy_not_processing() {
+        for action in ["open", "next", "close"] {
+            let (dir, mut app) =
+                unfinished_delivery_fixture(&format!("delivery-cancel-{action}"), false);
+            let next = dir.join("next.png");
+            write_png(&next, [20, 30, 40, 255]);
+            app.add_paths(std::slice::from_ref(&next));
+            app.items[1].status = Status::Done(Arc::new(
+                compress::compress_file(&next, &app.settings()).unwrap(),
+            ));
+            let id = app.items[0].id;
+            if action != "open" {
+                assert!(app.open_preview(id));
+            }
+            assert!(app.start_delivery_copy(id, Waker::new(|| {})));
+            match action {
+                "open" => assert!(app.open_preview(id)),
+                "next" => assert!(app.navigate_preview(1)),
+                _ => app.close_preview(),
+            }
+            assert!(app.delivery.is_none());
+            assert!(
+                matches!(&app.notice, Some(Notice::Info(message)) if message.contains("取消") && !message.contains("正在处理并复制")),
+                "cancelled copy must not promise a future clipboard write"
+            );
+            assert!(
+                app.worker_busy(),
+                "cancellation must not lose the processing receiver"
+            );
+            finish_workers(&mut app);
+            assert!(matches!(app.items[0].status, Status::Done(_)));
+            assert!(app.copy_task.is_none() && app.pending_copy.is_none());
+            assert_no_delivery_files(&dir);
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn delivery_screenshot_intent_supersedes_waiting_copy_only_when_auto_copy_is_on() {
+        for auto_copy in [false, true] {
+            let (dir, mut app) =
+                unfinished_delivery_fixture(&format!("delivery-shot-intent-{auto_copy}"), false);
+            let id = app.items[0].id;
+            assert!(app.start_delivery_copy(id, Waker::new(|| {})));
+            let shot = tiny_png([240, 30, 10, 255]);
+            app.shot_copy_to_clipboard = auto_copy;
+            assert_eq!(app.copy_screenshot(shot.clone()).is_some(), auto_copy);
+            if auto_copy {
+                assert!(app.delivery.is_none());
+            }
+            finish_workers(&mut app);
+            finish_copy_preparation(&mut app);
+            let pending = app.take_pending_copy().unwrap();
+            if auto_copy {
+                assert_eq!(pending.item_id, None);
+                assert_eq!(pending.image.png(), shot);
+            } else {
+                assert_eq!(pending.item_id, Some(id));
+                assert_ne!(pending.image.png(), shot);
+            }
+            assert_no_delivery_files(&dir);
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn delivery_changed_processing_settings_cannot_publish_a_stale_result() {
+        for copy in [false, true] {
+            let (dir, mut app) =
+                unfinished_delivery_fixture(&format!("delivery-stale-settings-{copy}"), false);
+            let id = app.items[0].id;
+            assert!(if copy {
+                app.start_delivery_copy(id, Waker::new(|| {}))
+            } else {
+                app.start_delivery_export(ExportScope::Item(id), Waker::new(|| {}))
+            });
+            finish_processing_only(&mut app);
+            // Normal controls are locked; also verify the defensive completion check.
+            app.resize_edge = 800;
+            app.advance_delivery(Waker::new(|| {}));
+            assert!(
+                app.delivery.is_none() && app.copy_task.is_none() && app.pending_copy.is_none()
+            );
+            assert!(
+                matches!(&app.notice, Some(Notice::Warn(message)) if message.contains("处理参数已改变"))
+            );
+            assert_no_delivery_files(&dir);
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn delivery_close_after_rebase_keeps_running_copy_receiver_but_discards_its_result() {
+        let (dir, mut app) = unfinished_delivery_fixture("delivery-close-prepared", false);
+        let id = app.items[0].id;
+        assert!(app.open_preview(id));
+        assert!(app.start_delivery_copy(id, Waker::new(|| {})));
+        finish_processing_only(&mut app);
+        app.sync_preview();
+        app.advance_delivery(Waker::new(|| {}));
+        assert!(app.copy_task.is_some());
+        app.close_preview();
+        assert!(app.copy_task.is_some(), "keep the single-flight receiver");
+        app.notice = Some(Notice::Info("newer notice".to_owned()));
+        finish_copy_preparation(&mut app);
+        assert!(app.take_pending_copy().is_none());
+        assert!(matches!(&app.notice, Some(Notice::Info(message)) if message == "newer notice"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn delivery_accepted_item_export_continues_after_preview_close_or_navigation() {
+        for navigate in [false, true] {
+            let (dir, mut app, output) =
+                batch_ui_fixture(&format!("delivery-export-preview-{navigate}"));
+            let id = app.items[1].id;
+            assert!(app.open_preview(id));
+            assert!(app.start_delivery_export(ExportScope::Item(id), Waker::new(|| {})));
+            if navigate {
+                assert!(app.navigate_preview(1));
+            } else {
+                app.close_preview();
+            }
+            assert!(matches!(&app.delivery, Some(Delivery::Export { .. })));
+            finish_workers(&mut app);
+            assert!(matches!(app.items[1].exported, Exported::Yes(_)));
+            assert!(
+                matches!(&app.items[0].status, Status::Done(saved) if Arc::ptr_eq(saved, &output))
+            );
+            assert!(
+                matches!(&app.items[2].status, Status::Failed(error) if error == "previous compression failure")
+            );
+            assert!(app.pending_copy.is_none());
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn delivery_copy_processing_disconnect_rejects_foreign_indices_and_never_copies() {
+        let (dir, mut app, output) = batch_ui_fixture("delivery-copy-disconnect");
+        let id = app.items[1].id;
+        app.items[1].status = Status::Working;
+        app.invalidate_copy();
+        app.delivery = Some(Delivery::Copy {
+            id,
+            intent: app.copy_intent,
+            settings: app.settings(),
+        });
+        let (tx, rx) = mpsc::channel();
+        app.stage = Stage::Compressing {
+            rx,
+            total: 1,
+            remaining: 1,
+            indices: vec![1],
+            selected: None,
+        };
+        for index in [0, usize::MAX] {
+            tx.send(JobDone {
+                index,
+                result: Ok((*output).clone()),
+            })
+            .unwrap();
+        }
+        app.drain_workers();
+        assert!(matches!(app.stage, Stage::Compressing { remaining: 1, .. }));
+        assert!(matches!(app.items[1].status, Status::Working));
+        drop(tx);
+        app.drain_workers();
+        app.advance_delivery(Waker::new(|| {}));
+        assert!(matches!(app.items[1].status, Status::Failed(_)));
+        assert!(app.delivery.is_none() && app.copy_task.is_none() && app.pending_copy.is_none());
+        assert!(matches!(&app.items[0].status, Status::Done(saved) if Arc::ptr_eq(saved, &output)));
+        assert_no_delivery_files(&dir);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn delivery_export_disconnect_counts_only_frozen_members_and_preserves_prior_exports() {
+        let (dir, mut app, output) = batch_ui_fixture("delivery-export-disconnect");
+        let prior = dir.join("prior.png");
+        std::fs::write(&prior, &output.bytes).unwrap();
+        app.items[0].exported = Exported::Yes(prior.clone());
+        app.items[1].status = Status::Done(Arc::clone(&output));
+        app.items[4].status = Status::Working; // Not part of the accepted scope.
+        app.items[1].exported = Exported::No;
+        app.items[3].exported = Exported::No;
+        app.delivery = Some(Delivery::Export {
+            ids: vec![app.items[1].id, app.items[2].id, app.items[3].id],
+            destination: ExportDestination::Beside,
+            selected: Some(3),
+            settings: app.settings(),
+            processing_failed: 1,
+            export_started: true,
+        });
+        let saved = dir.join("saved.png");
+        std::fs::write(&saved, &output.bytes).unwrap();
+        let (tx, rx) = mpsc::channel();
+        app.stage = Stage::Exporting {
+            rx,
+            total: 2,
+            remaining: 2,
+            indices: vec![1, 3],
+            selected: None,
+            destination: "accepted".to_owned(),
+        };
+        for index in [0, 4, usize::MAX, 3, 3] {
+            tx.send(ExportDone {
+                index,
+                result: Ok(saved.clone()),
+            })
+            .unwrap();
+        }
+        app.drain_workers();
+        assert!(matches!(app.stage, Stage::Exporting { remaining: 1, .. }));
+        drop(tx);
+        app.drain_workers();
+        app.advance_delivery(Waker::new(|| {}));
+        assert!(
+            matches!(&app.notice, Some(Notice::Warn(message)) if message.contains("已导出 1 张") && message.contains("1 张处理失败") && message.contains("1 张导出失败"))
+        );
+        assert!(matches!(&app.items[0].exported, Exported::Yes(path) if path == &prior));
+        assert!(matches!(app.items[4].status, Status::Working));
+        assert!(matches!(app.items[4].exported, Exported::No));
+        assert_eq!(std::fs::read(&prior).unwrap(), output.bytes);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn delivery_unrelated_modal_and_fading_panel_cannot_start_processing() {
+        for mode in ["frame", "remove", "fade", "preview-with-frame"] {
+            let (dir, mut app) =
+                unfinished_delivery_fixture(&format!("delivery-modal-{mode}"), false);
+            let id = app.items[0].id;
+            match mode {
+                "frame" => app.frame_draft = Some(app.current_frame_draft()),
+                "remove" => {
+                    app.remove_draft = Some(RemoveDraft {
+                        entries: vec![(id, app.items[0].name.clone())],
+                    })
+                }
+                "preview-with-frame" => {
+                    assert!(app.open_preview(id));
+                    app.frame_draft = Some(app.current_frame_draft());
+                }
+                _ => app.modal_visible = true,
+            }
+            assert!(!app.start_delivery_copy(id, Waker::new(|| {})));
+            assert!(!app.start_delivery_export(ExportScope::Item(id), Waker::new(|| {})));
+            assert!(app.delivery.is_none() && !app.worker_busy());
+            assert!(matches!(app.items[0].status, Status::Pending));
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    fn delivery_ui_fixture(tag: &str, failed: bool) -> (PathBuf, AnyPicApp) {
+        let (dir, mut app) = unfinished_delivery_fixture(tag, failed);
+        let pixels = image::RgbaImage::from_fn(400, 240, |x, y| {
+            image::Rgba(if y < 32 {
+                [241, 245, 249, 255]
+            } else if (20..112).contains(&x) && (56..210).contains(&y) {
+                [79, 70, 229, 255]
+            } else if (140..360).contains(&x)
+                && ((60..72).contains(&y) || (100..112).contains(&y) || (140..152).contains(&y))
+            {
+                [148, 163, 184, 255]
+            } else {
+                [255, 255, 255, 255]
+            })
+        });
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(pixels)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        let png = png.into_inner();
+        std::fs::write(&app.items[0].path, &png).unwrap();
+        app.items[0].original_bytes = png.len() as u64;
+        app.items[0].thumb = Thumb::Ready(thumb::load(&app.items[0].path).unwrap());
+        app.frame_enabled = true;
+        app.last_settings = app.settings();
+        app.last_prefs = app.prefs();
+        prefs::save(app.prefs_path.as_ref().unwrap(), &app.last_prefs).unwrap();
+        (dir, app)
+    }
+
+    fn save_delivery_qa_frame(name: &str, target: &cpui::Offscreen) {
+        use std::io::Write as _;
+        let Some(dir) = std::env::var_os("ANYPIC_M9_SNAPSHOTS") else {
+            return;
+        };
+        let snapshot = target.snapshot();
+        let rgba: Vec<_> = snapshot
+            .pixels
+            .iter()
+            .flat_map(|pixel| {
+                [
+                    (pixel >> 16) as u8,
+                    (pixel >> 8) as u8,
+                    *pixel as u8,
+                    (pixel >> 24) as u8,
+                ]
+            })
+            .collect();
+        let png = cpui_render::png::encode(snapshot.width, snapshot.height, &rgba);
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(PathBuf::from(dir).join(format!("{name}.png")))
+            .unwrap();
+        file.write_all(&png).unwrap();
+    }
+
+    #[test]
+    fn delivery_native_entry_points_finish_pending_and_failed_items_with_one_click() {
+        for failed in [false, true] {
+            for entry in [
+                "row-copy",
+                "all-export",
+                "selected-export",
+                "preview-copy",
+                "preview-export",
+            ] {
+                let (dir, mut app) =
+                    delivery_ui_fixture(&format!("delivery-native-{entry}-{failed}"), failed);
+                let source = std::fs::read(&app.items[0].path).unwrap();
+                let prefs_path = app.prefs_path.clone().unwrap();
+                let prefs_before = std::fs::read(&prefs_path).unwrap();
+                let id = app.items[0].id;
+                let copy = entry.ends_with("copy");
+                let mut theme = cpui::Theme::light();
+                theme.motion = 0.0;
+                let mut ctx = cpui::Context::new(theme);
+                let mut target = cpui::Offscreen::new(860.0, 680.0, 1.0).unwrap();
+                batch_frame(&mut ctx, &mut target, &mut app);
+                if entry.starts_with("preview") {
+                    batch_click(&mut ctx, &mut target, &mut app, "缩略图：source.png");
+                    for _ in 0..12 {
+                        batch_frame(&mut ctx, &mut target, &mut app);
+                    }
+                } else if entry == "selected-export" {
+                    batch_click(&mut ctx, &mut target, &mut app, "选择 source.png");
+                }
+                if !failed {
+                    save_delivery_qa_frame(&format!("delivery-{entry}-before"), &target);
+                }
+                let label = match entry {
+                    "row-copy" => "复制",
+                    "all-export" => "导出全部",
+                    "selected-export" => "导出所选 1",
+                    "preview-copy" => "复制成品",
+                    _ => "导出当前",
+                };
+                assert!(
+                    batch_click(&mut ctx, &mut target, &mut app, label)
+                        .clipboard_image
+                        .is_none()
+                );
+                assert!(
+                    matches!(app.items[0].status, Status::Working),
+                    "{entry}: click did not process"
+                );
+                assert!(app.delivery.is_some());
+                // Drain just the worker: the next input-free UI frame must advance automatically.
+                finish_processing_only(&mut app);
+                assert!(app.busy() && !app.worker_busy());
+                assert!(
+                    batch_frame(&mut ctx, &mut target, &mut app)
+                        .clipboard_image
+                        .is_none()
+                );
+                assert!(if copy {
+                    app.copy_task.is_some()
+                } else {
+                    matches!(app.stage, Stage::Exporting { .. })
+                });
+                let deadline = std::time::Instant::now() + Duration::from_secs(20);
+                let mut copied = Vec::new();
+                loop {
+                    poll_delivery(&mut app);
+                    if let Some(image) =
+                        batch_frame(&mut ctx, &mut target, &mut app).clipboard_image
+                    {
+                        copied.push(image.png().to_vec());
+                    }
+                    if if copy {
+                        !copied.is_empty()
+                    } else {
+                        !app.busy()
+                    } {
+                        break;
+                    }
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "{entry}: no final delivery"
+                    );
+                    std::thread::yield_now();
+                }
+                let Status::Done(result) = &app.items[0].status else {
+                    panic!("no result for {entry}")
+                };
+                let result = Arc::clone(result);
+                assert!(result.frame_applied);
+                assert_ne!(result.bytes, source);
+                if copy {
+                    assert_eq!(copied, vec![result.bytes.clone()]);
+                    assert!(matches!(app.items[0].exported, Exported::No));
+                    assert_no_delivery_files(&dir);
+                } else {
+                    assert!(copied.is_empty());
+                    let Exported::Yes(path) = &app.items[0].exported else {
+                        panic!("{entry} did not save")
+                    };
+                    assert_eq!(std::fs::read(path).unwrap(), result.bytes);
+                }
+                for _ in 0..3 {
+                    poll_delivery(&mut app);
+                    assert!(
+                        batch_frame(&mut ctx, &mut target, &mut app)
+                            .clipboard_image
+                            .is_none()
+                    );
+                }
+                assert_eq!(std::fs::read(&app.items[0].path).unwrap(), source);
+                assert_eq!(std::fs::read(&prefs_path).unwrap(), prefs_before);
+                assert!(app.delivery.is_none());
+                if entry.starts_with("preview") {
+                    assert!(
+                        matches!(&app.preview.current().unwrap().source, preview::Source::Output(output) if Arc::ptr_eq(output, &result))
+                    );
+                }
+                assert!(if copy {
+                    matches!(&app.notice, Some(Notice::Info(message)) if message.starts_with("已复制成品"))
+                } else {
+                    matches!(&app.notice, Some(Notice::Info(message)) if message.starts_with("已导出 1 张"))
+                });
+                if !failed {
+                    save_delivery_qa_frame(&format!("delivery-{entry}-after"), &target);
+                }
+                assert_eq!(app.items[0].id, id);
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
+    }
+
+    #[test]
+    fn delivery_native_completion_with_escape_or_navigation_never_commits_cancelled_copy() {
+        for motion in [0.0, 1.0] {
+            for close in [false, true] {
+                let (dir, mut app) =
+                    delivery_ui_fixture(&format!("delivery-native-cancel-{motion}-{close}"), false);
+                let next = dir.join("next.png");
+                write_png(&next, [20, 30, 40, 255]);
+                app.add_paths(std::slice::from_ref(&next));
+                app.items[1].status = Status::Done(Arc::new(
+                    compress::compress_file(&next, &app.settings()).unwrap(),
+                ));
+                app.thumb_queue.clear();
+                let next_id = app.items[1].id;
+                let mut theme = cpui::Theme::light();
+                theme.motion = motion;
+                let mut ctx = cpui::Context::new(theme);
+                let mut target = cpui::Offscreen::new(860.0, 680.0, 1.0).unwrap();
+                batch_frame(&mut ctx, &mut target, &mut app);
+                batch_click(&mut ctx, &mut target, &mut app, "缩略图：source.png");
+                for _ in 0..40 {
+                    batch_frame(&mut ctx, &mut target, &mut app);
+                }
+                batch_click(&mut ctx, &mut target, &mut app, "复制成品");
+                finish_processing_only(&mut app);
+                ctx.input
+                    .push_key(if close { Key::Escape } else { Key::Right });
+                assert!(
+                    batch_frame(&mut ctx, &mut target, &mut app)
+                        .clipboard_image
+                        .is_none()
+                );
+                assert!(app.delivery.is_none());
+                if close {
+                    assert!(!app.preview.is_open());
+                } else {
+                    assert_eq!(app.preview.current().unwrap().id, next_id);
+                }
+                if let Some(task) = &app.copy_task {
+                    assert_ne!(task.intent, app.copy_intent);
+                }
+                let deadline = std::time::Instant::now() + Duration::from_secs(10);
+                while app.copy_task.is_some() {
+                    poll_delivery(&mut app);
+                    assert!(
+                        batch_frame(&mut ctx, &mut target, &mut app)
+                            .clipboard_image
+                            .is_none()
+                    );
+                    assert!(std::time::Instant::now() < deadline);
+                }
+                for _ in 0..3 {
+                    assert!(
+                        batch_frame(&mut ctx, &mut target, &mut app)
+                            .clipboard_image
+                            .is_none()
+                    );
+                }
+                assert!(app.pending_copy.is_none());
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
+    }
+
+    #[test]
+    fn delivery_native_filter_edits_do_not_cancel_or_retarget_a_waiting_copy() {
+        let (dir, mut app) = delivery_ui_fixture("delivery-native-filter-copy", false);
+        let id = app.items[0].id;
+        let mut theme = cpui::Theme::light();
+        theme.motion = 0.0;
+        let mut ctx = cpui::Context::new(theme);
+        let mut target = cpui::Offscreen::new(860.0, 680.0, 1.0).unwrap();
+        batch_frame(&mut ctx, &mut target, &mut app);
+        batch_click(&mut ctx, &mut target, &mut app, "复制");
+        batch_click(&mut ctx, &mut target, &mut app, "搜索队列文件名");
+        ctx.input.text = "no-matching-file".to_owned();
+        assert!(
+            batch_frame(&mut ctx, &mut target, &mut app)
+                .clipboard_image
+                .is_none()
+        );
+        assert!(app.queue_view.visible_indices(app.queue_facts()).is_empty());
+        assert!(
+            matches!(&app.delivery, Some(Delivery::Copy { id: waiting, .. }) if *waiting == id)
+        );
+        finish_workers(&mut app);
+        finish_copy_preparation(&mut app);
+        let Status::Done(output) = &app.items[0].status else {
+            panic!("missing output")
+        };
+        let output = Arc::clone(output);
+        let frame = batch_frame(&mut ctx, &mut target, &mut app);
+        assert_eq!(frame.clipboard_image.unwrap().png(), output.bytes);
+        assert!(
+            batch_frame(&mut ctx, &mut target, &mut app)
+                .clipboard_image
+                .is_none()
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn delivery_native_ready_copy_waits_for_a_whole_input_free_frame_then_commits_once() {
+        let (dir, mut app) = delivery_ui_fixture("delivery-native-input-frame", false);
+        let mut theme = cpui::Theme::light();
+        theme.motion = 0.0;
+        let mut ctx = cpui::Context::new(theme);
+        let mut target = cpui::Offscreen::new(860.0, 680.0, 1.0).unwrap();
+        batch_frame(&mut ctx, &mut target, &mut app);
+        batch_click(&mut ctx, &mut target, &mut app, "复制");
+        finish_workers(&mut app);
+        finish_copy_preparation(&mut app);
+        assert!(app.pending_copy.is_some());
+        ctx.input.push_key(Key::Tab);
+        assert!(
+            batch_frame(&mut ctx, &mut target, &mut app)
+                .clipboard_image
+                .is_none()
+        );
+        assert!(app.pending_copy.is_some());
+        let Status::Done(output) = &app.items[0].status else {
+            panic!("missing output")
+        };
+        let output = Arc::clone(output);
+        let mut copied = 0;
+        for _ in 0..4 {
+            if let Some(image) = batch_frame(&mut ctx, &mut target, &mut app).clipboard_image {
+                assert_eq!(image.png(), output.bytes);
+                copied += 1;
+            }
+        }
+        assert_eq!(copied, 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn delivery_pending_and_failed_copy_export_buttons_fit_native_minimum_regular_and_hidpi_layouts()
+     {
+        for (width, height, dpp, mut theme, name) in [
+            (
+                640.0,
+                520.0,
+                1.0,
+                cpui::Theme::light(),
+                "delivery-minimum-light",
+            ),
+            (
+                640.0,
+                520.0,
+                1.0,
+                cpui::Theme::dark(),
+                "delivery-minimum-dark",
+            ),
+            (
+                860.0,
+                680.0,
+                1.0,
+                cpui::Theme::light(),
+                "delivery-regular-light",
+            ),
+            (
+                860.0,
+                680.0,
+                1.0,
+                cpui::Theme::dark(),
+                "delivery-regular-dark",
+            ),
+            (
+                640.0,
+                520.0,
+                2.0,
+                cpui::Theme::light(),
+                "delivery-minimum-hidpi-light",
+            ),
+            (
+                860.0,
+                680.0,
+                2.0,
+                cpui::Theme::dark(),
+                "delivery-hidpi-dark",
+            ),
+        ] {
+            let (dir, mut app, _) = batch_ui_fixture(name);
+            for item in &mut app.items {
+                item.name = format!("{}-{}-截图.png", item.id, "very-long-file-name-".repeat(10));
+                app.queue_view.set_selected(item.id, true);
+            }
+            theme.motion = 0.0;
+            let mut ctx = cpui::Context::new(theme);
+            let mut target = cpui::Offscreen::new(width, height, dpp).unwrap();
+            batch_frame(&mut ctx, &mut target, &mut app);
+            for label in ["导出全部", "压缩全部", "导出所选 6"] {
+                let rect = labeled_control_rect(&ctx, label);
+                assert!(
+                    rect.x >= 0.0
+                        && rect.y >= 0.0
+                        && rect.x + rect.w <= width
+                        && rect.y + rect.h <= height,
+                    "{name}: {label} outside window: {rect:?}"
+                );
+            }
+            let tree = ctx.accessibility();
+            let copies: Vec<_> = tree
+                .nodes
+                .iter()
+                .filter(|(_, node)| node.label() == Some("复制"))
+                .filter_map(|(_, node)| node.bounds())
+                .collect();
+            assert!(copies.len() >= 2);
+            for rect in copies {
+                assert!(
+                    rect.x0 >= 0.0 && rect.x1 <= f64::from(width),
+                    "{name}: copy outside window"
+                );
+            }
+            save_delivery_qa_frame(name, &target);
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    pub(super) fn batch_ui_fixture(tag: &str) -> (PathBuf, AnyPicApp, Arc<Output>) {
         let (dir, mut app, output) = card_ui_fixture(tag);
         for (name, kind) in [
             ("alpha-shot.PNG", queue_view::Kind::Pending),
@@ -5237,7 +7862,7 @@ mod tests {
         static BATCH_CLOCK: std::cell::Cell<std::time::Instant> = std::cell::Cell::new(std::time::Instant::now());
     }
 
-    fn batch_frame(
+    pub(super) fn batch_frame(
         ctx: &mut cpui::Context,
         target: &mut cpui::Offscreen,
         app: &mut AnyPicApp,
@@ -5266,7 +7891,7 @@ mod tests {
         batch_frame(ctx, target, app)
     }
 
-    fn batch_click(
+    pub(super) fn batch_click(
         ctx: &mut cpui::Context,
         target: &mut cpui::Offscreen,
         app: &mut AnyPicApp,
@@ -5279,7 +7904,7 @@ mod tests {
     fn finish_batch_workers(app: &mut AnyPicApp) {
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         while app.busy() {
-            app.drain_workers();
+            poll_delivery(app);
             assert!(
                 std::time::Instant::now() < deadline,
                 "batch worker did not finish"
@@ -6250,21 +8875,12 @@ mod tests {
                 (counts.total, counts.visible, counts.selected),
                 (500, 500, 500)
             );
-            let compact = width < 740.0 || height < 600.0;
             let labels = [
                 "搜索队列文件名".to_owned(),
                 "全选当前可见结果".to_owned(),
-                format!(
-                    "{} {}",
-                    if compact { "压缩" } else { "压缩所选" },
-                    counts.compressible
-                ),
-                format!(
-                    "{} {}",
-                    if compact { "导出" } else { "导出所选" },
-                    counts.exportable
-                ),
-                format!("{} 500", if compact { "移出" } else { "移出所选" }),
+                format!("压缩所选 {}", counts.compressible),
+                format!("导出所选 {}", counts.exportable + counts.compressible),
+                "移出所选 500".to_owned(),
             ];
             for label in labels {
                 let rect = labeled_control_rect(&ctx, &label);
@@ -6305,12 +8921,7 @@ mod tests {
                 );
                 save_queue_qa_frame("queue-scrolled-light", &target);
             }
-            batch_click(
-                &mut ctx,
-                &mut target,
-                &mut app,
-                &format!("{} 500", if compact { "移出" } else { "移出所选" }),
-            );
+            batch_click(&mut ctx, &mut target, &mut app, "移出所选 500");
             batch_frame(&mut ctx, &mut target, &mut app);
             assert_eq!(app.remove_draft.as_ref().unwrap().entries.len(), 500);
             let rect = labeled_control_rect(&ctx, "确认移出");
@@ -7077,12 +9688,13 @@ mod tests {
         let mut target = cpui::Offscreen::new(860.0, 680.0, 1.0).unwrap();
         let mut ctx = cpui::Context::new(cpui::Theme::light());
         ctx.frame(&mut target, &mut app);
-        assert!(labeled_control_rect(&ctx, "压缩").w > 0.0);
+        assert!(labeled_control_rect(&ctx, "压缩全部").w > 0.0);
         app.start_export(Waker::new(|| {}));
         finish_workers(&mut app);
-        assert!(
-            matches!(app.items[0].exported, Exported::Yes(_)) && matches!(app.stage, Stage::Idle)
-        );
+        assert!(matches!(app.stage, Stage::Exported));
+        assert!(app.items.iter().all(|item| {
+            matches!(item.status, Status::Done(_)) && matches!(item.exported, Exported::Yes(_))
+        }));
         let _ = std::fs::remove_dir_all(dir);
     }
 

@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 
 use crate::compress::OutputFormat;
 use crate::frame;
+use crate::shot_shortcut;
 
 const FILE_NAME: &str = "settings.json";
 
@@ -29,6 +30,8 @@ pub enum DestKind {
 pub struct Prefs {
     /// The user's saved intent, not a temporary hot-key registration failure.
     pub shot_shortcut: bool,
+    /// The remembered key, including while the shortcut is disabled.
+    pub shot_shortcut_binding: cpui::Shortcut,
     pub shot_copy_to_clipboard: bool,
     pub format: OutputFormat,
     /// Zero means no resize; otherwise one of the supported long-edge sizes.
@@ -46,6 +49,7 @@ impl Default for Prefs {
     fn default() -> Self {
         Prefs {
             shot_shortcut: true,
+            shot_shortcut_binding: shot_shortcut::default_shortcut(),
             shot_copy_to_clipboard: true,
             format: OutputFormat::Auto,
             resize_edge: 0,
@@ -102,6 +106,8 @@ pub fn load(path: &Path) -> Prefs {
 /// Writes preferences on an explicit change, preserving unmanaged members (see [`merged`]).
 /// A temporary file followed by rename keeps the old file intact if a write fails.
 pub fn save(path: &Path, prefs: &Prefs) -> Result<(), String> {
+    // Reject invalid typed input even when disabled, before creating a directory or temp file.
+    shot_shortcut::normalize(prefs.shot_shortcut_binding)?;
     if prefs
         .dest_folder
         .as_ref()
@@ -130,6 +136,12 @@ pub fn save(path: &Path, prefs: &Prefs) -> Result<(), String> {
 
 /// The managed members of a fresh settings file, in a stable order.
 pub fn to_json(prefs: &Prefs) -> String {
+    // Keep the existing pure, infallible serializer; save rejects invalid bindings first.
+    let binding = shot_shortcut::to_config(prefs.shot_shortcut_binding).unwrap_or_else(|_| {
+        shot_shortcut::to_config(shot_shortcut::default_shortcut())
+            .expect("the default screenshot shortcut has config text")
+    });
+    let binding = json_string(&binding);
     let format = match prefs.format {
         OutputFormat::Auto | OutputFormat::Webp => "auto",
         OutputFormat::Jpg => "jpg",
@@ -148,7 +160,7 @@ pub fn to_json(prefs: &Prefs) -> String {
     let padding = prefs.frame_options.padding.as_str();
     let corners = prefs.frame_options.corners.as_str();
     format!(
-        "{{\n  \"shot_shortcut\": {shot_shortcut},\n  \"shot_copy_to_clipboard\": {shot_copy},\n  \"v2_output_format\": \"{format}\",\n  \"v2_resize_long_edge\": {resize},\n  \"v2_target_bytes\": {target},\n  \"v2_export_mode\": \"{dest}\",\n  \"v2_export_folder\": {folder},\n  \"v2_frame_enabled\": {frame_enabled},\n  \"v2_frame_background\": \"{background}\",\n  \"v2_frame_padding\": \"{padding}\",\n  \"v2_frame_corners\": \"{corners}\",\n  \"v2_frame_stroke\": {stroke},\n  \"v2_frame_shadow\": {shadow}\n}}\n",
+        "{{\n  \"shot_shortcut\": {shot_shortcut},\n  \"shot_copy_to_clipboard\": {shot_copy},\n  \"v2_shot_shortcut_binding\": {binding},\n  \"v2_output_format\": \"{format}\",\n  \"v2_resize_long_edge\": {resize},\n  \"v2_target_bytes\": {target},\n  \"v2_export_mode\": \"{dest}\",\n  \"v2_export_folder\": {folder},\n  \"v2_frame_enabled\": {frame_enabled},\n  \"v2_frame_background\": \"{background}\",\n  \"v2_frame_padding\": \"{padding}\",\n  \"v2_frame_corners\": \"{corners}\",\n  \"v2_frame_stroke\": {stroke},\n  \"v2_frame_shadow\": {shadow}\n}}\n",
         shot_shortcut = prefs.shot_shortcut,
         shot_copy = prefs.shot_copy_to_clipboard,
         resize = prefs.resize_edge,
@@ -207,6 +219,7 @@ fn is_managed(key: &str) -> bool {
         key,
         "shot_shortcut"
             | "shot_copy_to_clipboard"
+            | "v2_shot_shortcut_binding"
             | "v2_output_format"
             | "v2_resize_long_edge"
             | "v2_target_bytes"
@@ -232,6 +245,12 @@ pub fn parse(text: &str) -> Option<Prefs> {
             "shot_shortcut" => prefs.shot_shortcut = switch_value(member.raw_value)?,
             "shot_copy_to_clipboard" => {
                 prefs.shot_copy_to_clipboard = switch_value(member.raw_value)?
+            }
+            "v2_shot_shortcut_binding" => {
+                prefs.shot_shortcut_binding = string_value(member.raw_value)
+                    .as_deref()
+                    .and_then(shot_shortcut::parse_config)
+                    .unwrap_or_else(shot_shortcut::default_shortcut);
             }
             "v2_output_format" => {
                 prefs.format = match string_value(member.raw_value).as_deref() {
@@ -555,6 +574,7 @@ impl Json<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cpui::{Key, KeyCode, Mods, Shortcut};
 
     fn temp_dir(tag: &str) -> PathBuf {
         let dir =
@@ -565,6 +585,10 @@ mod tests {
 
     #[test]
     fn defaults_are_both_switches_on() {
+        assert_eq!(
+            Prefs::default().shot_shortcut_binding,
+            shot_shortcut::default_shortcut()
+        );
         assert_eq!(
             Prefs::default(),
             Prefs {
@@ -595,7 +619,218 @@ mod tests {
         });
         assert_eq!(
             text,
-            "{\n  \"shot_shortcut\": false,\n  \"shot_copy_to_clipboard\": true,\n  \"v2_output_format\": \"auto\",\n  \"v2_resize_long_edge\": 0,\n  \"v2_target_bytes\": 0,\n  \"v2_export_mode\": \"beside\",\n  \"v2_export_folder\": null,\n  \"v2_frame_enabled\": false,\n  \"v2_frame_background\": \"lavender\",\n  \"v2_frame_padding\": \"standard\",\n  \"v2_frame_corners\": \"medium\",\n  \"v2_frame_stroke\": true,\n  \"v2_frame_shadow\": false\n}\n"
+            "{\n  \"shot_shortcut\": false,\n  \"shot_copy_to_clipboard\": true,\n  \"v2_shot_shortcut_binding\": \"mod-alt-s\",\n  \"v2_output_format\": \"auto\",\n  \"v2_resize_long_edge\": 0,\n  \"v2_target_bytes\": 0,\n  \"v2_export_mode\": \"beside\",\n  \"v2_export_folder\": null,\n  \"v2_frame_enabled\": false,\n  \"v2_frame_background\": \"lavender\",\n  \"v2_frame_padding\": \"standard\",\n  \"v2_frame_corners\": \"medium\",\n  \"v2_frame_stroke\": true,\n  \"v2_frame_shadow\": false\n}\n"
+        );
+    }
+
+    #[test]
+    fn shortcut_bindings_round_trip_canonical_config_even_while_disabled() {
+        for enabled in [false, true] {
+            for text in [
+                "mod-alt-s",
+                "MOD-SHIFT-9",
+                "ctrl-alt-1",
+                "alt--",
+                "mod-`",
+                "alt-\\",
+                "mod-;",
+                "alt-pageup",
+                "ctrl-enter",
+                "mod-space",
+                "f12",
+            ] {
+                let binding = shot_shortcut::parse_config(text).unwrap();
+                let prefs = Prefs {
+                    shot_shortcut: enabled,
+                    shot_shortcut_binding: binding,
+                    format: OutputFormat::Jpg,
+                    ..Prefs::default()
+                };
+                let serialized = to_json(&prefs);
+                assert_eq!(parse(&serialized), Some(prefs.clone()), "{serialized}");
+                assert_eq!(parse(&merged(V1_FILE, &prefs)), Some(prefs));
+                let raw = members(&serialized)
+                    .unwrap()
+                    .into_iter()
+                    .find(|member| member.key == "v2_shot_shortcut_binding")
+                    .unwrap()
+                    .raw_value;
+                assert_eq!(
+                    string_value(raw),
+                    Some(shot_shortcut::to_config(binding).unwrap())
+                );
+                assert_ne!(binding.to_text().unwrap(), binding.to_string());
+            }
+        }
+    }
+
+    #[test]
+    fn missing_or_invalid_shortcut_binding_defaults_only_that_field() {
+        let other_fields = r#""shot_shortcut": false, "shot_copy_to_clipboard": false,
+            "v2_output_format": "png", "v2_resize_long_edge": 1600,
+            "v2_target_bytes": 748544, "v2_export_mode": "folder",
+            "v2_frame_enabled": true, "v2_frame_background": "ink""#;
+        let expected = Prefs {
+            shot_shortcut: false,
+            shot_copy_to_clipboard: false,
+            format: OutputFormat::Png,
+            resize_edge: 1600,
+            target_bytes: 731 * 1024,
+            dest_kind: DestKind::Folder,
+            frame_enabled: true,
+            frame_options: frame::Options {
+                background: frame::Background::Ink,
+                ..frame::Options::default()
+            },
+            ..Prefs::default()
+        };
+        assert_eq!(
+            parse(&format!("{{{other_fields}}}")),
+            Some(expected.clone())
+        );
+        for raw in [
+            "null",
+            "true",
+            "false",
+            "123",
+            "-1",
+            "1.5",
+            "[]",
+            "{}",
+            r#""""#,
+            r#""not-a-shortcut""#,
+            r#""s""#,
+            r#""7""#,
+            r#""space""#,
+            r#""shift-s""#,
+            r#""shift-space""#,
+            r#""shift-f5""#,
+            r#""mod-esc""#,
+            r#""ctrl-escape""#,
+            r#""alt-tab""#,
+            r#""f13""#,
+            r#""mod-é""#,
+            r#""mod-界""#,
+            r#""ctrl-😀""#,
+            r#""mod-é""#,
+            r#""mod-😀""#,
+            r#""ctrl-!""#,
+            r#""ctrl-+""#,
+            r#""mod-copy""#,
+            r#""Ctrl+Alt+S""#,
+            r#""⌥⌘S""#,
+        ] {
+            let text = format!("{{{other_fields}, \"v2_shot_shortcut_binding\": {raw}}}");
+            assert_eq!(parse(&text), Some(expected.clone()), "{raw}");
+        }
+    }
+
+    #[test]
+    fn shortcut_binding_decodes_escaped_keys_and_ascii_values() {
+        let text = r#"{"shot_shortcut": false, "v2_output_format": "jpg",
+            "v2_shot_shortcut_binding": "Ctrl-Shift-S"}"#;
+        assert_eq!(
+            parse(text),
+            Some(Prefs {
+                shot_shortcut: false,
+                shot_shortcut_binding: Shortcut::new('s').ctrl().shift(),
+                format: OutputFormat::Jpg,
+                ..Prefs::default()
+            })
+        );
+    }
+
+    #[test]
+    fn the_last_shortcut_member_wins_including_invalid_value_fallback() {
+        for (first, last, binding) in [
+            (r#""alt-a""#, r#""f6""#, Shortcut::new(Key::F6)),
+            (
+                r#""alt-a""#,
+                r#""shift-f5""#,
+                shot_shortcut::default_shortcut(),
+            ),
+            (r#""alt-a""#, "false", shot_shortcut::default_shortcut()),
+            ("null", r#""alt-s""#, Shortcut::new('s').alt()),
+            (
+                r#""broken""#,
+                r#""CTRL-SHIFT-S""#,
+                Shortcut::new('s').ctrl().shift(),
+            ),
+        ] {
+            let text = format!(
+                r#"{{"v2_shot_shortcut_binding": {first},
+                    "v2_shot_shortcut_binding": {last}, "shot_shortcut": false}}"#
+            );
+            assert_eq!(
+                parse(&text),
+                Some(Prefs {
+                    shot_shortcut: false,
+                    shot_shortcut_binding: binding,
+                    ..Prefs::default()
+                }),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn merging_shortcut_duplicates_preserves_unknown_and_legacy_raw_slices() {
+        let existing = r#"{"v2_shot_shortcut_binding":"alt-a",
+            "v2_shot_shortcut_binding":"f4",
+            "screenshotShortcut":"Cmd+1",
+            "v2_future": { "number": 1e+02, "array": [true, null, "raw\/slash"] },
+            "presets": [ { "name": "图" } ]}"#;
+        let prefs = Prefs {
+            shot_shortcut: false,
+            shot_shortcut_binding: Shortcut::command('7').shift(),
+            ..Prefs::default()
+        };
+        let text = merged(existing, &prefs);
+        assert_eq!(parse(&text), Some(prefs));
+        assert_eq!(text.matches("\"v2_shot_shortcut_binding\"").count(), 1);
+        assert!(!text.contains(r#""alt-a""#));
+        assert!(!text.contains(r#""f4""#));
+        assert!(text.contains(r#""screenshotShortcut": "Cmd+1""#));
+        let before: Vec<_> = members(existing)
+            .unwrap()
+            .into_iter()
+            .filter(|member| !is_managed(&member.key))
+            .map(|member| (member.raw_key, member.raw_value))
+            .collect();
+        let after: Vec<_> = members(&text)
+            .unwrap()
+            .into_iter()
+            .filter(|member| !is_managed(&member.key))
+            .map(|member| (member.raw_key, member.raw_value))
+            .collect();
+        assert_eq!(after, before);
+    }
+
+    #[test]
+    fn explicit_command_config_follows_platform_support_without_losing_other_prefs() {
+        let binding = if cfg!(target_vendor = "apple") {
+            Shortcut {
+                mods: Mods {
+                    cmd: true,
+                    alt: true,
+                    shift: true,
+                    ..Mods::default()
+                },
+                key: KeyCode::Char('7'),
+            }
+        } else {
+            shot_shortcut::default_shortcut()
+        };
+        let text = r#"{"shot_shortcut": false, "v2_output_format": "jpg",
+            "v2_shot_shortcut_binding": "cmd-alt-shift-7"}"#;
+        assert_eq!(
+            parse(text),
+            Some(Prefs {
+                shot_shortcut: false,
+                shot_shortcut_binding: binding,
+                format: OutputFormat::Jpg,
+                ..Prefs::default()
+            })
         );
     }
 
@@ -606,6 +841,7 @@ mod tests {
         assert!(!path.exists());
         let prefs = Prefs {
             shot_shortcut: false,
+            shot_shortcut_binding: Shortcut::new('\\').alt(),
             shot_copy_to_clipboard: false,
             ..Prefs::default()
         };
@@ -616,6 +852,7 @@ mod tests {
         // Saving again replaces the file, and the temporary file is gone.
         let again = Prefs {
             shot_shortcut: true,
+            shot_shortcut_binding: Shortcut::new(Key::F12),
             shot_copy_to_clipboard: false,
             ..Prefs::default()
         };
@@ -627,6 +864,123 @@ mod tests {
             .collect();
         assert_eq!(names, vec!["settings.json".to_owned()]);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn loading_missing_default_or_invalid_shortcut_binding_never_writes() {
+        let dir = temp_dir("shortcut-load");
+        let path = dir.join("nested").join("settings.json");
+        assert_eq!(load(&path), Prefs::default());
+        assert!(!dir.exists());
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        for text in [
+            V1_FILE,
+            r#"{"shot_shortcut":false,"v2_output_format":"png"}"#,
+            r#"{"shot_shortcut":false,"v2_output_format":"png",
+                "v2_shot_shortcut_binding":"mod-alt-s"}"#,
+            r#"{"shot_shortcut":false,"v2_output_format":"png",
+                "v2_shot_shortcut_binding":"shift-f5","v2_future":{"raw": 1e+2}}"#,
+            r#"{"shot_shortcut":false,"v2_output_format":"png",
+                "v2_shot_shortcut_binding":null}"#,
+            r#"{"shot_shortcut":false,"v2_output_format":"png",
+                "v2_shot_shortcut_binding":"ctrl-😀"}"#,
+        ] {
+            fs::write(&path, text).unwrap();
+            let expected = parse(text).unwrap();
+            assert_eq!(
+                expected.shot_shortcut_binding,
+                shot_shortcut::default_shortcut()
+            );
+            assert_eq!(load(&path), expected);
+            assert_eq!(fs::read_to_string(&path).unwrap(), text);
+            assert!(!path.with_file_name("settings.json.tmp").exists());
+            assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
+        }
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn invalid_typed_shortcut_binding_is_rejected_before_any_save_side_effect() {
+        let dir = temp_dir("shortcut-invalid-save");
+        let path = dir.join("nested").join("settings.json");
+        let mut invalid_bindings = vec![
+            Shortcut::new('s'),
+            Shortcut::new('s').shift(),
+            Shortcut::new(Key::F5).shift(),
+            Shortcut::command(Key::Escape),
+            Shortcut::command(Key::Tab),
+            Shortcut::command('é'),
+            Shortcut::command('!'),
+            Shortcut::command(Key::Copy),
+            Shortcut::command(Key::WordLeft),
+        ];
+        if !cfg!(target_vendor = "apple") {
+            invalid_bindings.push(Shortcut {
+                mods: Mods {
+                    cmd: true,
+                    ..Mods::default()
+                },
+                key: KeyCode::Char('s'),
+            });
+        }
+        for enabled in [false, true] {
+            for &binding in &invalid_bindings {
+                let prefs = Prefs {
+                    shot_shortcut: enabled,
+                    shot_shortcut_binding: binding,
+                    ..Prefs::default()
+                };
+                assert!(save(&path, &prefs).is_err(), "{binding:?}");
+                assert!(!dir.exists());
+            }
+        }
+
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, V1_FILE).unwrap();
+        let tmp = path.with_file_name("settings.json.tmp");
+        fs::write(&tmp, "existing temporary file").unwrap();
+        for enabled in [false, true] {
+            for &binding in &invalid_bindings {
+                let prefs = Prefs {
+                    shot_shortcut: enabled,
+                    shot_shortcut_binding: binding,
+                    ..Prefs::default()
+                };
+                assert!(save(&path, &prefs).is_err(), "{binding:?}");
+                assert_eq!(fs::read_to_string(&path).unwrap(), V1_FILE);
+                assert_eq!(fs::read_to_string(&tmp).unwrap(), "existing temporary file");
+            }
+        }
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn saving_a_raw_uppercase_binding_writes_canonical_text() {
+        let dir = temp_dir("shortcut-uppercase-save");
+        let path = dir.join("settings.json");
+        let binding = Shortcut {
+            key: KeyCode::Char('K'),
+            mods: Shortcut::command('k').alt().shift().mods,
+        };
+        let prefs = Prefs {
+            shot_shortcut: false,
+            shot_shortcut_binding: binding,
+            ..Prefs::default()
+        };
+        save(&path, &prefs).unwrap();
+        assert_eq!(
+            load(&path),
+            Prefs {
+                shot_shortcut_binding: shot_shortcut::normalize(binding).unwrap(),
+                ..prefs
+            }
+        );
+        assert!(
+            fs::read_to_string(&path)
+                .unwrap()
+                .contains("\"v2_shot_shortcut_binding\": \"mod-alt-shift-k\"")
+        );
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -781,10 +1135,10 @@ mod tests {
         assert_eq!(parse(&text), Some(prefs.clone()));
 
         // Every v1 member is still there with the exact text it had, and nothing else changed
-        // except a comma and the two switch lines before the closing brace.
+        // except a comma and the managed preference lines before the closing brace.
         let before = pairs(V1_FILE);
         let after = pairs(&text);
-        assert_eq!(after.len(), before.len() + 13);
+        assert_eq!(after.len(), before.len() + 14);
         for (key, raw) in &before {
             assert!(
                 after.contains(&(key.clone(), raw.clone())),
@@ -793,6 +1147,7 @@ mod tests {
         }
         assert_eq!(after[before.len()].0, "shot_shortcut");
         assert_eq!(after[before.len() + 1].0, "shot_copy_to_clipboard");
+        assert_eq!(after[before.len() + 2].0, "v2_shot_shortcut_binding");
         for (key, _) in &after[before.len()..] {
             assert!(is_managed(key));
             assert_eq!(after.iter().filter(|(other, _)| other == key).count(), 1);
@@ -808,6 +1163,7 @@ mod tests {
 
         let prefs = Prefs {
             shot_shortcut: true,
+            shot_shortcut_binding: Shortcut::command('9').shift(),
             shot_copy_to_clipboard: false,
             ..Prefs::default()
         };
@@ -818,9 +1174,10 @@ mod tests {
         assert!(text.contains("\"screenshotShortcut\": \"Cmd+1\""));
         assert!(text.contains("\"id\": \"builtin-lossless\""));
 
-        // A second save sets the switches in place instead of adding them again.
+        // A second save replaces managed preferences instead of adding them again.
         let again = Prefs {
             shot_shortcut: false,
+            shot_shortcut_binding: Shortcut::new('-').alt(),
             shot_copy_to_clipboard: true,
             ..Prefs::default()
         };
@@ -829,6 +1186,7 @@ mod tests {
         let text = fs::read_to_string(&path).unwrap();
         assert_eq!(text.matches("\"shot_shortcut\"").count(), 1);
         assert_eq!(text.matches("\"shot_copy_to_clipboard\"").count(), 1);
+        assert_eq!(text.matches("\"v2_shot_shortcut_binding\"").count(), 1);
         assert_eq!(text.matches("\"presets\"").count(), 1);
         assert_eq!(text, merged(V1_FILE, &again));
         let _ = fs::remove_dir_all(&dir);
