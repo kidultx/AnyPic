@@ -15,7 +15,15 @@ impl Layout {
         Self {
             wide: width >= 800.0,
             padding: if dense { 12.0 } else { 16.0 },
-            gap: if dense { 8.0 } else { 12.0 },
+            // Short windows also need room for Windows' taller native text metrics.
+            // Tighten only the workspace gaps, not controls or the fixed 64px image rows.
+            gap: if height < 600.0 {
+                4.0
+            } else if dense {
+                8.0
+            } else {
+                12.0
+            },
         }
     }
 }
@@ -614,6 +622,10 @@ mod tests {
         }
         assert_eq!(Layout::new(860.0, 680.0).padding, 16.0);
         assert_eq!(Layout::new(980.0, 520.0).padding, 12.0);
+        assert_eq!(Layout::new(640.0, 520.0).gap, 4.0);
+        assert_eq!(Layout::new(980.0, 520.0).gap, 4.0);
+        assert_eq!(Layout::new(640.0, 800.0).gap, 8.0);
+        assert_eq!(Layout::new(860.0, 680.0).gap, 12.0);
     }
 
     #[test]

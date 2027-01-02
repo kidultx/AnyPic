@@ -5491,7 +5491,8 @@ mod tests {
                 assert_eq!(fixture.app.shot_shortcut, candidate);
                 assert!(
                     fixture.app.layout_probe.queue.unwrap().metrics.viewport >= 2.0 * ROW_HEIGHT,
-                    "{name}: two complete rows"
+                    "{name}: expected two complete rows, got {:?}",
+                    fixture.app.layout_probe.queue.unwrap()
                 );
                 save_offscreen_qa_frame(
                     "ANYPIC_SHORTCUT_SNAPSHOTS",
